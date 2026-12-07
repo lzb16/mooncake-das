@@ -26,6 +26,8 @@
 
 namespace mooncake {
 
+thread_local std::string MasterService::dfs_last_tuning_error_;
+
 namespace {
 
 class DfsIdentityRootFd {
@@ -177,8 +179,7 @@ bool WriteAll(int fd, const std::string& contents) {
 bool PublishExpectedDfsRootFile(const std::string& root,
                                 const std::string& path,
                                 const std::string& contents,
-                                int root_fd = AT_FDCWD,
-                                bool replace_existing = false) {
+                                int root_fd = AT_FDCWD) {
     const UUID suffix = generate_uuid();
     const std::string temp_path =
         path + "." + std::to_string(::getpid()) + "." +
@@ -210,36 +211,17 @@ bool PublishExpectedDfsRootFile(const std::string& root,
         return false;
     }
 
-    int publish_result = 0;
-    int publish_errno = 0;
-    if (replace_existing) {
-        publish_result = ::renameat(root_fd, temp_path.c_str(), root_fd,
-                                    path.c_str());
-        publish_errno = errno;
-    } else {
-        publish_result =
-            ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
-        publish_errno = errno;
-        if (publish_result == 0 || publish_errno == EEXIST) {
-            (void)::unlinkat(root_fd, temp_path.c_str(), 0);
-        }
+    const int publish_result =
+        ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
+    const int publish_errno = errno;
+    if (publish_result == 0 || publish_errno == EEXIST) {
+        (void)::unlinkat(root_fd, temp_path.c_str(), 0);
     }
-    if (publish_result != 0 &&
-        (!replace_existing && publish_errno != EEXIST)) {
+    if (publish_result != 0 && publish_errno != EEXIST) {
         ::unlinkat(root_fd, temp_path.c_str(), 0);
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to publish DFS root file " << path << ": "
-                       << std::strerror(publish_errno)
-                       << ", suppressed=" << *suppressed;
-        }
-        return false;
-    }
-    if (replace_existing && publish_result != 0) {
-        ::unlinkat(root_fd, temp_path.c_str(), 0);
-        static DfsLogLimiter log_limiter;
-        if (auto suppressed = log_limiter.ShouldLog()) {
-            LOG(ERROR) << "Failed to replace DFS root file " << path << ": "
                        << std::strerror(publish_errno)
                        << ", suppressed=" << *suppressed;
         }
@@ -515,7 +497,7 @@ size_t MasterService::DropDfsReplicasAfterRootReplacement() {
             auto& metadata = accessor.Get();
             const auto previous_media = KvMediaSnapshot(metadata);
             const auto removed = EraseReplicasWithCacheTotalAccounting(
-                metadata, ref.key, [](const Replica& replica) {
+                accessor, [](const Replica& replica) {
                     return replica.is_dfs_replica();
                 });
             removed_replicas += removed;
@@ -654,6 +636,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                        << root;
             return false;
         }
+        // Read and validate the static configuration before retiring the old
+        // allocator. Retire itself does not take the runtime tuning mutex.
         auto config = DistributedStorageConfig::FromEnvironment();
         if (config.allocator_type != DfsAllocatorType::BUCKET ||
             config.fsdir != root) {
@@ -664,15 +648,38 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         }
         replacement_allocator =
             bucket_allocator_->RetireAndCreateReplacementAllocator();
-        auto initialized = replacement_allocator->InitWithDeferredRecovery(config);
+
+        // Retire marks the old allocator uninitialized. A PUT arriving after
+        // this point therefore returns 409; a PUT completed before Retire is
+        // visible in this short snapshot critical section.
+        std::optional<DfsBucketTuning> runtime_tuning;
+        std::optional<int64_t> runtime_max_bucket_count;
+        {
+            std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
+            runtime_tuning = dfs_runtime_tuning_;
+            runtime_max_bucket_count = dfs_runtime_max_bucket_count_;
+        }
+        if (runtime_max_bucket_count && *runtime_max_bucket_count > 0) {
+            config.max_bucket_count = *runtime_max_bucket_count;
+        }
+        if (runtime_tuning) {
+            config.ready_bucket_target = runtime_tuning->ready_bucket_count;
+            config.bucket_allocation_timeout_ms =
+                runtime_tuning->bucket_allocation_timeout_ms;
+            config.eviction_high_watermark =
+                runtime_tuning->eviction_high_watermark;
+            config.eviction_low_watermark = runtime_tuning->eviction_low_watermark;
+            config.eviction_check_interval = std::chrono::seconds(
+                runtime_tuning->eviction_check_interval_seconds);
+        }
+        auto initialized =
+            replacement_allocator->InitWithDeferredRecovery(config);
         if (!initialized) {
             LOG(ERROR) << "Failed to rebuild DFS bucket allocator after root "
                           "replacement, root="
                        << root << ", error=" << initialized.error();
             return false;
         }
-        // Keep the replacement generation isolated until the old generation's
-        // metadata and allocator have been retired.
         // Keep vector growth, and therefore heap allocation, out of the
         // snapshot commit barrier below.
         retired_dfs_allocators_.reserve(retired_dfs_allocators_.size() + 1);
@@ -873,31 +880,9 @@ void MasterService::ReconcileDfsRootFiles() {
     reconcile(root, kDfsRootMarkerFileName,
               std::string(kDfsRootMarkerPayload,
                           sizeof(kDfsRootMarkerPayload) - 1));
-    // Keep the capability sidecar equal to the allocator's effective public
-    // capability. This also repairs a stale "1" when a master starts without
-    // the private provider, while avoiding a steady-state rewrite.
-    {
-        std::lock_guard capability_lock(dfs_capability_publish_mutex_);
-        const bool expected_value =
-            bucket_allocator_ && bucket_allocator_->MtimeRefreshOnSeal();
-        const std::string expected =
-            SerializeDfsWriteContextCapability(expected_value);
-        const std::string cap_path =
-            root + "/" + kDfsWriteContextCapabilityFileName;
-        const auto status = ReadExpectedDfsRootFile(cap_path, expected);
-        if (status == DfsRootFileStatus::kMissing ||
-            status == DfsRootFileStatus::kInvalid) {
-            if (!PublishExpectedDfsRootFile(root, cap_path, expected,
-                                            AT_FDCWD, true)) {
-                static DfsLogLimiter cap_log_limiter;
-                if (auto suppressed = cap_log_limiter.ShouldLog()) {
-                    LOG(ERROR) << "Failed to publish DFS write-context "
-                                  "capability "
-                               << cap_path << ", suppressed=" << *suppressed;
-                }
-            }
-        }
-    }
+    // No write-context capability sidecar is published. Bucket mtime is never
+    // consumed by Mooncake, so there is no seal-time refresh contract for the
+    // master to advertise; each client decides its own write-context ioctl.
     for (size_t probe_index = 0;
          probe_index < kDfsReadProbeDirectoryNames.size(); ++probe_index) {
         const auto directory_name =
@@ -958,13 +943,29 @@ void MasterService::ProcessInvalidatedDfsBucketsForTesting() {
 
 tl::expected<int64_t, ErrorCode> MasterService::SetDfsMaxBucketCount(
     int64_t new_max_bucket_count) {
+    std::unique_lock<std::mutex> runtime_tuning_lock(
+        dfs_runtime_tuning_mutex_);
     if (!bucket_allocator_) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    if (!DfsWriteAllowed()) {
-        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    if (!DfsWriteAllowed() || !bucket_allocator_->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    return bucket_allocator_->SetMaxBucketCount(new_max_bucket_count);
+    auto* allocator = bucket_allocator_.get();
+    const auto result = allocator->SetMaxBucketCount(new_max_bucket_count);
+    if (!result) {
+        return tl::make_unexpected(result.error());
+    }
+    dfs_runtime_max_bucket_count_ = new_max_bucket_count;
+    runtime_tuning_lock.unlock();
+    LOG(INFO) << "Updated DFS max bucket count from " << result->previous
+              << " to " << new_max_bucket_count
+              << ", removed_ready_bucket_count="
+              << result->removed_ready_bucket_ids.size();
+    for (const int64_t bucket_id : result->removed_ready_bucket_ids) {
+        allocator->DeleteBucketFilesForRuntimeTuning(bucket_id);
+    }
+    return result->previous;
 }
 
 tl::expected<uint32_t, ErrorCode> MasterService::SetDfsHeartbeatInterval(
@@ -996,6 +997,103 @@ tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
               << ", new_value="
               << static_cast<unsigned int>(new_filter_mode);
     return old_value;
+}
+
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+MasterService::GetDfsBucketTuning() const {
+    if (!bucket_allocator_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    if (!bucket_allocator_->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const auto current = bucket_allocator_->GetRuntimeTuning();
+    DfsBucketTuning tuning;
+    tuning.ready_bucket_count = current.ready_bucket_target;
+    tuning.bucket_allocation_timeout_ms = current.bucket_allocation_timeout_ms;
+    tuning.eviction_high_watermark = current.eviction_high_watermark;
+    tuning.eviction_low_watermark = current.eviction_low_watermark;
+    tuning.eviction_check_interval_seconds =
+        current.eviction_check_interval_seconds;
+    return tuning;
+}
+
+tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
+MasterService::SetDfsBucketTuning(
+    const DfsBucketTuningUpdate& update) {
+    std::lock_guard<std::mutex> runtime_tuning_lock(
+        dfs_runtime_tuning_mutex_);
+    if (!bucket_allocator_) {
+        dfs_last_tuning_error_ = "DFS bucket allocator is not configured";
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    if (!bucket_allocator_->IsInitialized()) {
+        dfs_last_tuning_error_ = "DFS bucket allocator is not initialized";
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (!DfsWriteAllowed()) {
+        dfs_last_tuning_error_ = "DFS writes are currently disabled";
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    ImmutableBucketAllocator::RuntimeTuningUpdate allocator_update;
+    allocator_update.ready_bucket_target = update.ready_bucket_count;
+    allocator_update.bucket_allocation_timeout_ms =
+        update.bucket_allocation_timeout_ms;
+    allocator_update.eviction_high_watermark = update.eviction_high_watermark;
+    allocator_update.eviction_low_watermark = update.eviction_low_watermark;
+    allocator_update.eviction_check_interval_seconds =
+        update.eviction_check_interval_seconds;
+
+    std::string error_message;
+    auto result = bucket_allocator_->ApplyRuntimeTuning(
+        allocator_update, &error_message);
+    if (!result) {
+        dfs_last_tuning_error_ = std::move(error_message);
+        return tl::make_unexpected(result.error());
+    }
+    dfs_last_tuning_error_.clear();
+    const bool maintenance_policy_changed =
+        result->previous.eviction_high_watermark !=
+            result->current.eviction_high_watermark ||
+        result->previous.eviction_low_watermark !=
+            result->current.eviction_low_watermark ||
+        result->previous.eviction_check_interval_seconds !=
+            result->current.eviction_check_interval_seconds;
+    if (maintenance_policy_changed) {
+        dfs_eviction_tuning_changed_.store(true, std::memory_order_release);
+    }
+
+    DfsBucketTuningResult tuning_result;
+    tuning_result.previous.ready_bucket_count =
+        result->previous.ready_bucket_target;
+    tuning_result.previous.bucket_allocation_timeout_ms =
+        result->previous.bucket_allocation_timeout_ms;
+    tuning_result.previous.eviction_high_watermark =
+        result->previous.eviction_high_watermark;
+    tuning_result.previous.eviction_low_watermark =
+        result->previous.eviction_low_watermark;
+    tuning_result.previous.eviction_check_interval_seconds =
+        result->previous.eviction_check_interval_seconds;
+    tuning_result.current.ready_bucket_count = result->current.ready_bucket_target;
+    tuning_result.current.bucket_allocation_timeout_ms =
+        result->current.bucket_allocation_timeout_ms;
+    tuning_result.current.eviction_high_watermark =
+        result->current.eviction_high_watermark;
+    tuning_result.current.eviction_low_watermark =
+        result->current.eviction_low_watermark;
+    tuning_result.current.eviction_check_interval_seconds =
+        result->current.eviction_check_interval_seconds;
+    dfs_runtime_tuning_ = tuning_result.current;
+    dfs_last_tuning_error_.clear();
+    return tuning_result;
+}
+
+std::string MasterService::GetLastDfsBucketTuningError() const {
+    return dfs_last_tuning_error_;
+}
+
+bool MasterService::UsesDfsBucketCreateWorkers() const {
+    return bucket_allocator_ && bucket_allocator_->HasBucketCreateWorkers();
 }
 
 bool MasterService::IsReplicaReadableForGet(const Replica& replica) const {
@@ -1192,7 +1290,8 @@ uint8_t MasterService::DfsAccessMask() const {
 }
 
 void MasterService::StartDfsBucketRecovery(
-    std::shared_ptr<ImmutableBucketAllocator> allocator, bool rebuild_metadata) {
+    std::shared_ptr<ImmutableBucketAllocator> allocator,
+    bool rebuild_metadata) {
     std::lock_guard lifecycle_lock(dfs_recovery_lifecycle_mutex_);
     std::lock_guard lock(dfs_recovery_publish_mutex_);
     enable_dfs_.store(false, std::memory_order_release);
@@ -1201,9 +1300,9 @@ void MasterService::StartDfsBucketRecovery(
     try {
         dfs_bucket_recovery_ =
             std::make_shared<DfsBucketRecovery>(std::move(allocator));
-        dfs_bucket_recovery_thread_ = std::jthread(
-            [this, recovery = dfs_bucket_recovery_,
-             rebuild_metadata](std::stop_token stop) {
+        dfs_bucket_recovery_thread_ =
+            std::jthread([this, recovery = dfs_bucket_recovery_,
+                          rebuild_metadata](std::stop_token stop) {
                 RunDfsBucketRecovery(recovery, stop, rebuild_metadata);
             });
     } catch (const std::exception& e) {
@@ -1221,8 +1320,7 @@ bool MasterService::StopDfsBucketRecovery() {
     {
         std::lock_guard lock(dfs_recovery_publish_mutex_);
         recovery->cancelled.store(true, std::memory_order_release);
-        const auto phase =
-            dfs_recovery_phase_.load(std::memory_order_acquire);
+        const auto phase = dfs_recovery_phase_.load(std::memory_order_acquire);
         dfs_bucket_recovery_thread_.request_stop();
         if (phase == DfsRecoveryPhase::kPreparing) {
             dfs_recovery_phase_.store(DfsRecoveryPhase::kUnavailable,
@@ -1255,8 +1353,8 @@ void MasterService::RunDfsBucketRecovery(
                     recovery->allocator->PrepareRecovery(recovery->cancelled);
                 prepared = result.has_value();
                 if (!result) {
-                    LOG(ERROR) << "DFS bucket preparation failed: "
-                               << result.error();
+                    LOG(ERROR)
+                        << "DFS bucket preparation failed: " << result.error();
                 }
             } catch (const std::exception& e) {
                 LOG(ERROR) << "DFS bucket preparation failed: " << e.what();
@@ -1407,7 +1505,8 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                                    extent.offset ==
                                                        descriptor.offset &&
                                                    extent.allocation_generation ==
-                                                       descriptor.AllocationGeneration();
+                                                       descriptor
+                                                           .AllocationGeneration();
                                         });
                                 } else {
                                     if (!key.Grow(0)) {
@@ -1415,19 +1514,23 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                         break;
                                     }
                                     std::vector<Replica> replicas;
-                                    replicas.emplace_back(entry.descriptor,
-                                                          ReplicaStatus::COMPLETE);
+                                    replicas.emplace_back(
+                                        entry.descriptor,
+                                        ReplicaStatus::COMPLETE);
                                     key.Publish(
-                                        UUID{}, std::chrono::system_clock::now(),
+                                        UUID{},
+                                        std::chrono::system_clock::now(),
                                         entry.descriptor.object_size,
-                                        std::move(replicas), std::nullopt, false,
-                                        ObjectDataType::UNKNOWN, std::string());
+                                        std::move(replicas), std::nullopt,
+                                        false, ObjectDataType::UNKNOWN,
+                                        std::string());
                                     ++installed;
                                 }
                             }
                         }
                         if (retry) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(1));
                             continue;
                         }
                         if (conflict &&

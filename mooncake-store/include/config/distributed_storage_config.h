@@ -9,13 +9,25 @@
 
 namespace mooncake {
 
+// Upper bounds accepted by the runtime tuning endpoint. Startup configuration
+// is only required to be positive; these caps exist because the values feed
+// steady_clock deadline arithmetic (a huge value overflows) and because an
+// unbounded wait budget or maintenance interval is not a useful operating
+// point. The admin handler and the allocator both validate against these, so
+// keep them in one place instead of duplicating literals.
+inline constexpr int64_t kMaxDfsRuntimeBucketAllocationTimeoutMs =
+    10 * 60 * 1000;
+inline constexpr int64_t kMaxDfsRuntimeEvictionIntervalSeconds = 60 * 60;
+
+inline constexpr uint64_t kDefaultDfsAlignment = 4096;
+
 struct DistributedStorageConfig {
     std::string fsdir = "/mnt/3fs/mooncake";
     std::string fs_adapter_type = "hf3fs";
     bool enable_health_check = false;
     int shard_count = 64;
     uint64_t shard_capacity = 4ULL * 1024 * 1024 * 1024;
-    uint64_t alignment = 4096;
+    uint64_t alignment = kDefaultDfsAlignment;
     bool single_tenant = true;
     bool eviction_enabled = true;
     double eviction_high_watermark = 0.9;
@@ -71,6 +83,11 @@ struct DistributedStorageConfig {
     // (page-cache-bypassing where the adapter supports it, e.g. O_DIRECT on
     // POSIX). When false, reads go through the regular cached handles.
     bool direct_read_enabled = true;
+    // When true (default), POSIX bucket writes use O_DIRECT handles so a
+    // returned write cannot sit in the page cache that a node restart would
+    // drop. If direct I/O is unsupported, the write fails and the log
+    // instructs the operator to set this to false and restart the client.
+    bool direct_write_enabled = true;
     // Baseline for the size-scaled DFS BatchGet deadline. Zero disables it.
     uint64_t batch_get_timeout_ms = 10000;
     // Fixed budget added after size scaling. Shared with BatchPut through

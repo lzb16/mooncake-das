@@ -52,6 +52,14 @@ class PosixFsAdapter : public FileSystemAdapter {
                                             int iovcnt,
                                             int64_t offset) override;
 
+    tl::expected<int, ErrorCode> OpenFileDirectReadWrite(
+        const std::string& path) override;
+    tl::expected<int, ErrorCode> OpenFileDirectReadWriteExisting(
+        const std::string& path) override;
+    tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
+                                                  int iovcnt,
+                                                  int64_t offset) override;
+
     tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
                                            int64_t offset) override;
 
@@ -113,6 +121,7 @@ class PosixFsAdapter : public FileSystemAdapter {
     std::string mount_path_;
 
     std::mutex direct_staging_mutex_;
+    size_t direct_staging_bytes_ = 0;
     std::vector<std::unique_ptr<DirectStaging>> direct_staging_pool_;
 };
 

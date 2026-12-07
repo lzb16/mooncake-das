@@ -2708,6 +2708,210 @@ TEST_F(MasterServiceTest, MasterConfigParsesLocalFirstStrategy) {
               AllocationStrategyType::LOCAL_FIRST);
 }
 
+namespace {
+class PreferredSequenceRecorder final : public RandomAllocationStrategy {
+   public:
+    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
+        const AllocatorManager& manager, size_t length, size_t replicas,
+        const std::vector<std::string>& preferred,
+        const std::set<std::string>& excluded, ReplicaType type) override {
+        names = preferred;
+        return RandomAllocationStrategy::Allocate(manager, length, replicas,
+                                                  preferred, excluded, type);
+    }
+
+    std::vector<std::string> names;
+};
+}  // namespace
+
+TEST_F(MasterServiceTest,
+       LocalFirstMergePreservesExplicitPriorityAndFirstOccurrence) {
+    for (bool use_hint : {false, true}) {
+        SCOPED_TRACE(use_hint);
+        MasterServiceConfig config;
+        config.memory_allocator = BufferAllocatorType::OFFSET;
+        config.allocation_strategy_type =
+            use_hint ? AllocationStrategyType::RANDOM
+                     : AllocationStrategyType::LOCAL_FIRST;
+        MasterService service(config);
+        auto recorder = std::make_shared<PreferredSequenceRecorder>();
+        MasterServiceTestPeer::AllocationStrategy(service) = recorder;
+        const UUID owner{1, 1};
+        size_t index = 0;
+        for (const auto& [name, host] :
+             std::vector<std::pair<std::string, std::string>>{
+                 {"A", "host-a"},
+                 {"B", "host-b"},
+                 {"A", "host-c"},
+                 {"C", "host-c"}}) {
+            auto segment =
+                MakeSegment(name, kDefaultSegmentBase + index++ * 65536, 65536);
+            segment.host_id = host;
+            ASSERT_TRUE(service.MountSegment(segment, owner));
+        }
+        ReplicateConfig incoming;
+        incoming.host_id = "host-b";
+        incoming.prefer_alloc_in_same_node = use_hint;
+        incoming.preferred_segments = {"", "C", "C", "A", ""};
+        ASSERT_TRUE(service.PutStart(owner, "array", TenantId::Default(), 4096,
+                                     incoming));
+        EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A", "B"}));
+        ASSERT_TRUE(service.PutRevoke(owner, "array", TenantId::Default(),
+                                      ReplicaType::MEMORY));
+
+        // The singular preference takes precedence over the array, and its
+        // remote host stays ahead of the automatically preferred local host.
+        incoming.preferred_segment = "C";
+        ASSERT_TRUE(service.PutStart(owner, "single", TenantId::Default(), 4096,
+                                     incoming));
+        EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "B", "A"}));
+        ASSERT_TRUE(service.PutRevoke(owner, "single", TenantId::Default(),
+                                      ReplicaType::MEMORY));
+
+        incoming.preferred_segment.clear();
+        incoming.preferred_segments.clear();
+        const std::string key = "cross-host-duplicate";
+        ASSERT_TRUE(
+            service.PutStart(owner, key, TenantId::Default(), 4096, incoming));
+        // host-b comes first, then host-c's rotated A/C, then host-a's A.
+        // The final A must not be appended again.
+        const bool c_first = std::hash<std::string>{}(key) % 2 != 0;
+        EXPECT_EQ(recorder->names,
+                  (c_first ? std::vector<std::string>{"B", "C", "A"}
+                           : std::vector<std::string>{"B", "A", "C"}));
+        ASSERT_TRUE(service.PutRevoke(owner, key, TenantId::Default(),
+                                      ReplicaType::MEMORY));
+    }
+}
+
+TEST_F(MasterServiceTest,
+       LocalFirstMergePreservesExplicitNamesAcrossManyAppends) {
+    for (bool use_hint : {false, true}) {
+        for (size_t prefix_length : {0U, 96U}) {
+            SCOPED_TRACE(use_hint);
+            SCOPED_TRACE(prefix_length);
+            MasterServiceConfig config;
+            config.memory_allocator = BufferAllocatorType::OFFSET;
+            config.allocation_strategy_type =
+                use_hint ? AllocationStrategyType::RANDOM
+                         : AllocationStrategyType::LOCAL_FIRST;
+            MasterService service(config);
+            auto recorder = std::make_shared<PreferredSequenceRecorder>();
+            MasterServiceTestPeer::AllocationStrategy(service) = recorder;
+            const UUID owner{1, 1};
+            const std::string prefix(prefix_length, 'x');
+            const std::string explicit_name = prefix + "preferred";
+            std::vector<std::string> expected{explicit_name};
+            size_t index = 0;
+            auto mount = [&](const std::string& name, const std::string& host) {
+                auto segment = MakeSegment(
+                    name, kDefaultSegmentBase + index++ * 65536, 65536);
+                segment.host_id = host;
+                return service.MountSegment(segment, owner);
+            };
+            for (size_t i = 0; i < 64; ++i) {
+                const auto name = prefix + "s" + std::to_string(i);
+                ASSERT_TRUE(mount(name, "host-" + std::to_string(100 + i)));
+                expected.push_back(name);
+            }
+            // These duplicates arrive after enough appends to relocate an
+            // unreserved vector. Short explicit names exercise SSO storage;
+            // the automatic duplicate has equal content in another string.
+            ASSERT_TRUE(mount(explicit_name, "host-z"));
+            ASSERT_TRUE(mount(expected[1], "host-zz"));
+            ReplicateConfig incoming;
+            incoming.host_id = "host-100";
+            incoming.prefer_alloc_in_same_node = use_hint;
+            incoming.preferred_segments = {"", explicit_name, explicit_name,
+                                           ""};
+            for (size_t request = 0; request < 2; ++request) {
+                const auto key = "many-appends-" + std::to_string(request);
+                ASSERT_TRUE(service.PutStart(owner, key, TenantId::Default(),
+                                             4096, incoming));
+                EXPECT_EQ(recorder->names, expected);
+                ASSERT_TRUE(service.PutRevoke(owner, key, TenantId::Default(),
+                                              ReplicaType::MEMORY));
+            }
+        }
+    }
+}
+
+TEST_F(MasterServiceTest,
+       LocalFirstMergePreservesUnknownHostAndUnavailableSegmentFallback) {
+    MasterServiceConfig config;
+    config.memory_allocator = BufferAllocatorType::OFFSET;
+    config.allocation_strategy_type = AllocationStrategyType::LOCAL_FIRST;
+    MasterService service(config);
+    auto recorder = std::make_shared<PreferredSequenceRecorder>();
+    MasterServiceTestPeer::AllocationStrategy(service) = recorder;
+    const UUID owner{1, 1};
+    std::vector<Segment> segments;
+    for (size_t i = 0; i < 3; ++i) {
+        auto segment = MakeSegment(std::string(1, 'A' + i),
+                                   kDefaultSegmentBase + i * 65536, 65536);
+        segment.host_id = "host-" + std::string(1, 'a' + i);
+        ASSERT_TRUE(service.MountSegment(segment, owner));
+        segments.push_back(segment);
+    }
+    ReplicateConfig incoming;
+    incoming.host_id = "host-bb";
+    ASSERT_TRUE(service.PutStart(owner, "unknown", TenantId::Default(), 4096,
+                                 incoming));
+    EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A", "B"}));
+    ASSERT_TRUE(service.PutRevoke(owner, "unknown", TenantId::Default(),
+                                  ReplicaType::MEMORY));
+
+    incoming.host_id = "host-z";
+    ASSERT_TRUE(
+        service.PutStart(owner, "wrap", TenantId::Default(), 4096, incoming));
+    EXPECT_EQ(recorder->names, (std::vector<std::string>{"A", "B", "C"}));
+    ASSERT_TRUE(service.PutRevoke(owner, "wrap", TenantId::Default(),
+                                  ReplicaType::MEMORY));
+
+    {
+        auto access =
+            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+        ASSERT_EQ(access.SetSegmentStatusByName("B", SegmentStatus::DRAINING),
+                  ErrorCode::OK);
+    }
+    incoming.host_id = "host-b";
+    ASSERT_TRUE(service.PutStart(owner, "draining", TenantId::Default(), 4096,
+                                 incoming));
+    EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A"}));
+    ASSERT_TRUE(service.PutRevoke(owner, "draining", TenantId::Default(),
+                                  ReplicaType::MEMORY));
+
+    ASSERT_TRUE(service.UnmountSegment(segments[2].id, owner));
+    ASSERT_TRUE(service.PutStart(owner, "unmounted", TenantId::Default(), 4096,
+                                 incoming));
+    EXPECT_EQ(recorder->names, (std::vector<std::string>{"A"}));
+}
+
+TEST_F(MasterServiceTest,
+       LocalFirstMergePreservesPreferencesWithoutAutomaticCandidates) {
+    for (bool local_first : {false, true}) {
+        SCOPED_TRACE(local_first);
+        MasterServiceConfig config;
+        config.memory_allocator = BufferAllocatorType::OFFSET;
+        config.allocation_strategy_type =
+            local_first ? AllocationStrategyType::LOCAL_FIRST
+                        : AllocationStrategyType::RANDOM;
+        MasterService service(config);
+        auto recorder = std::make_shared<PreferredSequenceRecorder>();
+        MasterServiceTestPeer::AllocationStrategy(service) = recorder;
+        const UUID owner{1, 1};
+        // No host identity is registered, so local-first has no automatic
+        // candidates; ordinary placement must not add any either.
+        ASSERT_TRUE(service.MountSegment(MakeSegment("A"), owner));
+        ReplicateConfig incoming;
+        incoming.host_id = "unknown";
+        incoming.preferred_segments = {"", "A", "A", ""};
+        ASSERT_TRUE(service.PutStart(owner, "no-host", TenantId::Default(),
+                                     4096, incoming));
+        EXPECT_EQ(recorder->names, (std::vector<std::string>{"A"}));
+    }
+}
+
 TEST_F(MasterServiceTest, ProtectCopyMoveSourceFromEviction) {
     const uint64_t kv_lease_ttl = 100;
     const uint64_t client_live_ttl = 600;
@@ -3279,6 +3483,38 @@ TEST_F(MasterServiceTest, MoveEndReleasesSourceRefcountWhenTargetGone) {
         GetReplicaRefcntBySegmentName(*service, "refcnt_key", "refcnt_source");
     ASSERT_TRUE(source_refcnt.has_value());
     EXPECT_EQ(0, source_refcnt.value());
+}
+
+TEST_F(MasterServiceTest, PutStartPartialMemoryAllocationDoesNotArmEviction) {
+    MasterServiceConfig service_config;
+    service_config.memory_allocator = BufferAllocatorType::OFFSET;
+    service_config.eviction_ratio = 0;
+    service_config.eviction_high_watermark_ratio = 1;
+    MasterService service(service_config);
+    const auto full = PrepareSimpleSegment(service, "full");
+    PrepareSimpleSegment(service, "available",
+                         kDefaultSegmentBase + kDefaultSegmentSize);
+    ReplicateConfig fill;
+    fill.replica_num = 1;
+    fill.preferred_segment = "full";
+    ASSERT_TRUE(service.PutStart(full.client_id, "fill", TenantId::Default(),
+                                 kDefaultSegmentSize, fill));
+    ASSERT_TRUE(service.PutEnd(full.client_id, "fill", TenantId::Default(),
+                               ReplicaType::MEMORY));
+    ASSERT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
+    {
+        auto access =
+            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
+        EXPECT_TRUE(access.getAllocatorManager().hasEnoughServingNames(2));
+    }
+
+    ReplicateConfig config;
+    config.replica_num = 2;
+    auto result = service.PutStart(full.client_id, "partial",
+                                   TenantId::Default(), 1024, config);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
 }
 
 TEST_F(MasterServiceTest, PutStartPartialAllocationIsObservable) {
@@ -4005,6 +4241,72 @@ TEST_F(MasterServiceTest, SoftPinExpiresAndGetDoesNotReactivate) {
     EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
               baseline);
     service_->RemoveAll();
+}
+
+TEST_F(MasterServiceTest,
+       SoftPinUsesNormalizedTenantWhenMultiTenancyIsDisabled) {
+    const uint64_t kv_lease_ttl = 200;
+    const uint64_t kv_soft_pin_ttl = 20;
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(kv_lease_ttl)
+                              .set_default_kv_soft_pin_ttl(kv_soft_pin_ttl)
+                              .build();
+    std::unique_ptr<MasterService> service(new MasterService(service_config));
+    const UUID client_id = generate_uuid();
+    const TenantId requested_tenant("tenant-a");
+
+    constexpr size_t buffer = 0x300000000;
+    constexpr size_t segment_size = 1024 * 1024 * 16;
+    constexpr size_t value_size = 1024;
+    [[maybe_unused]] const auto context =
+        PrepareSimpleSegment(*service, "test_segment", buffer, segment_size);
+
+    const int64_t baseline =
+        MasterMetricManager::instance().get_soft_pin_key_count();
+    ReplicateConfig config;
+    config.soft_pin_action = SoftPinAction::ENABLE;
+
+    ASSERT_TRUE(service
+                    ->PutStart(client_id, "pin_expire", requested_tenant,
+                               value_size, config)
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, "pin_expire", requested_tenant,
+                             ReplicaType::MEMORY)
+                    .has_value());
+    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline + 1);
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 1u);
+
+    // With multi-tenancy disabled, the object lives in the default namespace;
+    // soft-pin indexing must use the normalized tenant so expiry sweeps find
+    // it and clear both the metadata deadline and the index entry.
+    const auto deadline = GetSoftPinDeadline(*service, "pin_expire");
+    ASSERT_TRUE(deadline.has_value());
+    CleanupExpiredSoftPinsAt(*service, *deadline);
+    EXPECT_FALSE(GetSoftPinDeadline(*service, "pin_expire").has_value());
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
+    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline);
+
+    // Erasing a soft-pinned object must also remove its deadline registration
+    // under the normalized tenant.
+    ASSERT_TRUE(service
+                    ->PutStart(client_id, "pin_remove", requested_tenant,
+                               value_size, config)
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, "pin_remove", requested_tenant,
+                             ReplicaType::MEMORY)
+                    .has_value());
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 1u);
+    ASSERT_TRUE(
+        service->Remove("pin_remove", requested_tenant, /*force=*/true));
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
+    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline);
+
+    service->RemoveAll();
 }
 
 TEST_F(MasterServiceTest, ExistKeyLeasesPinSegmentButProbeKeyDoesNot) {
@@ -4968,6 +5270,84 @@ TEST_F(MasterServiceTest, ClientOffboardingRetryPolicy) {
     EXPECT_TRUE(ClientOffboardingShouldAlertForTest(11));
 }
 
+TEST_F(MasterServiceTest,
+       UnmountInvalidatesRetainedSnapshotWithSameNameSurvivor) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_memory_allocator(BufferAllocatorType::OFFSET)
+                              .build());
+    const auto owner = generate_uuid();
+    auto retired = MakeSegment("retained_same_name_unmount");
+    retired.protocol = "tcp";
+    ASSERT_TRUE(service.MountSegment(retired, owner));
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < 4; ++i) {
+        keys.push_back(PutObjectOnSegment(service, owner, retired.name));
+    }
+    auto survivor = retired;
+    survivor.id = generate_uuid();
+    survivor.base += 2 * survivor.size;
+    ASSERT_TRUE(service.MountSegment(survivor, owner));
+    PauseReplicaCleanup(service);
+
+    std::shared_ptr<BufferAllocatorBase> retired_allocator;
+    {
+        auto access =
+            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+        retired_allocator = access.GetAllocator(retired.id);
+    }
+    AllocatorManager retained;
+    {
+        auto access =
+            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
+        retained = access.SnapshotAllocatorManager();
+    }
+    const auto* registrations = retained.getAllocators(retired.name);
+    ASSERT_NE(registrations, nullptr);
+    ASSERT_EQ(registrations->size(), 2u);
+    const auto found = std::find_if(
+        registrations->begin(), registrations->end(),
+        [&](const auto& registration) {
+            return registration->GetAllocator() == retired_allocator;
+        });
+    ASSERT_NE(found, registrations->end());
+    const auto retired_registration = *found;
+    auto old_buffer = retired_registration->Allocate(1024);
+    ASSERT_NE(old_buffer, nullptr);
+    ASSERT_TRUE(old_buffer->isAvailable());
+    ASSERT_TRUE(service.UnmountSegment(retired.id, owner));
+    // Retirement invalidates old snapshots before metadata cleanup.
+    EXPECT_EQ(service.GetKeyCount(), keys.size());
+    EXPECT_FALSE(retired_registration->IsAllocatable());
+    EXPECT_EQ(retired_registration->Allocate(1024), nullptr);
+    EXPECT_FALSE(old_buffer->isAvailable());
+    for (const auto& key : keys) {
+        const auto read = service.GetReplicaList(key, TenantId::Default());
+        ASSERT_FALSE(read);
+        EXPECT_EQ(read.error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+    RandomAllocationStrategy strategy;
+    const auto allocated = strategy.AllocateFrom(retained, 1024, retired.name);
+    ASSERT_TRUE(allocated);
+    const auto descriptor = allocated->get_descriptor();
+    const auto& buffer = descriptor.get_memory_descriptor().buffer_descriptor;
+    EXPECT_GE(buffer.buffer_address_, survivor.base);
+    EXPECT_LE(buffer.buffer_address_ + buffer.size_,
+              survivor.base + survivor.size);
+    EXPECT_EQ(retained.getServingNames().size(), 1u);
+    const auto new_key = PutObjectOnSegment(service, owner, survivor.name);
+    const auto read = service.GetReplicaList(new_key, TenantId::Default());
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read->replicas.size(), 1u);
+    const auto& fresh =
+        read->replicas.front().get_memory_descriptor().buffer_descriptor;
+    EXPECT_GE(fresh.buffer_address_, survivor.base);
+    EXPECT_LE(fresh.buffer_address_ + fresh.size_,
+              survivor.base + survivor.size);
+
+    ASSERT_TRUE(service.UnmountSegment(survivor.id, owner));
+    EXPECT_TRUE(retained.getServingNames().empty());
+}
+
 TEST_F(MasterServiceTest, ReMountDoesNotRecoverSuspectedClient) {
     MasterService service;
     auto segment = MakeSegment("suspected_remount_segment");
@@ -5495,6 +5875,157 @@ TEST_F(MasterServiceTest, DfsReadFilterDoesNotBackfillMemoryReplica) {
         ASSERT_TRUE(admin.has_value());
         ASSERT_EQ(admin->replicas.size(), 1u);
         EXPECT_TRUE(admin->replicas.front().is_dfs_replica());
+
+        ReplicateConfig backfill_cfg;
+        backfill_cfg.replica_num = 1;
+        backfill_cfg.dfs_replica_num = 1;
+        backfill_cfg.backfill_missing_replicas = true;
+        auto explicit_backfill = service.PutStart(
+            context.client_id, "dfs_backfill", TenantId::Default(), 4096,
+            backfill_cfg);
+        ASSERT_TRUE(explicit_backfill.has_value());
+        ASSERT_EQ(explicit_backfill->size(), 1u);
+        EXPECT_TRUE(explicit_backfill->front().is_memory_replica());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "dfs_backfill",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        auto both = service.GetReplicaList("dfs_backfill", TenantId::Default());
+        ASSERT_TRUE(both.has_value());
+        EXPECT_EQ(both->replicas.size(), 2u);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+TEST_F(MasterServiceTest, BackfillMissingReplicasL3AndL4) {
+    const auto dfs_root = MakeDfsTestRoot("backfill_tiers");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+
+    {
+        MasterService service;
+        const auto context = PrepareSimpleSegment(service);
+        const auto writer_b = generate_uuid();
+        ASSERT_TRUE(service.ReMountSegment({}, writer_b).has_value());
+
+        // Start with L3 only, then backfill L4 from another client.
+        ReplicateConfig l3_only;
+        l3_only.replica_num = 1;
+        l3_only.dfs_replica_num = 0;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "l3_then_l4",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "l3_then_l4",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+
+        ReplicateConfig l4_backfill;
+        l4_backfill.replica_num = 0;
+        l4_backfill.dfs_replica_num = 1;
+        l4_backfill.backfill_missing_replicas = true;
+        auto bad_size = service.PutStart(writer_b, "l3_then_l4",
+                                         TenantId::Default(), 8192, l4_backfill);
+        ASSERT_FALSE(bad_size.has_value());
+        EXPECT_EQ(bad_size.error(), ErrorCode::INVALID_PARAMS);
+
+        auto l4_alloc = service.PutStart(writer_b, "l3_then_l4",
+                                         TenantId::Default(), 4096, l4_backfill);
+        ASSERT_TRUE(l4_alloc.has_value());
+        ASSERT_EQ(l4_alloc->size(), 1u);
+        EXPECT_TRUE(l4_alloc->front().is_dfs_replica());
+        ASSERT_TRUE(service
+                        .PutEnd(writer_b, "l3_then_l4", TenantId::Default(),
+                                ReplicaType::DFS)
+                        .has_value());
+
+        auto listed = service.GetReplicaList("l3_then_l4", TenantId::Default());
+        ASSERT_TRUE(listed.has_value());
+        EXPECT_EQ(listed->replicas.size(), 2u);
+
+        ReplicateConfig both_cfg;
+        both_cfg.replica_num = 1;
+        both_cfg.dfs_replica_num = 1;
+        both_cfg.backfill_missing_replicas = true;
+        auto already_both = service.PutStart(
+            writer_b, "l3_then_l4", TenantId::Default(), 4096, both_cfg);
+        ASSERT_FALSE(already_both.has_value());
+        EXPECT_EQ(already_both.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+
+        // When DFS is filtered, L4 backfill on an L3-only key must not report
+        // OBJECT_ALREADY_EXISTS.
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "l3_filtered",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "l3_filtered",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        ASSERT_TRUE(service.SetDfsFilterMode(1).has_value());
+        auto blocked_l4 = service.PutStart(
+            writer_b, "l3_filtered", TenantId::Default(), 4096, l4_backfill);
+        ASSERT_FALSE(blocked_l4.has_value());
+        EXPECT_EQ(blocked_l4.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+
+        // Concurrent backfill while another write/backfill is still
+        // is_processing returns retryable REPLICA_IS_NOT_READY.
+        ASSERT_TRUE(service.SetDfsFilterMode(0).has_value());
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "inflight_backfill",
+                                  TenantId::Default(), 4096, both_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "inflight_backfill",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        auto retry_while_dfs_inflight = service.PutStart(
+            writer_b, "inflight_backfill", TenantId::Default(), 4096, both_cfg);
+        ASSERT_FALSE(retry_while_dfs_inflight.has_value());
+        EXPECT_EQ(retry_while_dfs_inflight.error(),
+                  ErrorCode::REPLICA_IS_NOT_READY);
+
+        // Initial PutStart without PutEnd (no COMPLETE replica yet) also
+        // returns REPLICA_IS_NOT_READY to an immediate backfill caller.
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "initial_inflight",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        auto retry_before_first_end = service.PutStart(
+            writer_b, "initial_inflight", TenantId::Default(), 4096,
+            l4_backfill);
+        ASSERT_FALSE(retry_before_first_end.has_value());
+        EXPECT_EQ(retry_before_first_end.error(),
+                  ErrorCode::REPLICA_IS_NOT_READY);
+
+        // Backfill PutEnd with a conflicting checksum must fail without
+        // committing the new replica or overwriting the original checksum.
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "checksum_backfill",
+                                  TenantId::Default(), 4096, l3_only)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id,
+                                ObjectMeta{"checksum_backfill", uint64_t{0x1111}},
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutStart(writer_b, "checksum_backfill",
+                                  TenantId::Default(), 4096, l4_backfill)
+                        .has_value());
+        auto mismatch = service.PutEnd(
+            writer_b, ObjectMeta{"checksum_backfill", uint64_t{0x2222}},
+            TenantId::Default(), ReplicaType::DFS);
+        ASSERT_FALSE(mismatch.has_value());
+        EXPECT_EQ(mismatch.error(), ErrorCode::CHECKSUM_MISMATCH);
+        auto after_mismatch =
+            service.GetReplicaList("checksum_backfill", TenantId::Default());
+        ASSERT_TRUE(after_mismatch.has_value());
+        EXPECT_EQ(after_mismatch->object_checksum,
+                  std::optional<uint64_t>(0x1111));
+        ASSERT_EQ(after_mismatch->replicas.size(), 1u);
+        EXPECT_TRUE(after_mismatch->replicas.front().is_memory_replica());
     }
     std::error_code ec;
     std::filesystem::remove_all(dfs_root, ec);
@@ -5783,6 +6314,48 @@ TEST_F(MasterServiceTest, DfsGetMetricsFollowFirstReadableReplica) {
         EXPECT_EQ(after_mixed.file_bytes, baseline.file_bytes);
         EXPECT_EQ(after_mixed.valid_gets, baseline.valid_gets + 3);
         EXPECT_EQ(after_mixed.total_gets, baseline.total_gets + 7);
+
+        // Promotion can append MEMORY after an existing DFS replica. The
+        // default policy retains the first-readable Master statistics.
+        {
+            std::shared_lock state_lock(
+                MasterServiceTestPeer::MasterStateMutex(service));
+            auto object = MasterServiceTestPeer::WriteObject(
+                service, {TenantId::Default(), "dfs_metrics_mixed"});
+            ASSERT_TRUE(object);
+            auto replicas = object->metadata().MutablePart(0).replicas();
+            ASSERT_EQ(replicas.size(), 2u);
+            ASSERT_TRUE(replicas[0].is_memory_replica());
+            ASSERT_TRUE(replicas[1].is_dfs_replica());
+            std::swap(replicas[0], replicas[1]);
+        }
+        auto explicit_default = service.BatchGetReplicaList(
+            {"dfs_metrics_mixed"}, TenantId::Default(),
+            ReadSourcePolicy::DEFAULT);
+        ASSERT_EQ(explicit_default.size(), 1u);
+        ASSERT_TRUE(explicit_default[0]);
+        ASSERT_EQ(explicit_default[0]->replicas.size(), 2u);
+        EXPECT_TRUE(explicit_default[0]->replicas.front().is_dfs_replica());
+        const auto after_policy = capture_metrics();
+        EXPECT_EQ(after_policy.mem_hits, after_mixed.mem_hits);
+        EXPECT_EQ(after_policy.mem_bytes, after_mixed.mem_bytes);
+        EXPECT_EQ(after_policy.dfs_hits, after_mixed.dfs_hits + 1);
+        EXPECT_EQ(after_policy.dfs_bytes, after_mixed.dfs_bytes + kMixedSize);
+        EXPECT_EQ(after_policy.file_hits, after_mixed.file_hits);
+        EXPECT_EQ(after_policy.file_bytes, after_mixed.file_bytes);
+        EXPECT_EQ(after_policy.valid_gets, after_mixed.valid_gets + 1);
+        EXPECT_EQ(after_policy.total_gets, after_mixed.total_gets + 1);
+
+        // Implicit and explicit DEFAULT preserve the same Master statistics.
+        auto legacy = service.BatchGetReplicaList({"dfs_metrics_mixed"},
+                                                  TenantId::Default());
+        ASSERT_EQ(legacy.size(), 1u);
+        ASSERT_TRUE(legacy[0]);
+        const auto after_legacy = capture_metrics();
+        EXPECT_EQ(after_legacy.mem_hits, after_policy.mem_hits);
+        EXPECT_EQ(after_legacy.mem_bytes, after_policy.mem_bytes);
+        EXPECT_EQ(after_legacy.dfs_hits, after_policy.dfs_hits + 1);
+        EXPECT_EQ(after_legacy.dfs_bytes, after_policy.dfs_bytes + kMixedSize);
     }
 
     std::error_code ec;
@@ -6674,6 +7247,11 @@ TEST_F(MasterServiceTest, DfsRootRecoveryPreparationDoesNotBlockL3Requests) {
     ASSERT_NE(old_epoch, UUID{});
     const auto context = PrepareSimpleSegment(service);
 
+    ASSERT_TRUE(service.SetDfsMaxBucketCount(12).has_value());
+    MasterService::DfsBucketTuningUpdate tuning;
+    tuning.bucket_allocation_timeout_ms = 12000;
+    ASSERT_TRUE(service.SetDfsBucketTuning(tuning).has_value());
+
     ReplicateConfig with_dfs;
     with_dfs.replica_num = 1;
     with_dfs.dfs_replica_num = 1;
@@ -6747,6 +7325,10 @@ TEST_F(MasterServiceTest, DfsRootRecoveryPreparationDoesNotBlockL3Requests) {
         hook_state->cv.notify_all();
         FAIL() << "DFS root recovery did not reach the commit hook";
     }
+
+    EXPECT_FALSE(service.SetDfsMaxBucketCount(10).has_value());
+    tuning.bucket_allocation_timeout_ms = 14000;
+    EXPECT_FALSE(service.SetDfsBucketTuning(tuning).has_value());
 
     const auto still_has_dfs =
         MasterServiceTestPeer::HasDfsReplicaInMetadata(service, "dfs_only_during_recovery");
@@ -6833,6 +7415,13 @@ TEST_F(MasterServiceTest, DfsRootRecoveryPreparationDoesNotBlockL3Requests) {
     EXPECT_NE(recovered_epoch, UUID{});
     EXPECT_NE(recovered_epoch, old_epoch);
     MasterServiceTestPeer::SetDfsRootRecoveryBeforeCommitHook(service, {});
+    const auto recovered_max = service.SetDfsMaxBucketCount(12);
+    EXPECT_EQ(recovered_max.value_or(-1), 12);
+    const auto recovered_tuning = service.GetDfsBucketTuning();
+    EXPECT_TRUE(recovered_tuning.has_value());
+    if (recovered_tuning) {
+        EXPECT_EQ(recovered_tuning->bucket_allocation_timeout_ms, 12000);
+    }
     EXPECT_TRUE(service.ExistKey("l3_during_recovery", TenantId::Default())
                     .value_or(false));
     std::error_code cleanup_error;
@@ -9372,6 +9961,97 @@ TEST_F(MasterServiceTest,
     service.reset();
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+}
+
+TEST_F(MasterServiceTest, BatchExistKeyWithReadPolicyFiltersAndGrantsLease) {
+    const auto dfs_root = MakeDfsTestRoot("batch_exist_policy");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+
+    {
+        auto master_cfg = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(60000)
+                              .build();
+        MasterService service(master_cfg);
+        const auto context = PrepareSimpleSegment(service);
+
+        ReplicateConfig mem_cfg;
+        mem_cfg.replica_num = 1;
+        mem_cfg.dfs_replica_num = 0;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "mem_only",
+                                  TenantId::Default(), 4096, mem_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "mem_only",
+                                TenantId::Default(), ReplicaType::MEMORY)
+                        .has_value());
+
+        ReplicateConfig dfs_cfg;
+        dfs_cfg.replica_num = 0;
+        dfs_cfg.dfs_replica_num = 1;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "dfs_only",
+                                  TenantId::Default(), 4096, dfs_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "dfs_only",
+                                TenantId::Default(), ReplicaType::DFS)
+                        .has_value());
+
+        ReplicateConfig dual_cfg;
+        dual_cfg.replica_num = 1;
+        dual_cfg.dfs_replica_num = 1;
+        ASSERT_TRUE(service
+                        .PutStart(context.client_id, "both",
+                                  TenantId::Default(), 4096, dual_cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "both", TenantId::Default(),
+                                ReplicaType::ALL)
+                        .has_value());
+
+        const std::vector<std::string> keys{"mem_only", "dfs_only", "both",
+                                            "missing"};
+        auto def_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::DEFAULT);
+        ASSERT_EQ(def_res.size(), 4u);
+        EXPECT_TRUE(def_res[0].value());
+        EXPECT_TRUE(def_res[1].value());
+        EXPECT_TRUE(def_res[2].value());
+        EXPECT_FALSE(def_res[3].value());
+
+        auto mem_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::MEMORY_ONLY);
+        ASSERT_EQ(mem_res.size(), 4u);
+        EXPECT_TRUE(mem_res[0].value());
+        EXPECT_FALSE(mem_res[1].value());
+        EXPECT_TRUE(mem_res[2].value());
+        EXPECT_FALSE(mem_res[3].value());
+
+        auto dfs_res = service.BatchExistKey(keys, TenantId::Default(),
+                                             ReadSourcePolicy::DFS_ONLY);
+        ASSERT_EQ(dfs_res.size(), 4u);
+        EXPECT_FALSE(dfs_res[0].value());
+        EXPECT_TRUE(dfs_res[1].value());
+        EXPECT_TRUE(dfs_res[2].value());
+        EXPECT_FALSE(dfs_res[3].value());
+
+        auto invalid_res = service.BatchExistKey(
+            keys, TenantId::Default(), static_cast<ReadSourcePolicy>(3));
+        ASSERT_EQ(invalid_res.size(), 4u);
+        for (const auto& item : invalid_res) {
+            ASSERT_FALSE(item.has_value());
+            EXPECT_EQ(item.error(), ErrorCode::INVALID_PARAMS);
+        }
+
+        // Lease is granted when matching policy hits (even on DFS_ONLY).
+        auto remove_dfs =
+            service.Remove("dfs_only", TenantId::Default(), false);
+        ASSERT_FALSE(remove_dfs.has_value());
+        EXPECT_EQ(remove_dfs.error(), ErrorCode::OBJECT_HAS_LEASE);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
 }
 
 TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplicas) {

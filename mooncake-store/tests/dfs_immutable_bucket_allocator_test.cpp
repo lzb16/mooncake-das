@@ -41,7 +41,6 @@
 #include "storage/distributed/dfs_allocator_interface.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #include "storage/distributed/dfs_log_limiter.h"
-#include "storage/distributed/dfs_root_identity.h"
 #include "ext/dfe_loader.h"
 
 namespace mooncake::test {
@@ -1082,7 +1081,8 @@ TEST(ImmutableBucketAllocatorTest, DeferredRecoverySkipsOrphanData) {
 TEST(ImmutableBucketAllocatorTest, ReadErrorPublishesNoRecoveryCandidates) {
     TempDir tmp("bucket_recovery_read_error");
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
-    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "valid", 0, 1)));
+    ASSERT_TRUE(
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "valid", 0, 1)));
     const auto loop = std::filesystem::path(tmp.path()) / "bucket_000001.meta";
     std::filesystem::create_symlink(loop.filename(), loop);
     ImmutableBucketAllocator allocator;
@@ -1094,8 +1094,8 @@ TEST(ImmutableBucketAllocatorTest, ReadErrorPublishesNoRecoveryCandidates) {
     EXPECT_FALSE(allocator.IsInitialized());
     EXPECT_FALSE(allocator.HasRecoveredReplicas());
     EXPECT_TRUE(std::filesystem::is_symlink(loop));
-    EXPECT_TRUE(std::filesystem::exists(
-        std::filesystem::path(tmp.path()) / "bucket_000000.meta"));
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(tmp.path()) /
+                                        "bucket_000000.meta"));
 }
 
 TEST(ImmutableBucketAllocatorTest, DeferredExtentWaitsForDurableReplacement) {
@@ -1103,7 +1103,8 @@ TEST(ImmutableBucketAllocatorTest, DeferredExtentWaitsForDurableReplacement) {
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
     ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
     ImmutableBucketAllocator allocator;
-    ASSERT_TRUE(allocator.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    ASSERT_TRUE(
+        allocator.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
     auto recovered = allocator.TakeRecoveredReplicas();
     ASSERT_EQ(recovered.size(), 1u);
     ASSERT_TRUE(allocator.DeferRecoveredReplica(recovered.front()));
@@ -1628,12 +1629,10 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudg
     std::ofstream(tmp.file("bucket_000042.data")) << "orphan data";
     std::vector<std::string> old_files;
     for (const auto& entry : std::filesystem::directory_iterator(tmp.path())) {
-        // The root marker and the write-context capability file are directory
-        // infrastructure, not bucket files; the allocator recreates both on
-        // every Init and never reclaims them.
+        // The root marker is directory infrastructure, not a bucket file; the
+        // allocator recreates it on every Init and never reclaims it.
         const auto name = entry.path().filename();
-        if (name == kDfsRootMarkerFileName ||
-            name == kDfsWriteContextCapabilityFileName) {
+        if (name == kDfsRootMarkerFileName) {
             continue;
         }
         old_files.push_back(entry.path().string());
@@ -2916,9 +2915,8 @@ TEST(BucketMetadataDurabilityTest, EachBucketOwnsExactlyOneMetadataFile) {
         ASSERT_TRUE(alloc.MarkCommitted(key, *desc));
     }
 
-    // Bucket files have one `.meta` companion, alongside the master-owned DFS
-    // root marker and write-context capability file; there are no logs,
-    // snapshot slots, or rename temporaries.
+    // Bucket files have one `.meta` companion alongside the master-owned DFS
+    // root marker; there are no logs, snapshot slots, or rename temporaries.
     std::set<std::string> data_ids;
     std::set<std::string> meta_ids;
     bool found_root_marker = false;
@@ -2928,9 +2926,6 @@ TEST(BucketMetadataDurabilityTest, EachBucketOwnsExactlyOneMetadataFile) {
             found_root_marker = true;
             continue;
         }
-        // The capability file is published by every Init; it is not a bucket
-        // file and must not trip the bucket-only assertions below.
-        if (name == kDfsWriteContextCapabilityFileName) continue;
         ASSERT_EQ(name.rfind("bucket_", 0), 0u);
         const std::string id = name.substr(7, 6);
         const std::string suffix = name.substr(13);
@@ -3000,19 +2995,6 @@ TEST(BucketMetadataDurabilityTest, FlushRacesWithConcurrentAllocateAndCommit) {
     const size_t restored = recovered.TakeRecoveredReplicas().size();
     EXPECT_GE(restored, kTotal - kEntriesPerBucket);
     EXPECT_LE(restored, kTotal);
-}
-
-// The master publishes a tiny sidecar advertising whether it can refresh a
-// sealed bucket's mtime; the client only skips per-write mtime updates when it
-// parses "1". These tests pin the wire format end to end so a malformed,
-// stale, or absent file always falls back to the safe "unsupported" default.
-TEST(DfsWriteContextCapabilityTest, SerializeTrueRoundTripsAsSupported) {
-    const std::string serialized = SerializeDfsWriteContextCapability(true);
-    ASSERT_FALSE(serialized.empty());
-    EXPECT_LE(serialized.size(), kMaxDfsWriteContextCapabilitySize);
-    bool parsed = false;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(serialized, &parsed));
-    EXPECT_TRUE(parsed);
 }
 
 TEST(ImmutableBucketAllocatorTest,
@@ -3103,88 +3085,6 @@ TEST(ImmutableBucketAllocatorTest,
 
     auto replacement = alloc.RetireAndCreateReplacementAllocator();
     EXPECT_EQ(alloc.GetUsedBytes(), 0u);
-}
-
-TEST(DfsWriteContextCapabilityTest, SerializeFalseRoundTripsAsUnsupported) {
-    const std::string serialized = SerializeDfsWriteContextCapability(false);
-    bool parsed = true;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(serialized, &parsed));
-    EXPECT_FALSE(parsed);
-}
-
-TEST(DfsWriteContextCapabilityTest, ParseRejectsMalformedPayloads) {
-    const std::string prefix =
-        std::string(kDfsWriteContextCapabilityMagic) + "\n";
-
-    // On any parse failure the out-param must never be flipped to true: the
-    // client initializes it to false before calling, so a malformed or absent
-    // file always resolves to the safe "master cannot refresh" default.
-    const auto expect_unsupported = [](std::string_view payload) {
-        bool parsed = false;
-        EXPECT_FALSE(ParseDfsWriteContextCapability(payload, &parsed))
-            << "payload should not parse: " << std::string(payload);
-        EXPECT_FALSE(parsed);
-    };
-
-    expect_unsupported("");                   // absent / empty file
-    expect_unsupported("not-the-magic\n1\n");  // wrong magic
-    expect_unsupported(prefix + "1");          // missing trailing newline
-    expect_unsupported(prefix + "1\n\n");      // extra trailing byte
-    expect_unsupported(prefix + "2\n");        // digit out of range
-    expect_unsupported(prefix + "x\n");        // non-digit body
-    expect_unsupported(prefix + "1 extra\n");  // body longer than "<d>\n"
-    std::string oversized = prefix + "1\n";
-    oversized.append(kMaxDfsWriteContextCapabilitySize + 8, ' ');
-    expect_unsupported(oversized);             // over the size cap
-
-    // A null out-pointer is rejected without dereferencing it.
-    EXPECT_FALSE(ParseDfsWriteContextCapability(
-        SerializeDfsWriteContextCapability(true), nullptr));
-}
-
-TEST(DfsWriteContextCapabilityTest,
-     AllocatorOverwritesStaleCapabilityWithoutProvider) {
-    TempDir tmp("dfs_capability_publish_stale");
-    const std::string path = tmp.file(kDfsWriteContextCapabilityFileName);
-    {
-        std::ofstream out(path, std::ios::binary);
-        ASSERT_TRUE(out.good());
-        out << SerializeDfsWriteContextCapability(true);
-    }
-    if (mooncake::ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "provider is process-global and already loaded";
-    }
-    auto config = MakeBucketConfig(tmp.path(), 64 * 1024, 4);
-    config.ready_bucket_target = 0;
-    ImmutableBucketAllocator alloc;
-    ASSERT_TRUE(alloc.Init(config));
-    std::ifstream in(path, std::ios::binary);
-    ASSERT_TRUE(in.good());
-    const std::string contents((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-    bool parsed = true;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(contents, &parsed));
-    EXPECT_FALSE(parsed);
-}
-
-TEST(DfsWriteContextCapabilityTest, AllocatorPublishesCapabilityFileOnInit) {
-    TempDir tmp("dfs_capability_publish");
-    auto config = MakeBucketConfig(tmp.path(), 64 * 1024, 4);
-    config.ready_bucket_target = 0;
-    ImmutableBucketAllocator alloc;
-    ASSERT_TRUE(alloc.Init(config));
-
-    const std::string path = tmp.file(kDfsWriteContextCapabilityFileName);
-    std::ifstream in(path, std::ios::binary);
-    ASSERT_TRUE(in.good()) << "capability file missing at " << path;
-    const std::string contents((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-    bool parsed = false;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(contents, &parsed))
-        << "capability file is malformed: " << contents;
-    // The published value must match the master's runtime capability, whether
-    // or not the private extension is loaded in this process.
-    EXPECT_EQ(parsed, alloc.MtimeRefreshOnSeal());
 }
 
 TEST(ImmutableBucketAllocatorTest,
@@ -3726,6 +3626,257 @@ TEST(ImmutableBucketAllocatorTest,
     auto replacement = recovered.RetireAndCreateReplacementAllocator();
     ASSERT_NE(replacement, nullptr);
     EXPECT_FALSE(recovered.GetBucketIdForKey(long_key).has_value());
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningReportsStartupValues) {
+    TempDir tmp("bucket_tuning_read");
+    ImmutableBucketAllocator alloc;
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.bucket_allocation_timeout_ms = 12345;
+    config.eviction_check_interval = std::chrono::seconds(7);
+    config.eviction_high_watermark = 0.85;
+    config.eviction_low_watermark = 0.65;
+    ASSERT_TRUE(alloc.Init(config));
+
+    const auto tuning = alloc.GetRuntimeTuning();
+    EXPECT_EQ(tuning.ready_bucket_target, 0);
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 12345);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 7);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.85);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.65);
+    EXPECT_EQ(alloc.GetEvictionCheckInterval(), std::chrono::seconds(7));
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningAppliesOnlySuppliedFields) {
+    TempDir tmp("bucket_tuning_partial");
+    ImmutableBucketAllocator alloc;
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.bucket_allocation_timeout_ms = 25000;
+    config.eviction_check_interval = std::chrono::seconds(5);
+    config.eviction_high_watermark = 0.9;
+    config.eviction_low_watermark = 0.7;
+    ASSERT_TRUE(alloc.Init(config));
+
+    ImmutableBucketAllocator::RuntimeTuningUpdate update;
+    update.bucket_allocation_timeout_ms = 60000;
+    auto previous = alloc.ApplyRuntimeTuning(update);
+    ASSERT_TRUE(previous.has_value()) << toString(previous.error());
+
+    // Only the supplied field moved.
+    EXPECT_EQ(previous->previous.bucket_allocation_timeout_ms, 25000);
+    const auto tuning = alloc.GetRuntimeTuning();
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 60000);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 5);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
+    EXPECT_EQ(tuning.ready_bucket_target, 0);
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningAppliesWatermarksAndInterval) {
+    TempDir tmp("bucket_tuning_apply");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+
+    ImmutableBucketAllocator::RuntimeTuningUpdate update;
+    update.eviction_high_watermark = 0.8;
+    update.eviction_low_watermark = 0.5;
+    update.eviction_check_interval_seconds = 11;
+    ASSERT_TRUE(alloc.ApplyRuntimeTuning(update).has_value());
+
+    const auto tuning = alloc.GetRuntimeTuning();
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.8);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.5);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 11);
+    // The eviction thread reads through the interface accessor, so it must see
+    // the same value the tuning snapshot reports.
+    EXPECT_EQ(alloc.GetEvictionCheckInterval(), std::chrono::seconds(11));
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsOutOfRangeValues) {
+    TempDir tmp("bucket_tuning_range");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+
+    const auto expect_invalid = [&](auto configure) {
+        ImmutableBucketAllocator::RuntimeTuningUpdate update;
+        configure(&update);
+        auto result = alloc.ApplyRuntimeTuning(update);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    };
+
+    expect_invalid([](auto* u) { u->ready_bucket_target = -1; });
+    expect_invalid([](auto* u) { u->ready_bucket_target = 9; });
+    expect_invalid([](auto* u) { u->bucket_allocation_timeout_ms = 0; });
+    expect_invalid([](auto* u) { u->bucket_allocation_timeout_ms = -5; });
+    expect_invalid([](auto* u) { u->bucket_allocation_timeout_ms = 600001; });
+    expect_invalid([](auto* u) {
+        u->bucket_allocation_timeout_ms = std::numeric_limits<int64_t>::max();
+    });
+    expect_invalid([](auto* u) { u->eviction_check_interval_seconds = 0; });
+    expect_invalid([](auto* u) { u->eviction_check_interval_seconds = -1; });
+    expect_invalid([](auto* u) { u->eviction_check_interval_seconds = 3601; });
+    expect_invalid([](auto* u) {
+        u->eviction_check_interval_seconds =
+            std::numeric_limits<int64_t>::max();
+    });
+    expect_invalid([](auto* u) { u->eviction_high_watermark = 1.5; });
+    expect_invalid([](auto* u) { u->eviction_high_watermark = -0.1; });
+    expect_invalid([](auto* u) { u->eviction_low_watermark = 1.5; });
+    expect_invalid([](auto* u) { u->eviction_low_watermark = -0.1; });
+
+    // A rejected update must not have changed anything.
+    const auto tuning = alloc.GetRuntimeTuning();
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 25000);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 1);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningValidatesWatermarksTogether) {
+    TempDir tmp("bucket_tuning_cross");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+
+    // Current: low 0.7, high 0.9. Raising low to the current high is invalid
+    // even though the request itself only mentions low.
+    ImmutableBucketAllocator::RuntimeTuningUpdate equal_low;
+    equal_low.eviction_low_watermark = 0.9;
+    auto equal_result = alloc.ApplyRuntimeTuning(equal_low);
+    ASSERT_FALSE(equal_result.has_value());
+    EXPECT_EQ(equal_result.error(), ErrorCode::INVALID_PARAMS);
+
+    ImmutableBucketAllocator::RuntimeTuningUpdate above_high;
+    above_high.eviction_low_watermark = 0.95;
+    EXPECT_FALSE(alloc.ApplyRuntimeTuning(above_high).has_value());
+
+    // Lowering high below the current low is invalid for the same reason.
+    ImmutableBucketAllocator::RuntimeTuningUpdate below_low;
+    below_low.eviction_high_watermark = 0.5;
+    EXPECT_FALSE(alloc.ApplyRuntimeTuning(below_low).has_value());
+
+    // Moving both together is accepted because the merged result is ordered.
+    ImmutableBucketAllocator::RuntimeTuningUpdate both;
+    both.eviction_high_watermark = 0.5;
+    both.eviction_low_watermark = 0.2;
+    EXPECT_TRUE(alloc.ApplyRuntimeTuning(both).has_value());
+    const auto tuning = alloc.GetRuntimeTuning();
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.5);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.2);
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsEnablingReadyPool) {
+    TempDir tmp("bucket_tuning_ready");
+    ImmutableBucketAllocator alloc;
+    // MakeBucketConfig starts with ready_bucket_target = 0, so no creation
+    // workers exist and the background refill path is unavailable.
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    EXPECT_FALSE(alloc.HasBucketCreateWorkers());
+
+    ImmutableBucketAllocator::RuntimeTuningUpdate enable;
+    enable.ready_bucket_target = 4;
+    auto result = alloc.ApplyRuntimeTuning(enable);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target, 0);
+
+    // Keeping it at zero is no longer a supported runtime update: zero is a
+    // startup-only setting that selects synchronous bucket creation.
+    ImmutableBucketAllocator::RuntimeTuningUpdate keep_zero;
+    keep_zero.ready_bucket_target = 0;
+    auto keep_zero_result = alloc.ApplyRuntimeTuning(keep_zero);
+    ASSERT_FALSE(keep_zero_result.has_value());
+    EXPECT_EQ(keep_zero_result.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsWhenAllocatorRetired) {
+    TempDir tmp("bucket_tuning_retired");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    auto replacement = alloc.RetireAndCreateReplacementAllocator();
+    ASSERT_NE(replacement, nullptr);
+
+    ImmutableBucketAllocator::RuntimeTuningUpdate update;
+    update.bucket_allocation_timeout_ms = 1000;
+    auto result = alloc.ApplyRuntimeTuning(update);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningReadyTargetWithUnlimitedMax) {
+    TempDir tmp("bucket_tuning_unlimited_max");
+    ImmutableBucketAllocator alloc;
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 2;
+    config.bucket_create_concurrency = 1;
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.HasBucketCreateWorkers());
+
+    // max_bucket_count 0 means unlimited, so it must not cap the ready target.
+    // Treating it as a numeric ceiling would reject every positive value.
+    EXPECT_EQ(alloc.SetMaxBucketCount(0)->previous, 8);
+    ImmutableBucketAllocator::RuntimeTuningUpdate grow;
+    grow.ready_bucket_target = 6;
+    auto grown = alloc.ApplyRuntimeTuning(grow);
+    ASSERT_TRUE(grown.has_value()) << toString(grown.error());
+    EXPECT_EQ(grown->current.ready_bucket_target, 6);
+
+    // A positive cap still bounds the ready target.
+    EXPECT_EQ(alloc.SetMaxBucketCount(4)->previous, 0);
+    ImmutableBucketAllocator::RuntimeTuningUpdate too_large;
+    too_large.ready_bucket_target = 5;
+    auto rejected = alloc.ApplyRuntimeTuning(too_large);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+
+    // At the cap itself the update is accepted; only crossing it is rejected.
+    ImmutableBucketAllocator::RuntimeTuningUpdate at_cap;
+    at_cap.ready_bucket_target = 4;
+    EXPECT_TRUE(alloc.ApplyRuntimeTuning(at_cap).has_value());
+}
+
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningShrinksReadyPool) {
+    TempDir tmp("bucket_tuning_ready_shrink");
+    ImmutableBucketAllocator alloc;
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    // A non-zero startup target starts the creation workers and preallocates
+    // ready buckets. Shrinking the target keeps existing ready buckets and
+    // only stops future refill once the target is satisfied.
+    config.ready_bucket_target = 2;
+    config.bucket_create_concurrency = 1;
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.HasBucketCreateWorkers());
+    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target, 2);
+
+    ImmutableBucketAllocator::RuntimeTuningUpdate shrink;
+    shrink.ready_bucket_target = 1;
+    // Snapshot the on-disk footprint before shrinking so the assertion below
+    // can tell "kept" apart from "deleted later in the background".
+    const size_t buckets_before = alloc.GetBucketCount();
+    ASSERT_GE(buckets_before, 2u);
+
+    auto previous = alloc.ApplyRuntimeTuning(shrink);
+    ASSERT_TRUE(previous.has_value()) << toString(previous.error());
+    EXPECT_EQ(previous->previous.ready_bucket_target, 2);
+    EXPECT_EQ(previous->current.ready_bucket_target, 1);
+    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target, 1);
+
+    // Shrinking the target must not delete anything. Both the in-memory bucket
+    // count and the files on disk stay exactly as they were, which is what
+    // separates "keep and let allocation consume them" from "delete the
+    // surplus immediately".
+    EXPECT_EQ(alloc.GetBucketCount(), buckets_before);
+    for (int64_t bucket_id = 0;
+         bucket_id < static_cast<int64_t>(buckets_before); ++bucket_id) {
+        EXPECT_TRUE(std::filesystem::exists(BucketDataFile(tmp, bucket_id)))
+            << "bucket " << bucket_id << " data file was removed by shrink";
+    }
+
+    // Allocation still consumes from the retained ready pool, so the surplus is
+    // usable rather than orphaned.
+    auto desc = alloc.Allocate("post_shrink_key", 4096);
+    ASSERT_TRUE(desc.has_value()) << toString(desc.error());
+    EXPECT_EQ(alloc.GetBucketCount(), buckets_before);
 }
 
 }  // namespace mooncake::test

@@ -13,7 +13,6 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#include "config/transfer_submitter_config.h"
 #include "config/nof_debug_config.h"
 #include "config/fileread_worker_pool_config.h"
 #include "config/nof_worker_pool_config.h"
@@ -1021,7 +1020,16 @@ void TransferEngineOperationState::wait_for_completion() {
             LOG(ERROR) << "Failed to complete transfers after "
                        << timeout_milliseconds << " milliseconds for batch "
                        << batch_id_;
-            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            {
+                // result_ is shared with concurrent completion paths
+                // (is_completed()/check_task_status() hold mutex_ when they
+                // set it, and the event-driven branch above wraps its
+                // set_result_internal() in the same lock). Lock this path
+                // too, or a late completion racing the timeout is a data
+                // race on result_.
+                std::lock_guard<std::mutex> lock(mutex_);
+                set_result_internal(ErrorCode::TRANSFER_FAIL);
+            }
             return;
         }
 
@@ -1074,7 +1082,7 @@ TransferSubmitter::TransferSubmitter(
     TransferEngine& engine, std::shared_ptr<StorageBackend>& backend,
     const std::string& local_hostname, TransferMetric* transfer_metric,
     int numa_socket_id, std::shared_ptr<NVMeoFInitiator> nof_initiator,
-    NofMetric* nof_metric)
+    NofMetric* nof_metric, std::optional<bool> memcpy_enabled)
     : engine_(engine),
       tent_engine_(engine.getTentEngine().get()),
       local_endpoint_(engine.getLocalIpAndPort()),
@@ -1084,16 +1092,14 @@ TransferSubmitter::TransferSubmitter(
       fileread_pool_(std::make_unique<FilereadWorkerPool>(backend)),
       local_hostname_(local_hostname),
       transfer_metric_(transfer_metric) {
-    // Read MC_STORE_MEMCPY environment variable.
-    // When not set, auto-detect based on transport type:
+    // An unset option selects automatically based on transport type:
     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
     //   - RDMA/other transports: disable memcpy (RDMA is more efficient)
-    const auto config = TransferSubmitterConfig::FromEnvironment();
-    if (config.memcpy_enabled_override.has_value()) {
-        memcpy_enabled_ = *config.memcpy_enabled_override;
+    if (memcpy_enabled.has_value()) {
+        memcpy_enabled_ = *memcpy_enabled;
     } else {
         memcpy_enabled_ = engine_.isTcpOnly();
-        LOG(INFO) << "MC_STORE_MEMCPY not set, auto-detected: "
+        LOG(INFO) << "Memcpy selection is automatic: "
                   << (memcpy_enabled_ ? "TCP-only environment, memcpy enabled"
                                       : "non-TCP transport available, memcpy "
                                         "disabled");

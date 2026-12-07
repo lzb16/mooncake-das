@@ -1008,10 +1008,12 @@ cache name must equal the selected source. Entries named `dcache`, `icache`,
 accessing the DFS data path. Thus a healthy vendor mount at `/dfs` cannot mask a
 local or unhealthy vendor mount at `/dfs/path`.
 
-For other filesystems, `MOONCAKE_DFS_ALLOWED_FS_TYPES` selects the exact Linux
-filesystem types permitted for root identity publication. It defaults to
+For all filesystems, `MOONCAKE_DFS_ALLOWED_FS_TYPES` selects the exact Linux
+filesystem types permitted for root identity publication. This allowlist is
+checked before vendor source evidence. It defaults to
 `parastor,storage,kingstorage,hdcfs,storage_uni`; a comma-separated override
-replaces that list. The Master checks the opened root descriptor's filesystem
+replaces that list. For example, `nfs` rejects `storage` even when its source
+has healthy proc evidence, and permits only the exact type `nfs`, not `nfs4`. The Master checks the opened root descriptor's filesystem
 before creating an identity file. Before and after identity publication, the
 path must still resolve to the descriptor's mount ID. Temporary-file creation,
 publication without
@@ -1120,7 +1122,8 @@ is required.
 | `MOONCAKE_DFS_FS_ADAPTER` | Master and clients | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. Falls back to `MOONCAKE_DISTRIBUTED_FS_TYPE`. |
 | `MOONCAKE_DFS_SHARD_COUNT` | Master and clients | `64` | Initial shard count. The master also discovers existing contiguous shard files at startup; running clients open added shards on demand. |
 | `MOONCAKE_DFS_SHARD_CAPACITY` | Master and clients | `4294967296` (4 GiB) | Logical file capacity of each shard in bytes. Each object is allocated wholly within one shard. |
-| `MOONCAKE_DFS_ALIGNMENT` | Master and clients | `4096` | Allocation alignment in bytes; must be a power of two and divide the shard capacity. |
+| `MOONCAKE_DFS_ALIGNMENT` | Master and clients | `4096` | Allocation alignment in bytes; must be a power of two and divide the shard capacity. POSIX bucket DIO requires at least `4096`. |
+| `MOONCAKE_DFS_DIRECT_WRITE_ENABLED` | Clients | `true` | POSIX bucket `O_DIRECT` writes, enabled by default. Non-POSIX adapters such as hf3fs keep their native path. If POSIX DIO is unsupported, writes fail; set this to `false` and restart the client to use page-cache buffered writes. |
 | `MOONCAKE_DFS_SINGLE_TENANT` | Master and clients | `true` | Currently must remain `true`. |
 | `MOONCAKE_DFS_EVICTION_ENABLED` | Master | `true` | Enable DFS allocator eviction. |
 | `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK` | Master | `0.9` | Usage ratio that triggers eviction. |
@@ -1205,9 +1208,12 @@ fragmentation.
 
 For `Put`, `BatchPut`, `Upsert`, and `BatchUpsert`, the client writes requested
 memory and NoF replicas, stages device buffers to host memory when necessary,
-and then performs positional DFS writes. A successful request means the
-requested DFS `WriteAt` operations completed. It does **not** imply that an
-additional `fsync` completed. Batch operations isolate failures by key; a
+and then performs positional DFS writes. POSIX bucket clients use synchronous
+`O_DIRECT` writes by default (`MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true`). Set it
+to `false` and restart the client to use buffered writes. Non-POSIX adapters
+retain their native path. A successful request means the requested DFS write
+operations completed. It does **not** imply that an additional `fsync`
+completed. Batch operations isolate failures by key; a
 failed key is revoked without downgrading successful keys.
 
 For a same-size `Upsert`, if either the existing object or the new request has
