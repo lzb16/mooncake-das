@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 
+#include <cstdlib>
 #include <mutex>
 
 #include "ext/shared_library.h"
@@ -25,6 +26,10 @@ struct DfeState {
 DfeState& State() {
     static DfeState* state = new DfeState();
     return *state;
+}
+
+const char* PublicGetEnv(void*, const char* name) {
+    return name == nullptr ? nullptr : std::getenv(name);
 }
 
 const char* StatusName(int status) {
@@ -85,7 +90,8 @@ void Load() {
     state.ext.abi_version = MOONCAKE_DFE_ABI_VERSION;
     state.ext.struct_size = sizeof(state.ext);
     const int rc = get_provider(&state.ext);
-    if (rc != MOONCAKE_EXT_STATUS_OK || state.ext.io_batch == nullptr ||
+    if (rc != MOONCAKE_EXT_STATUS_OK || state.ext.initialize == nullptr ||
+        state.ext.io_batch == nullptr ||
         state.ext.align_batch_offset == nullptr ||
         state.ext.prepare_bucket_write == nullptr ||
         state.ext.seal_bucket == nullptr ||
@@ -96,6 +102,16 @@ void Load() {
                            : StatusName(rc);
         LOG(WARNING) << "dfe_provider=disabled reason=abi_mismatch path=" << path
                      << " status=" << state.detail;
+        return;
+    }
+
+    mooncake_ext_env env{&PublicGetEnv, nullptr};
+    const int init_rc = state.ext.initialize(state.ext.user_data, &env);
+    if (init_rc != MOONCAKE_EXT_STATUS_OK) {
+        state.state = "invalid_configuration";
+        state.detail = StatusName(init_rc);
+        LOG(WARNING) << "dfe_provider=disabled reason=invalid_configuration path="
+                     << path << " status=" << state.detail;
         return;
     }
 

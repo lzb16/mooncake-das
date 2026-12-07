@@ -18,6 +18,12 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
+int FakeInitialize(void*, const mooncake_ext_env* environment) {
+    return environment != nullptr && environment->get != nullptr
+               ? MOONCAKE_EXT_STATUS_OK
+               : MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+}
+
 int FakeIoBatch(void* /*user_data*/, const mooncake_ext_io_request* requests,
                 mooncake_ext_io_result* results, size_t request_count) {
     for (size_t i = 0; i < request_count; ++i) {
@@ -98,6 +104,7 @@ mooncake_dfe_extension_get(mooncake_dfe_ext* extension) {
         return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
     }
     extension->user_data = nullptr;
+    extension->initialize = &FakeInitialize;
     extension->io_batch = &FakeIoBatch;
     extension->align_batch_offset = &FakeAlignBatchOffset;
     extension->prepare_bucket_write = &FakePrepareBucketWrite;

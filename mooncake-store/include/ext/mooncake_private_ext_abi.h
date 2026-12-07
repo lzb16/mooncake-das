@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define MOONCAKE_DFE_ABI_VERSION 5u
+#define MOONCAKE_DFE_ABI_VERSION 6u
 #define MOONCAKE_AHE_ABI_VERSION 1u
 
 enum {
@@ -145,6 +145,22 @@ typedef struct mooncake_ext_buffer_policy {
 } mooncake_ext_buffer_policy;
 
 /**
+ * Public-side raw environment accessor. The provider owns parsing, validation,
+ * defaults, and diagnostics for its private-only variables. The pointer is
+ * valid only during the initialization call.
+ */
+typedef const char* (*mooncake_ext_env_get)(void* context, const char* name);
+
+typedef struct mooncake_ext_env {
+    mooncake_ext_env_get get;
+    void* context;
+} mooncake_ext_env;
+
+/** Provider-owned configuration initialized once after the ABI handshake. */
+typedef int (*mooncake_ext_initialize)(void* user_data,
+                                       const mooncake_ext_env* env);
+
+/**
  * @brief DFS data-plane extension.
  *
  * The provider must implement the complete DFS data-plane contract exposed by
@@ -155,6 +171,9 @@ typedef struct mooncake_dfe_ext {
     uint32_t abi_version;
     uint32_t struct_size;
     void* user_data;
+
+    /** Initialize and validate provider-owned environment configuration. */
+    mooncake_ext_initialize initialize;
 
     /** Batched read/write. `requests[i].op` selects the direction. */
     int (*io_batch)(void* user_data, const mooncake_ext_io_request* requests,
