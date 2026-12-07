@@ -16,6 +16,8 @@
 #include <variant>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "replica.h"
 
 namespace mooncake {

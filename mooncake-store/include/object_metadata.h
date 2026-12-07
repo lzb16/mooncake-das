@@ -3,8 +3,9 @@
 // ObjectMetadata: the per-object metadata envelope.
 //
 // Moved out of MasterService so the service and the per-object metadata
-// module share one definition. The envelope owns the object identity, the
-// authoritative read lease and the soft-pin state.
+// module share one definition. The envelope owns the object's content, the
+// authoritative read lease and the soft-pin state; its tenant and key are
+// owned by the Namespace and route::KeySlot that hold it.
 // The object's content and the replicas holding it live in the envelope's
 // single ObjectPart.
 //
@@ -28,13 +29,14 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "common/heap_optional.h"
 #include "master_metric_manager.h"
 #include "metadata/group_lease.h"
 #include "mutex.h"
 #include "object_part.h"
 #include "replica.h"
-#include "tenant_id.h"
 #include "types.h"
 
 namespace mooncake {
