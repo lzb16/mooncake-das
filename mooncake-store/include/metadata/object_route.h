@@ -511,6 +511,20 @@ class ObjectRoute {
         std::function<size_t(std::string_view payload, KeySlot& slot)>;
     void set_lift_decoder(LiftDecoder d) { lift_decoder_ = std::move(d); }
 
+    // PoC: the evict callback is called from the eviction path (Evict()) BEFORE
+    // the in-memory record is reset, so the owner (MasterService) can release
+    // any per-key resources whose lifetime should track residency — notably the
+    // DFS allocator's key index entry, which otherwise accumulates one entry
+    // per key ever written (each ~300 B) and is never reclaimed by metadata
+    // eviction alone. The callback receives the key and the metadata (with DFS
+    // replica descriptors) so the owner can Free() the DFS allocator entries.
+    // The rocksdb backing copy is preserved (Evict keeps it), so a later read
+    // lifts the key back; the DFS data on disk is not freed (Free only drops the
+    // index entry + tombstones the bucket slot, not the file).
+    using EvictCallback =
+        std::function<void(std::string_view key, const ObjectMetadata& metadata)>;
+    void set_evict_callback(EvictCallback cb) { evict_callback_ = std::move(cb); }
+
     template <LockMode kMode>
     class Cursor;
 
@@ -645,6 +659,10 @@ class ObjectRoute {
 
     // The injected lift decoder (set via set_lift_decoder).
     LiftDecoder lift_decoder_;
+    // The injected evict callback (set via set_evict_callback). Called from
+    // Evict() before the record is reset, so the owner can release per-key
+    // resources (e.g. DFS allocator key index) that track residency.
+    EvictCallback evict_callback_;
 
     // Lift `key`'s payload from the backing store and publish it into a slot,
     // returning a handle on the slot (empty if absent on disk). Called by
@@ -737,6 +755,17 @@ void Guard<kMode>::Evict() const
     if (!has_object()) {
         LOG(FATAL) << "Evict on key " << key() << ", which holds no object";
     }
+    // Notify the owner BEFORE the record is reset, so it can release per-key
+    // resources that track residency — notably the DFS allocator's key index
+    // entry (each ~300 B, otherwise leaks one per key ever written). The
+    // callback receives the metadata (with DFS replica descriptors) so the
+    // owner can Free() the DFS entries. The rocksdb copy is preserved (Evict
+    // keeps it), and Free only drops the index entry, not the on-disk data.
+    if (route_->evict_callback_) {
+        route_->evict_callback_(key(), metadata());
+    }
+    // PoC: count the eviction for the periodic metric (mem -> rocksdb).
+    MasterMetricManager::instance().inc_metadata_evicted();
     // Memory-only teardown: clear the record, drop group membership, unlink
     // the resident LRU hook, credit resident counters — but KEEP the backing
     // (rocksdb) copy. The guard's release (MakeEvictionGuard handed it out)
@@ -1106,6 +1135,8 @@ inline SlotHandle ObjectRoute::LiftFromBacking(std::string_view key) const {
     // victim.
     SlotHandle handle(stripe, slot);
     wl.unlock();
+    // PoC: count the lift (rocksdb -> mem) for the periodic metric.
+    MasterMetricManager::instance().inc_metadata_lifted();
     MaybeEvict();
     return handle;
 }

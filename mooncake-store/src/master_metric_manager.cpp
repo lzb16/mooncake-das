@@ -110,6 +110,12 @@ MasterMetricManager::MasterMetricManager()
       soft_pin_key_count_(
           "master_soft_pin_key_count",
           "Total number of soft-pinned keys managed by the master"),
+      backing_key_count_("master_backing_key_count",
+                         "PoC: total keys in the rocksdb backing store (full set)"),
+      metadata_evicted_count_("master_metadata_evicted_count",
+                              "PoC: cumulative metadata records evicted from mem to rocksdb"),
+      metadata_lifted_count_("master_metadata_lifted_count",
+                             "PoC: cumulative metadata records lifted from rocksdb back to mem"),
       // Initialize Histogram (4KB, 64KB, 256KB, 1MB, 4MB, 16MB, 64MB)
       value_size_distribution_(
           "master_value_size_bytes", "Distribution of object value sizes",
@@ -1396,6 +1402,16 @@ int64_t MasterMetricManager::get_key_count() { return key_count_.value(); }
 
 int64_t MasterMetricManager::get_soft_pin_key_count() {
     return soft_pin_key_count_.value();
+}
+
+void MasterMetricManager::set_backing_key_count(int64_t val) {
+    backing_key_count_.update(val);
+}
+void MasterMetricManager::inc_metadata_evicted(int64_t val) {
+    metadata_evicted_count_.inc(val);
+}
+void MasterMetricManager::inc_metadata_lifted(int64_t val) {
+    metadata_lifted_count_.inc(val);
 }
 
 // Cluster Metrics
@@ -2914,6 +2930,9 @@ std::string MasterMetricManager::get_summary_string(
     int64_t dfs_files = dfs_file_count_.value();
     int64_t keys = key_count_.value();
     int64_t soft_pin_keys = soft_pin_key_count_.value();
+    int64_t backing_keys = backing_key_count_.value();
+    int64_t meta_evicted = metadata_evicted_count_.value();
+    int64_t meta_lifted = metadata_lifted_count_.value();
     int64_t active_clients = active_clients_.value();
 
     // Request counters
@@ -3221,7 +3240,10 @@ std::string MasterMetricManager::get_summary_string(
         }
         ss << " files=" << dfs_files;
     }
-    ss << " | Keys: " << keys << " (soft-pinned: " << soft_pin_keys << ")";
+    ss << " | Keys: " << keys << " (soft-pinned: " << soft_pin_keys << ")"
+       << " | BackingKeys: " << backing_keys
+       << " | MetaEvict: " << meta_evicted
+       << " | MetaLift: " << meta_lifted;
     ss << " | Clients: " << active_clients;
 
     // Request summary - rate per second of the last window

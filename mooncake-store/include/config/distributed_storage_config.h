@@ -42,6 +42,15 @@ struct DistributedStorageConfig {
     // BUCKET mode only: upper bound on live buckets. Also the fixed
     // denominator for eviction watermarks, so it must be > 0.
     int64_t max_bucket_count = 256;
+    // Cap on the number of keys the DFS allocator tracks in its in-memory key
+    // index (key_index_ + per-bucket entries). Each key costs ~300 B of index,
+    // so without a cap a write-heavy workload leaks resident memory in
+    // proportion to total keys written, independent of DFS disk usage (which
+    // stays far below the byte watermark). When the index exceeds this count,
+    // bucket eviction fires (dropping the coldest buckets and their keys).
+    // 0 = unbounded (the shipped behavior). Set via
+    // MOONCAKE_DFS_MAX_KEY_INDEX_ENTRIES.
+    size_t max_key_index_entries = 0;
     // BUCKET mode only: desired number of preallocated buckets kept ready for
     // the next rollover, capped by the available bucket count. Zero disables
     // background precreation.

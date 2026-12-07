@@ -181,6 +181,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void UpdateAccess(const std::string& key,
                       const DistributedFSDescriptor& descriptor) override;
 
+    // Erases both the key_index_ entry and the per-bucket entries entry (no
+    // tombstone), bounding per-key index memory. See DfsAllocatorInterface.
+    void ReleaseKeyIndex(const std::string& key,
+                         const DistributedFSDescriptor& descriptor) override;
+
     bool IsEvictionEnabled() const override { return eviction_enabled_; }
 
     std::chrono::seconds GetEvictionCheckInterval() const override {
@@ -534,6 +539,15 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     double eviction_high_watermark_ = 0.9;
     double eviction_low_watermark_ = 0.7;
     std::chrono::seconds eviction_check_interval_{5};
+    // Cap on the number of keys tracked in `key_index_` (+ per-bucket entries).
+    // Each key costs ~300 B of index (two unordered_map nodes + the key string),
+    // so without a cap the DFS allocator leaks resident memory in proportion to
+    // total keys written — independent of DFS disk usage, which stays far below
+    // the byte watermark in a write-heavy workload. When the index exceeds this
+    // count, eviction fires (dropping the coldest buckets, their entries, and
+    // their on-disk data) just as it does on the byte watermark. 0 = unbounded
+    // (the shipped behavior).
+    size_t max_key_index_entries_ = 0;
 
     mutable std::mutex mutex_;
     // Serializes `.meta` writes and eviction deletion. Flush and eviction both

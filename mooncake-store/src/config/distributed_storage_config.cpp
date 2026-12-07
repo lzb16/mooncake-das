@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -178,6 +179,21 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         Variables::MOONCAKE_DFS_BUCKET_CAPACITY, config.bucket_capacity);
     config.max_bucket_count = Environ::ReadOr(
         Variables::MOONCAKE_DFS_MAX_BUCKET_COUNT, config.max_bucket_count);
+    // Cap on the DFS allocator's in-memory key index (entry count). Bounds the
+    // ~300 B/key index overhead that otherwise grows without bound in
+    // write-heavy workloads (the byte watermark is never reached).
+    {
+        const char* env = std::getenv("MOONCAKE_DFS_MAX_KEY_INDEX_ENTRIES");
+        if (env != nullptr && *env != '\0') {
+            try {
+                config.max_key_index_entries =
+                    static_cast<size_t>(std::stoull(env, nullptr, 10));
+            } catch (const std::exception&) {
+                LOG(WARNING) << "Invalid MOONCAKE_DFS_MAX_KEY_INDEX_ENTRIES='"
+                             << env << "', using default (unbounded)";
+            }
+        }
+    }
     config.alignment =
         Environ::ReadOr(Variables::MOONCAKE_DFS_ALIGNMENT, config.alignment);
     config.single_tenant = Environ::ReadOr(

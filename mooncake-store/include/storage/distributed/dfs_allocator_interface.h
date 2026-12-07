@@ -68,6 +68,21 @@ class DfsAllocatorInterface {
     virtual void UpdateAccess(const std::string& key,
                               const DistributedFSDescriptor& descriptor) = 0;
 
+    // Release the key's index entries (key_index_ + per-bucket entries) without
+    // leaving a tombstone. Called by the metadata-cache evict path when a key's
+    // in-memory record is dropped but the DFS data stays (the key is still in
+    // rocksdb and can be lifted back). Unlike Free(), this also erases the
+    // per-bucket entry (not just key_index_), bounding the ~176 B per-key
+    // bucket-entry overhead that Free() leaves as a tombstone. Safe because the
+    // master's authority is its own metadata (in rocksdb), not the bucket .meta
+    // file; a later lift uses the rocksdb descriptor, not the bucket entry.
+    // Default no-op (SHARD allocator has no per-bucket entries to leak).
+    virtual void ReleaseKeyIndex(const std::string& key,
+                                 const DistributedFSDescriptor& descriptor) {
+        (void)key;
+        (void)descriptor;
+    }
+
     virtual bool IsEvictionEnabled() const = 0;
     virtual std::chrono::seconds GetEvictionCheckInterval() const = 0;
     virtual uint64_t GetUsedBytes() const = 0;

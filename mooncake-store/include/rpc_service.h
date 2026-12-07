@@ -61,6 +61,9 @@ class WrappedMasterService {
     CalcCacheStats();
 
     void RefreshDfsMetrics() const;
+    // PoC: total keys in the rocksdb backing store (across all tenants), for
+    // periodic metric printing. 0 when no backing is configured.
+    [[nodiscard]] size_t GetBackingKeyCount() const;
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys,

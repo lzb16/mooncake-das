@@ -35,6 +35,9 @@ class RocksdbMetadataBackingStore final : public MetadataBackingStore {
     size_t ScanTenant(std::string_view tenant, const ScanFn& fn) const override;
     size_t Count(std::string_view tenant) const override;
 
+    // Diagnostic: log rocksdb's memory breakdown (throttled by counter).
+    void LogMemoryUsage(size_t& counter, size_t log_every = 100000) const;
+
    private:
     // PIMPL: the rocksdb::DB and WriteOptions live in the .cpp. Opaque handle
     // avoids exposing rocksdb headers (and its custom namespace) here.

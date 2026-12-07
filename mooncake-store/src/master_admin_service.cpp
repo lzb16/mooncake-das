@@ -724,8 +724,12 @@ void MasterAdminServer::RefreshStorageMetrics() const {
     metrics.project_storage_usage(storage);
     if (runtime.service_available && runtime.service) {
         runtime.service->RefreshDfsMetrics();
+        // PoC: update the rocksdb backing key count for the periodic summary.
+        metrics.set_backing_key_count(
+            static_cast<int64_t>(runtime.service->GetBackingKeyCount()));
     } else {
         metrics.set_dfs_storage_usage(0, 0, false);
+        metrics.set_backing_key_count(0);
     }
 }
 

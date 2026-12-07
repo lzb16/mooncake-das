@@ -186,6 +186,10 @@ void WrappedMasterService::RefreshDfsMetrics() const {
     master_service_.RefreshDfsMetrics();
 }
 
+size_t WrappedMasterService::GetBackingKeyCount() const {
+    return master_service_.GetBackingKeyCount();
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
     const std::string& key, const std::string& tenant_id) {
     return execute_rpc(

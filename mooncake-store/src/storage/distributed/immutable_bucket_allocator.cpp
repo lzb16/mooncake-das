@@ -196,6 +196,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     eviction_high_watermark_ = config.eviction_high_watermark;
     eviction_low_watermark_ = config.eviction_low_watermark;
     eviction_check_interval_ = config.eviction_check_interval;
+    max_key_index_entries_ = config.max_key_index_entries;
 
     std::error_code ec;
     if (!std::filesystem::is_directory(fsdir_, ec) || ec) {
@@ -1561,6 +1562,36 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     MarkMetaDirtyLocked(*bucket);
 }
 
+void ImmutableBucketAllocator::ReleaseKeyIndex(
+    const std::string& key, const DistributedFSDescriptor& descriptor) {
+    if (!initialized_.load(std::memory_order_acquire)) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Erase the global key_index_ entry.
+    key_index_.erase(key);
+    // Erase the per-bucket entries entry (no tombstone). Find the bucket via
+    // the descriptor's shard_idx (which carries the bucket id in BUCKET mode).
+    const auto bucket_id = static_cast<int64_t>(descriptor.shard_idx);
+    auto bucket_it = buckets_.find(bucket_id);
+    if (bucket_it == buckets_.end()) return;
+    auto& bucket = bucket_it->second;
+    auto entry_it = bucket->entries.find(key);
+    if (entry_it == bucket->entries.end()) return;
+    // Adjust bookkeeping so the bucket's live_bytes/pending stay consistent.
+    if (entry_it->second.state == BucketEntryState::PENDING &&
+        bucket->pending_entries > 0) {
+        --bucket->pending_entries;
+    }
+    if (IsLive(entry_it->second.state) &&
+        bucket->live_bytes >= entry_it->second.reserved_size) {
+        bucket->live_bytes -= entry_it->second.reserved_size;
+    } else if (IsLive(entry_it->second.state)) {
+        bucket->live_bytes = 0;
+    }
+    bucket->entries.erase(entry_it);
+    MarkMetaDirtyLocked(*bucket);
+}
+
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
     if (!fs_adapter_) return 0;
 
@@ -1634,6 +1665,12 @@ void ImmutableBucketAllocator::UpdateAccess(
     if (!initialized_.load(std::memory_order_acquire)) return;
 
     std::lock_guard<std::mutex> lock(mutex_);
+    // PoC: a key whose key_index_ entry was released by ReleaseKeyIndex
+    // (metadata-cache eviction) is not an error here — the DFS data is still
+    // on disk, the master just no longer tracks it in the index. Touching its
+    // LRU is meaningless (no entry to touch), so silently skip it rather than
+    // logging an ERROR via FindMatchingEntryLocked.
+    if (key_index_.find(key) == key_index_.end()) return;
     BucketPtr bucket;
     auto* entry = FindMatchingEntryLocked(key, descriptor, &bucket);
     if (entry == nullptr || !IsLive(entry->state)) return;
@@ -1901,10 +1938,26 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             if (usage >= eviction_high_watermark_) {
                 eviction_active_ = true;
             }
+            // Entry-count watermark: trigger eviction when the key index grows
+            // past its cap, even if disk usage is far below the byte watermark.
+            // This bounds the DFS allocator's resident memory (each key costs
+            // ~300 B of index) in write-heavy workloads where the byte
+            // watermark is never reached. Disabled when max_key_index_entries_
+            // is 0.
+            if (max_key_index_entries_ > 0 &&
+                key_index_.size() >= max_key_index_entries_) {
+                eviction_active_ = true;
+            }
             if (!eviction_active_) return pending;
             if (usage <= eviction_low_watermark_) {
-                eviction_active_ = false;
-                return pending;
+                // Only stand down on the byte watermark; the entry-count
+                // watermark is checked again next tick, so a size that is still
+                // over the cap keeps evicting.
+                if (max_key_index_entries_ == 0 ||
+                    key_index_.size() < max_key_index_entries_) {
+                    eviction_active_ = false;
+                    return pending;
+                }
             }
         }
 

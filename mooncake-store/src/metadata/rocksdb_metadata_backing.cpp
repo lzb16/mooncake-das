@@ -2,12 +2,15 @@
 
 #include <glog/logging.h>
 
+#include <rocksdb/cache.h>
 #include <rocksdb/db.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/merge_operator.h>
 #include <rocksdb/options.h>
 #include <rocksdb/slice.h>
 #include <rocksdb/table.h>
+#include <rocksdb/utilities/memory_util.h>
+#include <rocksdb/write_buffer_manager.h>
 #include <rocksdb/write_batch.h>
 
 #include <cstdint>
@@ -99,6 +102,13 @@ struct RocksdbMetadataBackingStore::Impl {
     std::unique_ptr<rocksdb::DB> db;
     rocksdb::WriteOptions wo_async;
     rocksdb::WriteOptions wo_sync;
+    // Shared block cache + write buffer manager, owned here so they outlive the
+    // DB. Without these rocksdb defaults to max_open_files=-1 (every SST's
+    // table reader — and its index/filter blocks — pinned for good) and an
+    // unbounded memtable budget, which leaks resident memory in proportion to
+    // the number of SST files (i.e. total keys written), not the resident set.
+    std::shared_ptr<rocksdb::Cache> block_cache;
+    std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager;
 };
 
 RocksdbMetadataBackingStore::RocksdbMetadataBackingStore(
@@ -133,9 +143,39 @@ std::unique_ptr<RocksdbMetadataBackingStore> RocksdbMetadataBackingStore::Open(
     db_options.create_if_missing = !config.rocksdb_read_only;
     db_options.merge_operator = std::make_shared<Int64AddMergeOperator>();
 
+    // Bound rocksdb's own memory so it does not grow unbounded with the number
+    // of SST files (i.e. total keys written). Without these the defaults are
+    // max_open_files=-1 (every SST's table reader — and its index/filter blocks
+    // — pinned for good) and an unbounded memtable budget, which leaks resident
+    // memory in proportion to total writes, not the resident set. The cache and
+    // WBM are shared/persisted on Impl so they outlive the DB.
+    auto impl = std::make_unique<Impl>();
+    // A single block cache shared by the table factory. 64 MiB is enough for
+    // metadata (small values, hot keys); the index/filter blocks also live here
+    // (cache_index_and_filter_blocks=true) so they are capped, not pinned.
+    impl->block_cache = rocksdb::NewLRUCache(64 * 1024 * 1024);
+    // Cap total memtable memory at 64 MiB; excess flushes to SST.
+    impl->write_buffer_manager =
+        std::make_shared<rocksdb::WriteBufferManager>(64 * 1024 * 1024,
+                                                       impl->block_cache);
+    db_options.write_buffer_manager = impl->write_buffer_manager;
+    db_options.write_buffer_size = 16 * 1024 * 1024;   // 16 MiB per memtable
+    db_options.max_write_buffer_number = 4;
+    // Limit open SST files so table readers (and their pinned index/filter) do
+    // not accumulate without bound. With cache_index_and_filter_blocks=true the
+    // index/filter of a closed reader evict from the cache, not from resident
+    // memory.
+    db_options.max_open_files = 256;
+
     rocksdb::BlockBasedTableOptions table_options;
     table_options.filter_policy.reset(
         rocksdb::NewBloomFilterPolicy(10.0, false));
+    // Pin index/filter blocks in the (bounded) block cache instead of pinning
+    // them in each table reader for the reader's lifetime. Without this +
+    // max_open_files, every SST's index/filter stays resident forever.
+    table_options.cache_index_and_filter_blocks = true;
+    table_options.cache_index_and_filter_blocks_with_high_priority = true;
+    table_options.block_cache = impl->block_cache;
     db_options.table_factory.reset(
         rocksdb::NewBlockBasedTableFactory(table_options));
 
@@ -152,7 +192,6 @@ std::unique_ptr<RocksdbMetadataBackingStore> RocksdbMetadataBackingStore::Open(
                    << config.rocksdb_path << "': " << status.ToString();
         return nullptr;
     }
-    auto impl = std::make_unique<Impl>();
     impl->db.reset(db_raw);
     impl->wo_sync.sync = true;
     return std::unique_ptr<RocksdbMetadataBackingStore>(
@@ -179,6 +218,7 @@ std::optional<std::string> RocksdbMetadataBackingStore::Get(
 void RocksdbMetadataBackingStore::Put(std::string_view tenant,
                                       std::string_view key,
                                       std::string_view payload) {
+    static size_t put_counter = 0;
     const std::string meta_key = ObjectMetaKey(tenant, key);
     // Determine insert vs overwrite so the full-set count stays accurate.
     rocksdb::PinnableSlice existing;
@@ -198,6 +238,8 @@ void RocksdbMetadataBackingStore::Put(std::string_view tenant,
         LOG(WARNING) << "RocksdbMetadataBackingStore::Put failed: "
                      << status.ToString();
     }
+    // Diagnostic: log rocksdb's memory breakdown every 200k puts.
+    LogMemoryUsage(put_counter, 200000);
 }
 
 void RocksdbMetadataBackingStore::Erase(std::string_view tenant,
@@ -258,6 +300,24 @@ size_t RocksdbMetadataBackingStore::Count(std::string_view tenant) const {
     if (status.IsNotFound() || !status.ok()) return 0;
     return static_cast<size_t>(DecodeInt64(
         std::string_view(value.data(), value.size())));
+}
+
+// Diagnostic: log rocksdb's own memory breakdown (memtable, table readers,
+// block cache) so a resident-memory leak can be attributed to rocksdb vs the
+// master process. Throttled to once per `log_every` calls.
+void RocksdbMetadataBackingStore::LogMemoryUsage(size_t& counter,
+                                                 size_t log_every) const {
+    if (++counter % log_every != 0) return;
+    std::map<rocksdb::MemoryUtil::UsageType, uint64_t> usage;
+    std::vector<rocksdb::DB*> dbs = {impl_->db.get()};
+    std::unordered_set<const rocksdb::Cache*> caches = {impl_->block_cache.get()};
+    rocksdb::MemoryUtil::GetApproximateMemoryUsageByType(dbs, caches, &usage);
+    LOG(INFO) << "RocksdbMemoryUsage: memtable="
+              << usage[rocksdb::MemoryUtil::kMemTableTotal]
+              << " table_readers="
+              << usage[rocksdb::MemoryUtil::kTableReadersTotal]
+              << " cache="
+              << usage[rocksdb::MemoryUtil::kCacheTotal];
 }
 
 }  // namespace mooncake::route

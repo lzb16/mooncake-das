@@ -137,6 +137,12 @@ class MasterService {
     ~MasterService();
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
+    // PoC: total key count in the rocksdb backing store (across all tenants),
+    // for periodic metric printing alongside the resident key count. Returns 0
+    // when no backing store is configured. Each call does one rocksdb Get per
+    // tenant (cheap, the count is a merged int64), so it is safe in the metric
+    // tick.
+    [[nodiscard]] size_t GetBackingKeyCount() const;
     std::vector<TenantQuotaSnapshot> ListTenantQuotaSnapshots() const;
     std::optional<TenantQuotaSnapshot> GetTenantQuotaSnapshot(
         const TenantId& tenant_id) const;
@@ -1363,6 +1369,7 @@ class MasterService {
         // behavior (default LeaseEvictionIndex) is preserved.
         if (metadata_backing_ != nullptr) {
             ns->set_persist_callback(MakePersistCallback());
+            ns->set_evict_callback(MakeEvictCallback());
         }
         return ns;
     }};
@@ -2580,6 +2587,13 @@ class MasterService {
     // Builds the persist callback injected into each Namespace: serializes the
     // ObjectMetadata to MetadataPayload and writes it to the backing store.
     metadata::Namespace::PersistCallback MakePersistCallback();
+    // Builds the evict callback injected into each Namespace: when metadata
+    // eviction drops a key's in-memory record, Free() the key's DFS allocator
+    // index entry so the DFS key index does not accumulate one entry per key
+    // ever written (~300 B each). The DFS data on disk is not freed (Free only
+    // tombstones the bucket slot); a later read lifts the key from rocksdb with
+    // its original DFS descriptor.
+    route::ObjectRoute::EvictCallback MakeEvictCallback();
     ErrorCode InitializeBatchOpLogWriter(std::shared_ptr<HaKvBackend> backend,
                                          bool require_fenced_writer);
     tl::expected<uint64_t, ErrorCode> AppendOpLogVisibleBeforeDurable(

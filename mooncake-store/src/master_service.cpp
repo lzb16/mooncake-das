@@ -1215,6 +1215,16 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     return snapshot;
 }
 
+size_t MasterService::GetBackingKeyCount() const {
+    if (metadata_backing_ == nullptr) return 0;
+    size_t total = 0;
+    namespaces_.Visit([&](const TenantId& /*tenant_id*/,
+                          metadata::Namespace& ns) {
+        total += ns.objects.ObjectCountTotal();
+    });
+    return total;
+}
+
 auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
     ErrorCode mount_result = ErrorCode::INTERNAL_ERROR;
@@ -12157,6 +12167,31 @@ metadata::Namespace::PersistCallback MasterService::MakePersistCallback() {
                 ? std::string(TenantId::kDefaultValue)
                 : metadata.tenant_id.value();
         metadata_backing_->Put(tenant, key, payload);
+    };
+}
+
+// The evict callback: when metadata eviction drops a key's in-memory record,
+// Free() the key's DFS allocator index entries so the DFS key index does not
+// accumulate one entry per key ever written (~300 B each, leaking ~1.5 GB at
+// 5M keys). Free() only tombstones the bucket slot — the DFS data file is not
+// freed, so a later read lifts the key from rocksdb with its original DFS
+// descriptor and the descriptor remains valid (reads go through the file path
+// + offset, not the key index). Captures `this` to reach dfs_allocator_.
+route::ObjectRoute::EvictCallback MasterService::MakeEvictCallback() {
+    return [this](std::string_view key, const ObjectMetadata& metadata) {
+        if (dfs_allocator_ == nullptr) return;
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            if (!replica.is_dfs_replica()) continue;
+            // ReleaseKeyIndex erases both the key_index_ entry AND the
+            // per-bucket entries entry (no tombstone), bounding the ~312 B
+            // per-key DFS index overhead. Unlike Free(), it does not leave a
+            // tombstone in the bucket — safe here because the master's
+            // authority is its rocksdb metadata, not the bucket .meta file, and
+            // a later lift uses the rocksdb descriptor. The DFS data file is
+            // not freed (ReleaseKeyIndex only drops the index entry).
+            dfs_allocator_->ReleaseKeyIndex(std::string(key),
+                                            replica.get_dfs_descriptor());
+        }
     };
 }
 

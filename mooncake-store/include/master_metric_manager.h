@@ -178,6 +178,10 @@ class MasterMetricManager {
     void observe_value_size(int64_t size);
     int64_t get_key_count();
     int64_t get_soft_pin_key_count();
+    // PoC: backing (rocksdb) key count + cumulative evict/lift counters.
+    void set_backing_key_count(int64_t val);
+    void inc_metadata_evicted(int64_t val = 1);
+    void inc_metadata_lifted(int64_t val = 1);
 
     // Cluster Metrics
     void inc_active_clients(int64_t val = 1);
@@ -692,6 +696,15 @@ class MasterMetricManager {
     // Key/Value Metrics
     ylt::metric::gauge_t key_count_;
     ylt::metric::gauge_t soft_pin_key_count_;
+    // PoC: keys in the rocksdb backing store (full set), vs key_count_ which is
+    // the resident (in-memory) count. Printed in the periodic summary so the
+    // eviction/ lift behavior is visible: resident stays bounded while backing
+    // grows with total writes.
+    ylt::metric::gauge_t backing_key_count_;
+    // PoC: cumulative eviction (memory-only teardown) and lift (read-miss
+    // restore from backing) counters, so the mem<->rocksdb flow is visible.
+    ylt::metric::counter_t metadata_evicted_count_;
+    ylt::metric::counter_t metadata_lifted_count_;
     ylt::metric::histogram_t value_size_distribution_;
 
     // Cluster Metrics

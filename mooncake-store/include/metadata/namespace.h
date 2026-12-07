@@ -85,6 +85,13 @@ class Namespace final : private route::RouteObserver {
         persist_callback_ = std::move(cb);
     }
 
+    // PoC: inject the evict callback (releases per-key resources that track
+    // residency, e.g. the DFS allocator's key index, when metadata eviction
+    // drops the in-memory record). Forwarded to the route's evict_callback.
+    void set_evict_callback(route::ObjectRoute::EvictCallback cb) {
+        objects.set_evict_callback(std::move(cb));
+    }
+
     // The policy's say on the object `guard` holds taking `bytes` more memory,
     // asked before the memory is allocated; zero bytes asks only whether the
     // namespace admits writes. Always granted without a policy.
