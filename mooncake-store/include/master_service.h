@@ -1778,6 +1778,8 @@ class MasterService {
     bool RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                       std::stop_token stop);
     bool DfsBucketMetadataRecoveryPending() const;
+    bool DfsRecoveryDiscardPending(const std::string& key) const;
+    bool DfsRecoveryDiscardsPending() const;
     uint8_t DfsAccessMask() const;
     bool DfsReadAllowed() const { return (DfsAccessMask() & 1) != 0; }
     bool DfsWriteAllowed() const { return (DfsAccessMask() & 2) != 0; }
@@ -2991,6 +2993,8 @@ class MasterService {
     std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};
     std::chrono::seconds dfs_recovery_retry_interval_{5};
     std::shared_ptr<DfsBucketRecovery> dfs_bucket_recovery_;
+    std::function<void(std::chrono::steady_clock::time_point)>
+        dfs_registration_group_hook_for_testing_;
     std::jthread dfs_bucket_recovery_thread_;
 };
 

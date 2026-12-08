@@ -1803,24 +1803,23 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         return true;
     };
     auto remounted = attempt_remount();
-    constexpr auto kStateLockRetryBudget = std::chrono::milliseconds(100);
     const auto retry_start = std::chrono::steady_clock::now();
-    const auto retry_deadline = retry_start + kStateLockRetryBudget;
+    constexpr auto kLongStateLockWait = std::chrono::seconds(1);
+    bool long_wait_reported = false;
     while (retry_locks) {
         const auto now = std::chrono::steady_clock::now();
-        if (now >= retry_deadline) {
+        if (!long_wait_reported && now - retry_start >= kLongStateLockWait) {
+            long_wait_reported = true;
             static DfsLogLimiter log_limiter;
             if (auto suppressed = log_limiter.ShouldLog()) {
                 LOG(WARNING)
-                    << "ReMount timed out waiting for master state, "
+                    << "ReMount still waiting for master state, "
                     << "client_id=" << client_id << ", wait_ms="
                     << std::chrono::duration_cast<std::chrono::milliseconds>(
                            now - retry_start)
                            .count()
                     << ", suppressed=" << *suppressed;
             }
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         if (require_exclusive && !waiting_writer) {
             waiting_writer.emplace(master_state_waiting_writers_);
@@ -6551,6 +6550,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             // whether or not the key holds an object, so a replacement is
             // published under the same lock that took the old object down
             // and no other writer of the key lands in between.
+            if (object_id.tenant_id.IsDefault() &&
+                DfsRecoveryDiscardPending(key)) {
+                return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
             MetadataAccessorRW accessor(
                 this, object_id,
                 MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
@@ -7979,7 +7982,9 @@ auto MasterService::RemoveObject(const std::string& key,
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
-    if (object_id.tenant_id.IsDefault() && DfsBucketMetadataRecoveryPending()) {
+    if (object_id.tenant_id.IsDefault() &&
+        (DfsBucketMetadataRecoveryPending() ||
+         DfsRecoveryDiscardPending(key))) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     MetadataAccessorRW accessor(this, object_id);
@@ -8138,7 +8143,8 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto& resolved_tenant = ResolveRequestTenantId(tenant_id);
-    if (resolved_tenant.IsDefault() && DfsBucketMetadataRecoveryPending()) {
+    if (resolved_tenant.IsDefault() &&
+        (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending())) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     const RemoveResult result = RemoveTenantObjects(
@@ -8156,7 +8162,7 @@ long MasterService::RemoveAll(bool force) {
     long removed_count = 0;
     int64_t total_freed_size = 0;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    if (DfsBucketMetadataRecoveryPending()) {
+    if (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending()) {
         return toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     auto now = std::chrono::system_clock::now();
@@ -8219,7 +8225,8 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto now = std::chrono::system_clock::now();
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
-    if (normalized_tenant.IsDefault() && DfsBucketMetadataRecoveryPending()) {
+    if (normalized_tenant.IsDefault() &&
+        (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending())) {
         return toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     // This overload knows its tenant up front, so the epoch can be read before
@@ -8265,6 +8272,11 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
     const auto now = std::chrono::system_clock::now();
     for (size_t original_idx = 0; original_idx < keys.size(); ++original_idx) {
         const std::string& key = keys[original_idx];
+        if (normalized_tenant.IsDefault() && DfsRecoveryDiscardPending(key)) {
+            results[original_idx] =
+                tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            continue;
+        }
         // Every check and the erase run under the key's lock, so a
         // concurrent write on this key cannot slip between them.
         MetadataAccessorRW accessor(this,
@@ -13275,6 +13287,9 @@ auto MasterService::PutStartInternal(
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
+        if (object_id.tenant_id.IsDefault() && DfsRecoveryDiscardPending(key)) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
         MetadataAccessorRW accessor(this, object_id,
                                     MetadataAccessorRW::CreateKey{});
         if (auto admitted = accessor.Grow(0); !admitted) {

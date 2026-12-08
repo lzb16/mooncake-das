@@ -3887,7 +3887,7 @@ TEST_F(MasterServiceHATest, MountedReadinessRechecksNameAfterUnmount) {
         return service.ReMountSegment({fresh}, owner);
     });
     const auto while_unmounting =
-        remount.wait_for(std::chrono::milliseconds(100));
+        remount.wait_for(std::chrono::milliseconds(200));
     key_lock.reset();
     EXPECT_EQ(while_unmounting, std::future_status::timeout);
     ASSERT_TRUE(unmount.get());

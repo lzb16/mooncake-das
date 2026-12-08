@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -312,6 +313,12 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     enum class RecoveredReplicaState { kMissing, kFrozen, kCommitted };
     RecoveredReplicaState GetRecoveredReplicaState(
         const RecoveredReplica& replica);
+    void DiscardUnregisteredRecoveredReplicas(
+        std::span<const RecoveredReplica> replicas);
+    bool HasPendingRecoveryDiscards() const {
+        return pending_recovery_discards_.load(std::memory_order_acquire) != 0;
+    }
+    bool HasPendingRecoveryDiscard(const std::string& key) const;
     void RetryRecoveryCleanup();
 
     /**
@@ -526,6 +533,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         uint64_t reserved_size = 0;
         uint64_t generation = 0;
         BucketEntryState state = BucketEntryState::PENDING;
+        bool recovery_discard_pending = false;
     };
 
     struct BucketState {
@@ -564,6 +572,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         bool mtime_dirty = false;
         // Tombstoned entries, kept for eviction bookkeeping.
         uint64_t tombstones = 0;
+        size_t pending_recovery_discards = 0;
         // Must remain a node-based std::unordered_map so rehashes never move
         // std::string keys (including <=15B SSO strings) referenced by
         // key_index_.
@@ -767,6 +776,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     int64_t active_bucket_id_ = -1;
     uint64_t next_generation_ = 1;
     uint64_t total_used_bytes_ = 0;
+    std::atomic<size_t> pending_recovery_discards_{0};
     size_t evicting_bucket_count_ = 0;
     size_t failed_delete_bucket_count_ = 0;
     // Once the high watermark is crossed, keep evicting until usage falls

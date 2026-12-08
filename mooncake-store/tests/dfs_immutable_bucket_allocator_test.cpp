@@ -1180,6 +1180,44 @@ TEST(ImmutableBucketAllocatorTest, DataStatErrorKeepsKnownNewestVersion) {
                                          "bucket_000001.meta"));
 }
 
+TEST(ImmutableBucketAllocatorTest, SkippedRecoveryKeyWaitsForDurableDiscard) {
+    TempDir tmp("bucket_recovery_skipped_key");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    auto snapshot = MakeMetadataSnapshot(0, "skipped", 0, 1);
+    auto retained = MakeMetadataSnapshot(0, "retained", kAlignment, 2);
+    snapshot.entries.push_back(retained.entries.front());
+    snapshot.append_offset = retained.append_offset;
+    ASSERT_TRUE(WriteBucketMetadata(tmp, snapshot));
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    {
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.Init(config));
+        const auto candidates = allocator.TakeRecoveredReplicas();
+        const auto selected = std::find_if(
+            candidates.begin(), candidates.end(),
+            [](const auto& replica) { return replica.key == "skipped"; });
+        ASSERT_NE(selected, candidates.end());
+        allocator.DiscardUnregisteredRecoveredReplicas(
+            std::span<const ImmutableBucketAllocator::RecoveredReplica>(
+                &*selected, 1));
+        EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
+        EXPECT_FALSE(allocator.HasPendingRecoveryDiscard("retained"));
+        const auto duplicate = allocator.Allocate("skipped", 100);
+        ASSERT_FALSE(duplicate);
+        EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+        ASSERT_TRUE(allocator.Allocate("fresh", 100));
+        EXPECT_EQ(allocator.FlushDirtyMetadata(), 1u);
+        EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
+        ASSERT_TRUE(allocator.Allocate("skipped", 100));
+    }
+
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    const auto recovered = restarted.TakeRecoveredReplicas();
+    ASSERT_EQ(recovered.size(), 1u);
+    EXPECT_EQ(recovered.front().key, "retained");
+}
+
 TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
     TempDir tmp("bucket_freed_recovered_extent");
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));

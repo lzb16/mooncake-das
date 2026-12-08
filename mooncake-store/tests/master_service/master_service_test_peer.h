@@ -100,6 +100,13 @@ class MasterServiceTestPeer {
         return service.DfsWriteAllowed();
     }
 
+    static void SetDfsRegistrationGroupHook(
+        MasterService& service,
+        std::function<void(std::chrono::steady_clock::time_point)> hook) {
+        std::lock_guard lock(service.dfs_recovery_publish_mutex_);
+        service.dfs_registration_group_hook_for_testing_ = std::move(hook);
+    }
+
     static std::shared_lock<std::shared_mutex> LockMasterStateForRead(
         MasterService& service) {
         return std::shared_lock(service.master_state_mutex_);

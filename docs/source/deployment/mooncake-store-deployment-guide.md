@@ -1044,15 +1044,19 @@ DFS reads and writes are paused during preparation and initial registration.
 
 Set `MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS` on the master to change the recovery
 deadline. The default is `1800000` milliseconds (30 minutes). DFS bucket
-initialization fails if the configured timeout is zero or negative. When the
-deadline passes, preparation still finishes. Once the allocator is prepared, the
-master can serve already registered DFS replicas in read-only mode and
-continues registration in the background. DFS writes resume when registration
-finishes. A retry against the same storage generation keeps its original
-deadline and registration progress. Delete operations for the default tenant
-and global `RemoveAll` return a retryable error until recovery finishes,
-including while initialization or recovery is waiting to retry. This prevents
-unregistered replicas from reappearing after a successful delete.
+initialization fails if the configured timeout is zero or negative. The deadline
+closes admission for new registration groups. Groups already admitted can
+finish. If bucket preparation is still running, it can finish after the
+deadline and no registration groups are admitted.
+
+After registration drains and the allocator and root are ready, DFS serves the
+registered replicas and accepts writes for unrelated keys. The master marks
+skipped replicas for discard and the normal metadata flush persists their
+tombstones. Writes and deletes of a skipped key can be retried after its
+tombstone is synced. Default-tenant regex deletion and `RemoveAll` can be
+retried after all such tombstones are synced. Before this point in recovery,
+default-tenant deletes and global `RemoveAll` also return a retryable error.
+A retry on the same storage generation keeps its deadline and its progress.
 
 The Master metrics `master_dfs_bucket_recovery_phase`,
 `master_dfs_bucket_recovery_processed`, and
