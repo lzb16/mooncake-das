@@ -1049,8 +1049,10 @@ deadline passes, preparation still finishes. Once the allocator is prepared, the
 master can serve already registered DFS replicas in read-only mode and
 continues registration in the background. DFS writes resume when registration
 finishes. A retry against the same storage generation keeps its original
-deadline and registration progress. During metadata replay, delete operations
-for the default tenant and global `RemoveAll` return a retryable error.
+deadline and registration progress. Delete operations for the default tenant
+and global `RemoveAll` return a retryable error until recovery finishes,
+including while initialization or recovery is waiting to retry. This prevents
+unregistered replicas from reappearing after a successful delete.
 
 The Master metrics `master_dfs_bucket_recovery_phase`,
 `master_dfs_bucket_recovery_processed`, and
@@ -1061,6 +1063,20 @@ The phase is `0` inactive, `1` preparing, `2` registering, `3` complete,
 `master_dfs_bucket_recovery_last_error` to identify retries. The Master log
 message `DFS bucket recovery I/O failed` identifies the bucket ID, the operation,
 and the error code.
+
+The master retries bucket file I/O errors twice during preparation. If the root
+cannot be verified or at least half the scanned buckets fail and at least two
+are affected, the master retries the directory without retiring those buckets.
+For an isolated persistent failure, the master records the bucket ID in
+`.mooncake_dfs_retired_buckets` before resuming service. The retired bucket is
+excluded from future recovery even if its old files become readable. Cleanup
+retries file deletion and releases the bucket slot once both files are gone.
+Keep the retirement file with the DFS root.
+
+The `DFS bucket recovery retired buckets` log lists the IDs retired in that
+scan. `master_dfs_bucket_recovery_isolated_total` counts retirements and
+`master_dfs_bucket_recovery_cleanup_pending` reports how many retired buckets
+still occupy capacity while file deletion is pending.
 
 #### Restarting without recovering old DFS bucket replicas
 

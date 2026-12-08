@@ -5401,8 +5401,30 @@ TEST_F(MasterServiceTest, ReMountWaitingForStateLetsPingProceed) {
     EXPECT_FALSE(recovery_reader);
     ASSERT_TRUE(ping);
     EXPECT_EQ(ping->client_status, ClientStatus::OK);
-    EXPECT_TRUE(remount.get());
+    const auto result = remount.get();
+    if (!result) {
+        EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        EXPECT_TRUE(service.ReMountSegment({segment}, remount_client));
+    }
     EXPECT_FALSE(MasterServiceTestPeer::IsMasterStateWriterWaiting(service));
+}
+
+TEST_F(MasterServiceTest, ReMountStateLockTimeoutReleasesRecoveryWaiter) {
+    MasterService service;
+    const UUID client = generate_uuid();
+    const auto segment = MakeSegment("remount_state_timeout");
+    auto state_lock = MasterServiceTestPeer::LockMasterStateForRead(service);
+    auto remount = std::async(std::launch::async, [&] {
+        return service.ReMountSegment({segment}, client);
+    });
+    const auto status = remount.wait_for(std::chrono::seconds(2));
+    state_lock.unlock();
+    ASSERT_EQ(status, std::future_status::ready);
+    const auto result = remount.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_FALSE(MasterServiceTestPeer::IsMasterStateWriterWaiting(service));
+    EXPECT_TRUE(service.ReMountSegment({segment}, client));
 }
 
 TEST_F(MasterServiceTest,
@@ -7637,10 +7659,38 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         auto blocked_key = MasterServiceTestPeer::WriteObject(
             service, {TenantId::Default(), "retry_conflict"});
         ASSERT_TRUE(blocked_key);
-        // A bad root still retries initialization. Restore it only after
-        // taking the key lock so the first registration reaches its deadline.
+        // Two failing snapshots trigger directory-wide retry without retiring
+        // their files. Take the key lock before allowing registration to run.
+        const auto first_bad_meta =
+            std::filesystem::path(saved_root) / "bucket_000099.meta";
+        const auto second_bad_meta =
+            std::filesystem::path(saved_root) / "bucket_000100.meta";
+        std::filesystem::create_symlink(first_bad_meta.filename(),
+                                        first_bad_meta);
+        std::filesystem::create_symlink(second_bad_meta.filename(),
+                                        second_bad_meta);
         ASSERT_TRUE(std::filesystem::remove(root));
         std::filesystem::rename(saved_root, root);
+        const auto failures_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (MasterServiceTestPeer::GetDfsRecoveryFailureCount(service) < 2 &&
+               std::chrono::steady_clock::now() < failures_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ASSERT_TRUE(
+            MasterServiceTestPeer::IsDfsBucketRecoveryUnavailable(service));
+        ASSERT_GE(MasterServiceTestPeer::GetDfsRecoveryFailureCount(service),
+                  2u);
+        EXPECT_NE(MasterMetricManager::instance().serialize_metrics().find(
+                      "\nmaster_dfs_bucket_recovery_last_error " +
+                      std::to_string(toInt(ErrorCode::FILE_READ_FAIL))),
+                  std::string::npos);
+        auto* original_allocator =
+            &MasterServiceTestPeer::BucketAllocator(service);
+        ASSERT_TRUE(std::filesystem::remove(std::filesystem::path(root) /
+                                            first_bad_meta.filename()));
+        ASSERT_TRUE(std::filesystem::remove(std::filesystem::path(root) /
+                                            second_bad_meta.filename()));
         const auto read_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (service.GetDfsMasterEpoch() == UUID{} &&
@@ -7649,8 +7699,8 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         }
         ASSERT_NE(service.GetDfsMasterEpoch(), UUID{});
         EXPECT_FALSE(MasterServiceTestPeer::IsDfsWriteAllowed(service));
-        auto* original_allocator =
-            &MasterServiceTestPeer::BucketAllocator(service);
+        EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service),
+                  original_allocator);
         EXPECT_EQ(MasterServiceTestPeer::GetRetiredDfsAllocatorCount(service),
                   0u);
         MasterServiceTestPeer::SetDfsRootStatErrorForTesting(service, ENOENT);
@@ -10296,8 +10346,8 @@ TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplica
                     &Replica::is_memory_replica));
                 if (mode == RecoveryMode::kIsolated) {
                     EXPECT_TRUE(target.UsesDfsBucketAllocator());
-                    EXPECT_TRUE(std::filesystem::is_symlink(isolated_meta));
-                    EXPECT_TRUE(std::filesystem::exists(isolated_data));
+                    EXPECT_FALSE(std::filesystem::is_symlink(isolated_meta));
+                    EXPECT_FALSE(std::filesystem::exists(isolated_data));
                 }
                 EXPECT_EQ(MasterMetricManager::instance().get_active_clients(), baseline);
             }

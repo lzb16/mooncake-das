@@ -886,7 +886,9 @@ void MasterService::ReconcileDfsRootFiles() {
         return;
     }
     if (phase == DfsRecoveryPhase::kComplete ||
-        phase == DfsRecoveryPhase::kInactive) {
+        phase == DfsRecoveryPhase::kInactive ||
+        phase == DfsRecoveryPhase::kRegistering ||
+        phase == DfsRecoveryPhase::kReadOnly) {
         dfs_recovery_retry_at_ = {};
         dfs_recovery_retry_interval_ = std::chrono::seconds(5);
     }
@@ -1170,6 +1172,10 @@ MasterService::ReserveDfsSpaceForBatch(
     auto* source_allocator = bucket_allocator_.get();
     if (!DfsWriteAllowed() || source_allocator == nullptr ||
         !source_allocator->IsInitialized()) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (needs_dfs[i])
+                errors_out[keys[i]] = ErrorCode::DFS_SERVICE_UNAVAILABLE;
+        }
         return reservations;
     }
 

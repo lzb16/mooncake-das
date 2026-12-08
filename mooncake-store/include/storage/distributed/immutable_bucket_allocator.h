@@ -668,6 +668,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     struct RecoveryFiles {
         std::vector<int64_t> meta_ids;
         std::vector<int64_t> data_ids;
+        std::unordered_set<int64_t> retired_ids;
+        uint64_t root_device = 0;
+        uint64_t root_inode = 0;
         int64_t max_id = -1;
     };
 
@@ -676,11 +679,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     tl::expected<void, ErrorCode> FinishInitialization(
         const std::atomic<bool>& cancelled);
     tl::expected<RecoveryFiles, ErrorCode> ScanRecoveryFiles();
+    tl::expected<void, ErrorCode> PersistRecoveryRetirements(
+        const std::unordered_set<int64_t>& retired_ids);
     tl::expected<void, ErrorCode> RecoverFromDisk(
         RecoveryFiles files, bool recover_metadata,
         const std::atomic<bool>& cancelled);
     void DiscardUnpublishedRecovery();
     void QueueRecoveryCleanup(int64_t bucket_id);
+    bool ReclaimRecoveryBucket(int64_t bucket_id);
 
     tl::expected<void, ErrorCode> DeleteBucketFiles(int64_t bucket_id);
 
@@ -779,9 +785,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     std::optional<RecoveryFiles> recovery_files_;
     std::vector<RecoveredReplica> recovered_replicas_;
-    // Keep these files on disk, outside allocation and eviction, until a
-    // restart can read them successfully or an operator removes them.
+    // The on-disk retirement list keeps these IDs out of future recovery.
+    // Only IDs whose physical files still need cleanup consume capacity.
     std::unordered_set<int64_t> recovery_isolated_bucket_ids_;
+    std::unordered_set<int64_t> pending_retired_bucket_ids_;
     std::mutex recovery_cleanup_mutex_;
     std::deque<int64_t> recovery_cleanup_ids_;
     std::chrono::steady_clock::time_point recovery_cleanup_retry_at_{};

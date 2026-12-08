@@ -1090,6 +1090,9 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         const bool permanent =
             init_result.error() == ErrorCode::INVALID_PARAMS ||
             init_result.error() == ErrorCode::NOT_SUPPORTED;
+        if (bucket_allocator && dfs_config.bucket_recovery_enabled) {
+            RecordDfsBucketRecoveryOutcome(init_result.error());
+        }
         dfs_retry_needed_.store(!permanent, std::memory_order_release);
         return permanent ? DfsInitResult::kPermanentFailure
                          : DfsInitResult::kRetryableFailure;
@@ -1103,6 +1106,9 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
                        << ", suppressed=" << *suppressed;
         }
         enable_dfs_ = false;
+        if (bucket_allocator && dfs_config.bucket_recovery_enabled) {
+            RecordDfsBucketRecoveryOutcome(ErrorCode::FILE_READ_FAIL);
+        }
         dfs_retry_needed_.store(true, std::memory_order_release);
         return DfsInitResult::kRetryableFailure;
     }
@@ -1124,6 +1130,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         if (bucket_allocator) {
             // In HA, object metadata is owned by snapshot restore and replay.
             (void)bucket_allocator->TakeRecoveredReplicas();
+            if (dfs_config.bucket_recovery_enabled)
+                RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
         }
         enable_dfs_.store(true, std::memory_order_release);
     }
@@ -1795,7 +1803,25 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         return true;
     };
     auto remounted = attempt_remount();
+    constexpr auto kStateLockRetryBudget = std::chrono::milliseconds(100);
+    const auto retry_start = std::chrono::steady_clock::now();
+    const auto retry_deadline = retry_start + kStateLockRetryBudget;
     while (retry_locks) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= retry_deadline) {
+            static DfsLogLimiter log_limiter;
+            if (auto suppressed = log_limiter.ShouldLog()) {
+                LOG(WARNING)
+                    << "ReMount timed out waiting for master state, "
+                    << "client_id=" << client_id << ", wait_ms="
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - retry_start)
+                           .count()
+                    << ", suppressed=" << *suppressed;
+            }
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
         if (require_exclusive && !waiting_writer) {
             waiting_writer.emplace(master_state_waiting_writers_);
         }

@@ -161,6 +161,7 @@ class MasterMetricManager {
     void set_dfs_bucket_recovery_progress(size_t processed, size_t candidates);
     void add_dfs_bucket_recovery_processed(size_t count);
     void add_dfs_bucket_recovery_isolated(size_t count);
+    void set_dfs_bucket_recovery_cleanup_pending(size_t count);
     void inc_memory_replica_skipped_total(const std::string& reason);
     void set_dfs_bucket_pool_state(uint64_t ready_count,
                                    uint64_t create_inflight,
@@ -691,6 +692,7 @@ class MasterMetricManager {
     ylt::metric::gauge_t dfs_bucket_recovery_processed_;
     ylt::metric::gauge_t dfs_bucket_recovery_candidates_;
     ylt::metric::counter_t dfs_bucket_recovery_isolated_;
+    ylt::metric::gauge_t dfs_bucket_recovery_cleanup_pending_;
     ylt::metric::dynamic_counter_1t memory_replica_skipped_total_;
     ylt::metric::gauge_t dfs_bucket_ready_count_;
     ylt::metric::gauge_t dfs_bucket_create_inflight_;
