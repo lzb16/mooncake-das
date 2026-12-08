@@ -94,6 +94,9 @@ MasterMetricManager::MasterMetricManager()
       dfs_bucket_recovery_candidates_(
           "master_dfs_bucket_recovery_candidates",
           "Total DFS replica candidates in the current recovery"),
+      dfs_bucket_recovery_isolated_(
+          "master_dfs_bucket_recovery_isolated_total",
+          "DFS buckets retained but isolated due to recovery I/O errors"),
       memory_replica_skipped_total_(
           "master_memory_replica_skipped_total",
           "Memory replicas skipped after allocation failure with DFS-only "
@@ -932,6 +935,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     dfs_bucket_recovery_phase_.update(0);
     set_dfs_bucket_recovery_outcome(0, ErrorCode::OK);
     set_dfs_bucket_recovery_progress(0, 0);
+    dfs_bucket_recovery_isolated_.inc(0);
     memory_replica_skipped_total_.inc({"NO_AVAILABLE_HANDLE"}, 0);
     dfs_bucket_ready_count_.update(0);
     dfs_bucket_create_inflight_.update(0);
@@ -1376,6 +1380,10 @@ void MasterMetricManager::set_dfs_bucket_recovery_progress(size_t processed,
 
 void MasterMetricManager::add_dfs_bucket_recovery_processed(size_t count) {
     dfs_bucket_recovery_processed_.inc(static_cast<int64_t>(count));
+}
+
+void MasterMetricManager::add_dfs_bucket_recovery_isolated(size_t count) {
+    dfs_bucket_recovery_isolated_.inc(static_cast<int64_t>(count));
 }
 
 void MasterMetricManager::inc_memory_replica_skipped_total(
@@ -2677,6 +2685,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(dfs_bucket_recovery_last_error_);
     serialize_metric(dfs_bucket_recovery_processed_);
     serialize_metric(dfs_bucket_recovery_candidates_);
+    serialize_metric(dfs_bucket_recovery_isolated_);
     serialize_metric(memory_replica_skipped_total_);
     serialize_metric(dfs_bucket_ready_count_);
     serialize_metric(dfs_bucket_create_inflight_);

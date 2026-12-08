@@ -3605,6 +3605,14 @@ struct MasterService::LegacyRestoreContext {
     size_t filtered_dfs_objects{0};
 };
 
+bool MasterService::ShouldDiscardStandbyDfsReplica(
+    const DistributedFSDescriptor& descriptor) const {
+    return !use_kvcs_ &&
+           (!enable_dfs_bucket_recovery_ ||
+            (bucket_allocator_ && bucket_allocator_->IsRecoveryIsolatedBucket(
+                                      descriptor.shard_idx)));
+}
+
 void MasterService::NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
                                                const StandbyObjectEntry& entry,
                                                const char* reason) {
@@ -3692,8 +3700,10 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
         const size_t owner = ctx.accepted.size();
         for (size_t i = 0; i < entry.metadata.replicas.size(); ++i) {
             const auto& desc = entry.metadata.replicas[i];
-            if (desc.is_dfs_replica() && !use_kvcs_ && !enable_dfs_bucket_recovery_)
+            if (desc.is_dfs_replica() &&
+                ShouldDiscardStandbyDfsReplica(desc.get_dfs_descriptor())) {
                 ctx.discarded_replicas[owner].insert(i);
+            }
         }
         ctx.accepted.push_back(
             {&entry, std::move(tenant_id), std::move(user_key)});
@@ -3760,10 +3770,15 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
         }
         if (reliable == 0) {
             const auto& descriptors = accepted_entry.entry->metadata.replicas;
-            if (!use_kvcs_ && !enable_dfs_bucket_recovery_ && !descriptors.empty() &&
+            if (!descriptors.empty() &&
                 std::all_of(descriptors.begin(), descriptors.end(),
-                    [](const auto& desc) { return desc.is_dfs_replica(); }))
+                            [this](const auto& desc) {
+                                return desc.is_dfs_replica() &&
+                                       ShouldDiscardStandbyDfsReplica(
+                                           desc.get_dfs_descriptor());
+                            })) {
                 ++ctx.filtered_dfs_objects;
+            }
             // Covers both overlap casualties and objects that arrived with
             // every replica already REMOVED/FAILED: an object with no
             // readable replica is dropped instead of lingering as
@@ -4459,12 +4474,12 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         local_disk_desc.transport_endpoint, desc.status,
                         record_for_known_owner(local_disk_desc.client_id)));
                 } else if (desc.is_dfs_replica()) {
-                    if (!use_kvcs_ && !enable_dfs_bucket_recovery_) {
+                    const auto& dfs_desc = desc.get_dfs_descriptor();
+                    if (ShouldDiscardStandbyDfsReplica(dfs_desc)) {
                         dropped_stale_replica = true;
                         ++dropped_stale_replica_count;
                         continue;
                     }
-                    const auto& dfs_desc = desc.get_dfs_descriptor();
                     if ((!use_kvcs_ && !bucket_allocator_) ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)

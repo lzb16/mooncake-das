@@ -1279,6 +1279,8 @@ class MasterService {
     // Tolerant legacy snapshot restore (#3760), one phase per method so each
     // stays single-purpose.
     struct LegacyRestoreContext;
+    bool ShouldDiscardStandbyDfsReplica(
+        const DistributedFSDescriptor& descriptor) const;
     void NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
                                     const StandbyObjectEntry& entry,
                                     const char* reason);

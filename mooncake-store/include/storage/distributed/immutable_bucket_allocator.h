@@ -389,6 +389,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     PendingEviction PrepareInvalidation(int64_t bucket_id);
 
     bool HasBucket(int64_t bucket_id) const;
+    bool IsRecoveryIsolatedBucket(int64_t bucket_id) const;
     bool IsBucketEvicting(int64_t bucket_id) const;
 
     /**
@@ -778,6 +779,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     std::optional<RecoveryFiles> recovery_files_;
     std::vector<RecoveredReplica> recovered_replicas_;
+    // Keep these files on disk, outside allocation and eviction, until a
+    // restart can read them successfully or an operator removes them.
+    std::unordered_set<int64_t> recovery_isolated_bucket_ids_;
     std::mutex recovery_cleanup_mutex_;
     std::deque<int64_t> recovery_cleanup_ids_;
     std::chrono::steady_clock::time_point recovery_cleanup_retry_at_{};
