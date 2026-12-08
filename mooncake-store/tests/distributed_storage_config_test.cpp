@@ -73,6 +73,8 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar low_utilization_attempts{
         "MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_ATTEMPTS_PER_TICK"};
     ScopedEnvVar bucket_recovery{"MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED"};
+    ScopedEnvVar bucket_recovery_timeout{
+        "MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS"};
     ScopedEnvVar ready_bucket_count{"MOONCAKE_DFS_READY_BUCKET_COUNT"};
     ScopedEnvVar bucket_create_concurrency{
         "MOONCAKE_DFS_BUCKET_CREATE_CONCURRENCY"};
@@ -135,6 +137,7 @@ TEST_F(DistributedStorageConfigTest, ReadsL4SettingsThroughTypedEnvironment) {
     env.low_utilization_evictions.Set("3");
     env.low_utilization_attempts.Set("12");
     env.bucket_recovery.Set("true");
+    env.bucket_recovery_timeout.Set("120000");
     env.ready_bucket_count.Set("6");
     env.bucket_create_concurrency.Set("3");
     env.bucket_allocation_timeout.Set("750");
@@ -152,6 +155,7 @@ TEST_F(DistributedStorageConfigTest, ReadsL4SettingsThroughTypedEnvironment) {
     EXPECT_EQ(config.low_utilization_evictions_per_tick, 3);
     EXPECT_EQ(config.low_utilization_eviction_attempts_per_tick, 12);
     EXPECT_TRUE(config.bucket_recovery_enabled);
+    EXPECT_EQ(config.bucket_recovery_timeout_ms, 120000);
     EXPECT_EQ(config.ready_bucket_target, 6);
     EXPECT_EQ(config.bucket_create_concurrency, 3);
     EXPECT_EQ(config.bucket_allocation_timeout_ms, 750);
@@ -171,6 +175,7 @@ TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation)
     env.low_utilization_evictions.Set("-1");
     env.low_utilization_attempts.Set("0");
     env.bucket_recovery.Set("invalid");
+    env.bucket_recovery_timeout.Set("not-an-int");
     env.ready_bucket_count.Set("not-an-int");
     env.bucket_allocation_timeout.Set("not-an-int");
     env.batch_get_timeout.Set("-1");
@@ -183,6 +188,7 @@ TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation)
     EXPECT_EQ(config.low_utilization_evictions_per_tick, 1);
     EXPECT_EQ(config.low_utilization_eviction_attempts_per_tick, 8);
     EXPECT_FALSE(config.bucket_recovery_enabled);
+    EXPECT_EQ(config.bucket_recovery_timeout_ms, 1800000);
     EXPECT_EQ(config.ready_bucket_target, defaults.ready_bucket_target);
     EXPECT_EQ(config.bucket_allocation_timeout_ms,
               defaults.bucket_allocation_timeout_ms);

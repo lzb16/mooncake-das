@@ -51,6 +51,8 @@ struct DistributedStorageConfig {
     // When false, retain old bucket files without recovering their replicas.
     // max_bucket_count then budgets only buckets created by this process.
     bool bucket_recovery_enabled = false;
+    // Time budget before opening reads once the async allocator is ready.
+    int bucket_recovery_timeout_ms = 30 * 60 * 1000;
     // BUCKET mode only: upper bound on live buckets. Also the fixed
     // denominator for eviction watermarks, so it must be > 0.
     int64_t max_bucket_count = 256;

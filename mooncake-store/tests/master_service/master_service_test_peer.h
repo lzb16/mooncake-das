@@ -91,6 +91,49 @@ class MasterServiceTestPeer {
         return service.enable_dfs_.load(std::memory_order_acquire);
     }
 
+    static bool IsDfsBucketRecoveryUnavailable(const MasterService& service) {
+        return service.dfs_recovery_phase_.load(std::memory_order_acquire) ==
+               MasterService::DfsRecoveryPhase::kUnavailable;
+    }
+
+    static bool IsDfsWriteAllowed(const MasterService& service) {
+        return service.DfsWriteAllowed();
+    }
+
+    static void SetDfsRegistrationGroupHook(
+        MasterService& service,
+        std::function<void(std::chrono::steady_clock::time_point)> hook) {
+        std::lock_guard lock(service.dfs_recovery_publish_mutex_);
+        service.dfs_registration_group_hook_for_testing_ = std::move(hook);
+    }
+
+    static std::shared_lock<std::shared_mutex> LockMasterStateForRead(
+        MasterService& service) {
+        return std::shared_lock(service.master_state_mutex_);
+    }
+
+    static bool IsMasterStateWriterWaiting(const MasterService& service) {
+        return service.master_state_waiting_writers_.load() != 0;
+    }
+
+    static bool TryDfsRegistrationReadLock(MasterService& service) {
+        return service.TryLockMasterStateForDfsRegistration().owns_lock();
+    }
+
+    static size_t GetDfsRecoveryFailureCount(const MasterService& service) {
+        return service.dfs_recovery_consecutive_failures_.load();
+    }
+
+    static size_t GetRetiredDfsAllocatorCount(MasterService& service) {
+        std::shared_lock lock(service.master_state_mutex_);
+        return service.retired_dfs_allocators_.size();
+    }
+
+    static void SetDfsRegistering(MasterService& service) {
+        service.dfs_recovery_phase_.store(
+            MasterService::DfsRecoveryPhase::kRegistering);
+    }
+
     static bool IsDfsRootRecoveryNeeded(MasterService& service) {
         std::lock_guard lock(service.dfs_root_guard_mutex_);
         return service.dfs_root_recovery_needed_;
