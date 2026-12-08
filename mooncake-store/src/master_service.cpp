@@ -1361,9 +1361,23 @@ bool MasterService::CanCompleteRemountWithoutRestore(
         // Only publish readiness without recovery when this incarnation has
         // never owned storage and there are no segments to rebind.
         std::vector<Segment> mounted;
-        return !owner_record->NeedsMetadataCleanup() &&
-               segment_access.GetClientSegments(client_id, mounted) ==
-                   ErrorCode::SEGMENT_NOT_FOUND;
+        const bool needs_metadata_cleanup = owner_record->NeedsMetadataCleanup();
+        const ErrorCode segments_result =
+            segment_access.GetClientSegments(client_id, mounted);
+        const bool storage_free =
+            !needs_metadata_cleanup &&
+            segments_result == ErrorCode::SEGMENT_NOT_FOUND;
+        LOG(INFO) << "client_id=" << client_id
+                  << ", action=remount_empty_request"
+                  << ", needs_metadata_cleanup=" << needs_metadata_cleanup
+                  << ", max_memory_segment_bytes="
+                  << owner_record->MaxMemorySegmentBytes()
+                  << ", get_client_segments=" << toString(segments_result)
+                  << ", mounted_segments=" << mounted.size()
+                  << ", storage_free=" << storage_free
+                  << ", path="
+                  << (storage_free ? "shared_state_fast" : "exclusive_state");
+        return storage_free;
     }
     const auto mounted_without_restore = [&](const Segment& segment) {
         // Restore keeps an allocator for each invalid alias. Accounting is
