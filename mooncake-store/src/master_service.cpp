@@ -1361,23 +1361,19 @@ bool MasterService::CanCompleteRemountWithoutRestore(
         // Only publish readiness without recovery when this incarnation has
         // never owned storage and there are no segments to rebind.
         std::vector<Segment> mounted;
-        const bool needs_metadata_cleanup = owner_record->NeedsMetadataCleanup();
-        const ErrorCode segments_result =
-            segment_access.GetClientSegments(client_id, mounted);
-        const bool storage_free =
-            !needs_metadata_cleanup &&
-            segments_result == ErrorCode::SEGMENT_NOT_FOUND;
         LOG(INFO) << "client_id=" << client_id
                   << ", action=remount_empty_request"
-                  << ", needs_metadata_cleanup=" << needs_metadata_cleanup
+                  << ", needs_metadata_cleanup="
+                  << owner_record->NeedsMetadataCleanup()
                   << ", max_memory_segment_bytes="
                   << owner_record->MaxMemorySegmentBytes()
-                  << ", get_client_segments=" << toString(segments_result)
-                  << ", mounted_segments=" << mounted.size()
-                  << ", storage_free=" << storage_free
-                  << ", path="
-                  << (storage_free ? "shared_state_fast" : "exclusive_state");
-        return storage_free;
+                  << ", get_client_segments="
+                  << toString(segment_access.GetClientSegments(client_id,
+                                                               mounted))
+                  << ", mounted_segments=" << mounted.size();
+        return !owner_record->NeedsMetadataCleanup() &&
+               segment_access.GetClientSegments(client_id, mounted) ==
+                   ErrorCode::SEGMENT_NOT_FOUND;
     }
     const auto mounted_without_restore = [&](const Segment& segment) {
         // Restore keeps an allocator for each invalid alias. Accounting is
@@ -10731,21 +10727,18 @@ void MasterService::BatchEvict(double evict_ratio_target,
     // DEBUG-ONLY reproducer: hold master_state_mutex_ (shared) for a long time
     // so a concurrent ReMountSegment that needs the exclusive lock visibly
     // blocks, together with every client_mutex_ waiter behind it. Unset by
-    // default; the sleep is entered at most once per process so a long run
-    // does not stall eviction repeatedly.
+    // default; every round sleeps while the variable is set, so an exclusive
+    // waiter is starved repeatedly instead of only on the first round.
     if (const auto delay_sec = Environ::Read(
             DistributedStorageEnvironmentVariables::
                 MOONCAKE_DEBUG_EVICT_STATE_LOCK_SLEEP_SECONDS);
         delay_sec.has_value() && *delay_sec > 0) {
-        static std::atomic<bool> s_evict_lock_sleep_done{false};
-        if (!s_evict_lock_sleep_done.exchange(true)) {
-            LOG(WARNING) << "action=debug_evict_state_lock_sleep_begin"
-                         << ", seconds=" << *delay_sec
-                         << ", note=holding master_state_mutex_ shared";
-            std::this_thread::sleep_for(std::chrono::seconds(*delay_sec));
-            LOG(WARNING) << "action=debug_evict_state_lock_sleep_end"
-                         << ", seconds=" << *delay_sec;
-        }
+        LOG(WARNING) << "action=debug_evict_state_lock_sleep_begin"
+                     << ", seconds=" << *delay_sec
+                     << ", note=holding master_state_mutex_ shared";
+        std::this_thread::sleep_for(std::chrono::seconds(*delay_sec));
+        LOG(WARNING) << "action=debug_evict_state_lock_sleep_end"
+                     << ", seconds=" << *delay_sec;
     }
     // Writes that expired before they finished, and replicas whose release
     // was deferred, go first, so the round judges what is left.
