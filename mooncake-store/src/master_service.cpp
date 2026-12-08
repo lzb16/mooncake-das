@@ -10707,6 +10707,25 @@ void MasterService::BatchEvict(double evict_ratio_target,
         need_mem_eviction_.exchange(false, std::memory_order_relaxed);
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    // DEBUG-ONLY reproducer: hold master_state_mutex_ (shared) for a long time
+    // so a concurrent ReMountSegment that needs the exclusive lock visibly
+    // blocks, together with every client_mutex_ waiter behind it. Unset by
+    // default; the sleep is entered at most once per process so a long run
+    // does not stall eviction repeatedly.
+    if (const auto delay_sec = Environ::Read(
+            DistributedStorageEnvironmentVariables::
+                MOONCAKE_DEBUG_EVICT_STATE_LOCK_SLEEP_SECONDS);
+        delay_sec.has_value() && *delay_sec > 0) {
+        static std::atomic<bool> s_evict_lock_sleep_done{false};
+        if (!s_evict_lock_sleep_done.exchange(true)) {
+            LOG(WARNING) << "action=debug_evict_state_lock_sleep_begin"
+                         << ", seconds=" << *delay_sec
+                         << ", note=holding master_state_mutex_ shared";
+            std::this_thread::sleep_for(std::chrono::seconds(*delay_sec));
+            LOG(WARNING) << "action=debug_evict_state_lock_sleep_end"
+                         << ", seconds=" << *delay_sec;
+        }
+    }
     // Writes that expired before they finished, and replicas whose release
     // was deferred, go first, so the round judges what is left.
     const auto now = std::chrono::system_clock::now();

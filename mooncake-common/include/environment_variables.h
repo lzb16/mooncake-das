@@ -183,6 +183,9 @@ struct DistributedStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS);
     MC_DEFINE_ENV_VAR(std::size_t, MC_STORE_DFS_PINNED_POOL_BYTES);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS);
+    // DEBUG-ONLY: seconds BatchEvict holds master_state_mutex_ shared before
+    // doing work, to reproduce remount/client-lock stalls. Unset disables it.
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_DEBUG_EVICT_STATE_LOCK_SLEEP_SECONDS);
     // Write-probe garbage collection: defaults are 1 hours and 2 hour.
     // Both durations are clamped to at least 61 seconds, with a warning.
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_HEALTH_PROBE_TTL_SECONDS);
