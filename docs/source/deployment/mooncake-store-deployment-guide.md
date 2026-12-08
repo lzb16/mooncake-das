@@ -1048,8 +1048,19 @@ initialization fails if the configured timeout is zero or negative. When the
 deadline passes, preparation still finishes. Once the allocator is prepared, the
 master can serve already registered DFS replicas in read-only mode and
 continues registration in the background. DFS writes resume when registration
-finishes. During metadata replay, delete operations for the default tenant
-and global `RemoveAll` return a retryable error.
+finishes. A retry against the same storage generation keeps its original
+deadline and registration progress. During metadata replay, delete operations
+for the default tenant and global `RemoveAll` return a retryable error.
+
+The Master metrics `master_dfs_bucket_recovery_phase`,
+`master_dfs_bucket_recovery_processed`, and
+`master_dfs_bucket_recovery_candidates` show the state and registration progress.
+The phase is `0` inactive, `1` preparing, `2` registering, `3` complete,
+`4` read-only, or `5` unavailable. Use
+`master_dfs_bucket_recovery_consecutive_failures` and
+`master_dfs_bucket_recovery_last_error` to identify retries. The Master log
+message `DFS bucket recovery I/O failed` identifies the bucket ID, the operation,
+and the error code.
 
 #### Restarting without recovering old DFS bucket replicas
 

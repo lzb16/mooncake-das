@@ -3193,27 +3193,33 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         std::optional<size_t> data_size;
         bool valid = false;
     };
-    const auto read_bucket =
-        [this, &cancelled](int64_t id) -> tl::expected<ReadResult, ErrorCode> {
+    struct ReadFailure {
+        ErrorCode error;
+        const char* operation;
+    };
+    using RecoveryRead = tl::expected<ReadResult, ReadFailure>;
+    const auto read_bucket = [this, &cancelled](int64_t id) -> RecoveryRead {
         if (cancelled.load(std::memory_order_acquire)) {
-            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            return tl::make_unexpected(
+                ReadFailure{ErrorCode::DFS_SERVICE_UNAVAILABLE, nullptr});
         }
         ReadResult result;
         const std::string path = BucketMetaPath(id);
         auto size = fs_adapter_->GetFileSize(path);
         if (!size) {
             if (size.error() == ErrorCode::FILE_NOT_FOUND) return result;
-            return tl::make_unexpected(size.error());
+            return tl::make_unexpected(ReadFailure{size.error(), "meta_stat"});
         }
         if (*size == 0) return result;
         std::string payload(*size, '\0');
         auto read = fs_adapter_->ReadFile(path, payload.data(), payload.size());
         if (!read) {
             if (read.error() == ErrorCode::FILE_NOT_FOUND) return result;
-            return tl::make_unexpected(read.error());
+            return tl::make_unexpected(ReadFailure{read.error(), "meta_read"});
         }
         if (*read != payload.size()) {
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            return tl::make_unexpected(
+                ReadFailure{ErrorCode::FILE_READ_FAIL, "meta_short_read"});
         }
         try {
             struct_pb::from_pb(result.snapshot, payload);
@@ -3235,13 +3241,13 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             if (data_size) {
                 result.data_size = *data_size;
             } else if (data_size.error() != ErrorCode::FILE_NOT_FOUND) {
-                return tl::make_unexpected(data_size.error());
+                return tl::make_unexpected(
+                    ReadFailure{data_size.error(), "data_stat"});
             }
         }
         return result;
     };
 
-    using RecoveryRead = tl::expected<ReadResult, ErrorCode>;
     std::deque<std::future<RecoveryRead>> pending;
     const size_t worker_count = std::min<size_t>(8, meta_ids.size());
     // The queue holds at most one snapshot per worker. The consumer merges
@@ -3260,7 +3266,21 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         const int64_t bucket_id = meta_ids[i];
         auto read = pending.front().get();
         pending.pop_front();
-        if (!read) return tl::make_unexpected(read.error());
+        if (!read) {
+            const auto& failure = read.error();
+            if (failure.operation) {
+                static DfsLogLimiter read_log_limiter;
+                if (auto suppressed = read_log_limiter.ShouldLog()) {
+                    LOG(ERROR)
+                        << "DFS bucket recovery I/O failed, fsdir=" << fsdir_
+                        << ", bucket_id=" << bucket_id
+                        << ", operation=" << failure.operation
+                        << ", error=" << failure.error
+                        << ", suppressed=" << *suppressed;
+                }
+            }
+            return tl::make_unexpected(failure.error);
+        }
         if (cancelled.load(std::memory_order_acquire)) {
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }

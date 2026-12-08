@@ -78,6 +78,22 @@ MasterMetricManager::MasterMetricManager()
           "Append-offset capacity retained by pending deletions"),
       dfs_bucket_delete_failures_("dfs_bucket_delete_failures_total",
                                   "Failed physical bucket deletion attempts"),
+      dfs_bucket_recovery_phase_(
+          "master_dfs_bucket_recovery_phase",
+          "Recovery phase: 0=inactive, 1=preparing, 2=registering, 3=complete, "
+          "4=read-only, 5=unavailable"),
+      dfs_bucket_recovery_consecutive_failures_(
+          "master_dfs_bucket_recovery_consecutive_failures",
+          "Consecutive DFS bucket recovery failures"),
+      dfs_bucket_recovery_last_error_(
+          "master_dfs_bucket_recovery_last_error",
+          "Error code of the latest DFS bucket recovery failure, or 0"),
+      dfs_bucket_recovery_processed_(
+          "master_dfs_bucket_recovery_processed",
+          "Recovered DFS replica candidates processed so far"),
+      dfs_bucket_recovery_candidates_(
+          "master_dfs_bucket_recovery_candidates",
+          "Total DFS replica candidates in the current recovery"),
       memory_replica_skipped_total_(
           "master_memory_replica_skipped_total",
           "Memory replicas skipped after allocation failure with DFS-only "
@@ -913,6 +929,9 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     dfs_bucket_pending_delete_count_.update(0);
     dfs_bucket_pending_delete_bytes_.update(0);
     dfs_bucket_delete_failures_.inc(0);
+    dfs_bucket_recovery_phase_.update(0);
+    set_dfs_bucket_recovery_outcome(0, ErrorCode::OK);
+    set_dfs_bucket_recovery_progress(0, 0);
     memory_replica_skipped_total_.inc({"NO_AVAILABLE_HANDLE"}, 0);
     dfs_bucket_ready_count_.update(0);
     dfs_bucket_create_inflight_.update(0);
@@ -1336,6 +1355,27 @@ void MasterMetricManager::add_dfs_bucket_pending_deletion(int64_t count,
 
 void MasterMetricManager::inc_dfs_bucket_delete_failures() {
     dfs_bucket_delete_failures_.inc();
+}
+
+void MasterMetricManager::set_dfs_bucket_recovery_phase(uint8_t phase) {
+    dfs_bucket_recovery_phase_.update(phase);
+}
+
+void MasterMetricManager::set_dfs_bucket_recovery_outcome(size_t failures,
+                                                          ErrorCode error) {
+    dfs_bucket_recovery_consecutive_failures_.update(
+        static_cast<int64_t>(failures));
+    dfs_bucket_recovery_last_error_.update(toInt(error));
+}
+
+void MasterMetricManager::set_dfs_bucket_recovery_progress(size_t processed,
+                                                           size_t candidates) {
+    dfs_bucket_recovery_processed_.update(static_cast<int64_t>(processed));
+    dfs_bucket_recovery_candidates_.update(static_cast<int64_t>(candidates));
+}
+
+void MasterMetricManager::add_dfs_bucket_recovery_processed(size_t count) {
+    dfs_bucket_recovery_processed_.inc(static_cast<int64_t>(count));
 }
 
 void MasterMetricManager::inc_memory_replica_skipped_total(
@@ -2632,6 +2672,11 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(dfs_bucket_pending_delete_count_);
     serialize_metric(dfs_bucket_pending_delete_bytes_);
     serialize_metric(dfs_bucket_delete_failures_);
+    serialize_metric(dfs_bucket_recovery_phase_);
+    serialize_metric(dfs_bucket_recovery_consecutive_failures_);
+    serialize_metric(dfs_bucket_recovery_last_error_);
+    serialize_metric(dfs_bucket_recovery_processed_);
+    serialize_metric(dfs_bucket_recovery_candidates_);
     serialize_metric(memory_replica_skipped_total_);
     serialize_metric(dfs_bucket_ready_count_);
     serialize_metric(dfs_bucket_create_inflight_);

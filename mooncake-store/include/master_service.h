@@ -1763,6 +1763,8 @@ class MasterService {
         kUnavailable,
     };
     struct DfsBucketRecovery;
+    void SetDfsBucketRecoveryPhase(DfsRecoveryPhase phase);
+    void RecordDfsBucketRecoveryOutcome(ErrorCode error);
     void StartDfsBucketRecovery(
         std::shared_ptr<ImmutableBucketAllocator> allocator,
         bool rebuild_metadata, std::chrono::milliseconds timeout,
@@ -2468,7 +2470,26 @@ class MasterService {
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
 
+    class MasterStateWriterWait {
+       public:
+        explicit MasterStateWriterWait(std::atomic<size_t>& waiting)
+            : waiting_(waiting) {
+            waiting_.fetch_add(1);
+        }
+        ~MasterStateWriterWait() { waiting_.fetch_sub(1); }
+
+        MasterStateWriterWait(const MasterStateWriterWait&) = delete;
+        MasterStateWriterWait& operator=(const MasterStateWriterWait&) = delete;
+
+       private:
+        std::atomic<size_t>& waiting_;
+    };
+
+    std::unique_lock<std::shared_mutex> LockMasterStateExclusively();
+    std::shared_lock<std::shared_mutex> TryLockMasterStateForDfsRegistration();
+
     mutable std::shared_mutex master_state_mutex_;
+    std::atomic<size_t> master_state_waiting_writers_{0};
 
     // Unmount and offboarding take this shared before master_state_mutex_
     // and hold it through UNMOUNT submission. Offboarding also holds it

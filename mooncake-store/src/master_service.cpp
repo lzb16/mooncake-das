@@ -806,6 +806,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
         DistributedStorageEnvironmentVariables::
             MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED,
         false);
+    SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kInactive);
+    RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
+    MasterMetricManager::instance().set_dfs_bucket_recovery_progress(0, 0);
     InitDfsAllocatorFromEnvironment(config);
     kv_event_publisher_ =
         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
@@ -1400,6 +1403,20 @@ bool MasterService::CanCompleteMountedRemount(
            std::all_of(mounted.begin(), mounted.end(), mounted_without_restore);
 }
 
+std::unique_lock<std::shared_mutex>
+MasterService::LockMasterStateExclusively() {
+    MasterStateWriterWait waiting(master_state_waiting_writers_);
+    return std::unique_lock(master_state_mutex_);
+}
+
+std::shared_lock<std::shared_mutex>
+MasterService::TryLockMasterStateForDfsRegistration() {
+    if (master_state_waiting_writers_.load() != 0) return {};
+    std::shared_lock lock(master_state_mutex_, std::try_to_lock);
+    if (master_state_waiting_writers_.load() != 0) return {};
+    return lock;
+}
+
 auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                                    const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
@@ -1410,9 +1427,12 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     }
     // Return whether this request first published readiness. Both paths share
     // the existing post-lock logging, while duplicates remain idempotent.
-    const auto remounted = [&]() -> tl::expected<bool, ErrorCode> {
+    bool require_exclusive = false;
+    bool retry_locks = false;
+    std::optional<MasterStateWriterWait> waiting_writer;
+    const auto attempt_remount = [&]() -> tl::expected<bool, ErrorCode> {
         std::unique_lock<std::shared_mutex> client_lock(client_mutex_);
-        if (enable_oplog_ && ordered_oplog_writer_ &&
+        if (!require_exclusive && enable_oplog_ && ordered_oplog_writer_ &&
             !readiness_lock.owns_lock() && !ok_client_.contains(client_id)) {
             // Only first readiness submits MOUNT. Wait for active UNMOUNT
             // submission without holding client or state locks, then check
@@ -1421,18 +1441,43 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
             readiness_lock.lock();
             client_lock.lock();
         }
-        auto [record_it, record_inserted] =
-            client_liveness_records_.try_emplace(
-                client_id, std::make_shared<ClientLivenessRecord>(
-                               client_id, ClientLivenessRecord::Clock::now()));
-        const auto record = record_it->second;
-        if (record_inserted) {
-            MasterMetricManager::instance().client_liveness_record_created();
+        const auto record_it = client_liveness_records_.find(client_id);
+        const bool record_inserted =
+            record_it == client_liveness_records_.end();
+        if (record_inserted && !require_exclusive) {
+            require_exclusive = true;
+            retry_locks = true;
+            if (readiness_lock.owns_lock()) readiness_lock.unlock();
+            return false;
         }
+        const auto record =
+            record_inserted ? std::make_shared<ClientLivenessRecord>(
+                                  client_id, ClientLivenessRecord::Clock::now())
+                            : record_it->second;
         auto remount_guard = record->TryAcquireRetainingGuard();
         if (!remount_guard) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        // Preserve the client, liveness, state lock order. Failed attempts
+        // release both outer locks before waiting, so Ping can proceed.
+        std::shared_lock snapshot_read(master_state_mutex_, std::defer_lock);
+        std::unique_lock snapshot_write(master_state_mutex_, std::defer_lock);
+        if (require_exclusive) {
+            if (!snapshot_write.try_lock()) {
+                retry_locks = true;
+                return false;
+            }
+            waiting_writer.reset();
+        } else {
+            if (!snapshot_read.try_lock()) {
+                retry_locks = true;
+                return false;
+            }
+        }
+        if (record_inserted) {
+            client_liveness_records_.emplace(client_id, record);
+            MasterMetricManager::instance().client_liveness_record_created();
         }
         const auto reject = [&](ErrorCode error) {
             if (record_inserted) {
@@ -1454,7 +1499,6 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         };
         const bool already_ready = ok_client_.contains(client_id);
         {
-            std::shared_lock snapshot_lock(master_state_mutex_);
             for (const auto& segment : segments) {
                 if (!segment.host_id.empty()) {
                     client_host_id_[client_id] = segment.host_id;
@@ -1465,7 +1509,8 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
             const auto validation = validate_segments(segment_access);
             if (validation != ErrorCode::OK) return reject(validation);
             if (already_ready) return false;
-            if (CanCompleteMountedRemount(segments, client_id, record,
+            if (!require_exclusive &&
+                CanCompleteMountedRemount(segments, client_id, record,
                                           segment_access)) {
                 const auto error =
                     segment_access.ReMountSegment(segments, record);
@@ -1475,14 +1520,12 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 ok_client_.insert(client_id);
                 return true;
             }
-            if (readiness_lock.owns_lock()) readiness_lock.unlock();
-        }
-        std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-        {
-            // The registry can change while switching to exclusive access.
-            auto segment_access = segment_manager_.getSegmentAccess();
-            const auto validation = validate_segments(segment_access);
-            if (validation != ErrorCode::OK) return reject(validation);
+            if (!require_exclusive) {
+                require_exclusive = true;
+                retry_locks = true;
+                if (readiness_lock.owns_lock()) readiness_lock.unlock();
+                return false;
+            }
         }
 
         struct SegmentRestore {
@@ -1750,7 +1793,16 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         // Change the client status to OK
         ok_client_.insert(client_id);
         return true;
-    }();
+    };
+    auto remounted = attempt_remount();
+    while (retry_locks) {
+        if (require_exclusive && !waiting_writer) {
+            waiting_writer.emplace(master_state_waiting_writers_);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        retry_locks = false;
+        remounted = attempt_remount();
+    }
     if (readiness_lock.owns_lock()) readiness_lock.unlock();
     if (!remounted) {
         return tl::make_unexpected(remounted.error());
@@ -3150,7 +3202,7 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            const UUID& client_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
-    std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
+    auto lock = LockMasterStateExclusively();
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
 
     // Verify ownership: the segment must belong to the calling client
@@ -4133,7 +4185,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     }
     // The ordered writer initializes its sequence from durable_prefix.
     std::unique_lock<std::shared_mutex> client_lock(client_mutex_);
-    std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+    auto snapshot_lock = LockMasterStateExclusively();
     std::unordered_map<UUID, std::shared_ptr<ClientLivenessRecord>,
                        boost::hash<UUID>>
         new_known_owner_records;
@@ -9172,7 +9224,7 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     // already passed and survive as a stale owner.
     std::optional<int64_t> reported_capacity;
     {
-        std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+        auto snapshot_lock = LockMasterStateExclusively();
         reported_capacity = local_ssd_manager_.UnregisterClient(client_id);
     }
     if (!reported_capacity) {

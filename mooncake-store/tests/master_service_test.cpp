@@ -5368,6 +5368,43 @@ TEST_F(MasterServiceTest, ReMountDoesNotRecoverSuspectedClient) {
     EXPECT_EQ(liveness->state(), ClientLivenessState::ACTIVE);
 }
 
+TEST_F(MasterServiceTest, ReMountWaitingForStateLetsPingProceed) {
+    MasterService service;
+    const UUID heartbeat_client = generate_uuid();
+    ASSERT_TRUE(service.ReMountSegment({}, heartbeat_client));
+
+    const UUID remount_client = generate_uuid();
+    const auto segment = MakeSegment("remount_waiting_for_state");
+    auto state_lock = MasterServiceTestPeer::LockMasterStateForRead(service);
+    auto remount = std::async(std::launch::async, [&] {
+        return service.ReMountSegment({segment}, remount_client);
+    });
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!MasterServiceTestPeer::IsMasterStateWriterWaiting(service) &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(MasterServiceTestPeer::IsMasterStateWriterWaiting(service));
+
+    auto heartbeat = std::async(std::launch::async, [&] {
+        const bool recovery_reader =
+            MasterServiceTestPeer::TryDfsRegistrationReadLock(service);
+        return std::make_pair(recovery_reader, service.Ping(heartbeat_client));
+    });
+    const auto ping_status = heartbeat.wait_for(std::chrono::seconds(2));
+    // Release the test-owned lock even if one of the assertions fails.
+    state_lock.unlock();
+
+    ASSERT_EQ(ping_status, std::future_status::ready);
+    auto [recovery_reader, ping] = heartbeat.get();
+    EXPECT_FALSE(recovery_reader);
+    ASSERT_TRUE(ping);
+    EXPECT_EQ(ping->client_status, ClientStatus::OK);
+    EXPECT_TRUE(remount.get());
+    EXPECT_FALSE(MasterServiceTestPeer::IsMasterStateWriterWaiting(service));
+}
+
 TEST_F(MasterServiceTest,
        InPlaceUpsertRejectsSuspectedTargetWithoutChangingMetadata) {
     MasterService service;
@@ -7460,6 +7497,7 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
     const auto saved_root = root + "_saved";
     ScopedBucketDfsEnv env(root, "1048576", "16");
     ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar timeout("MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS", "5000");
     ScopedEnvVar guard_interval("MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS",
                                 "1");
     std::filesystem::path persisted_meta;
@@ -7599,6 +7637,12 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         }
         ASSERT_GE(MasterServiceTestPeer::GetDfsRecoveryFailureCount(service),
                   2u);
+        const auto metrics =
+            MasterMetricManager::instance().serialize_metrics();
+        EXPECT_NE(
+            metrics.find("\nmaster_dfs_bucket_recovery_last_error " +
+                         std::to_string(toInt(ErrorCode::FILE_READ_FAIL))),
+            std::string::npos);
         EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service),
                   original_allocator);
         EXPECT_EQ(MasterServiceTestPeer::GetRetiredDfsAllocatorCount(service),
@@ -7634,7 +7678,49 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         ASSERT_TRUE(while_unavailable);
         ASSERT_EQ(while_unavailable->size(), 1u);
         EXPECT_TRUE(while_unavailable->front().is_memory_replica());
+
+        // Keep at least one candidate pending until the original deadline has
+        // passed, then interrupt and resume the same storage generation.
+        auto blocked_key = MasterServiceTestPeer::WriteObject(
+            service, {TenantId::Default(), "retry_conflict"});
+        ASSERT_TRUE(blocked_key);
         ASSERT_TRUE(std::filesystem::remove(restored_bad_meta));
+        const auto read_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (service.GetDfsMasterEpoch() == UUID{} &&
+               std::chrono::steady_clock::now() < read_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        ASSERT_NE(service.GetDfsMasterEpoch(), UUID{});
+        EXPECT_FALSE(MasterServiceTestPeer::IsDfsWriteAllowed(service));
+        MasterServiceTestPeer::SetDfsRootStatErrorForTesting(service, ENOENT);
+        const auto guard_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service) &&
+               std::chrono::steady_clock::now() < guard_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const bool guard_saw_outage =
+            MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service);
+        MasterServiceTestPeer::SetDfsRootStatErrorForTesting(service, 0);
+        ASSERT_TRUE(guard_saw_outage);
+        const auto root_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(25);
+        while (MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service) &&
+               std::chrono::steady_clock::now() < root_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        ASSERT_FALSE(MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service));
+        const auto resumed_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (service.GetDfsMasterEpoch() == UUID{} &&
+               std::chrono::steady_clock::now() < resumed_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        ASSERT_NE(service.GetDfsMasterEpoch(), UUID{});
+        EXPECT_FALSE(MasterServiceTestPeer::IsDfsWriteAllowed(service));
+        blocked_key.reset();
+
         const auto retry_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (!MasterServiceTestPeer::IsDfsWriteAllowed(service) &&

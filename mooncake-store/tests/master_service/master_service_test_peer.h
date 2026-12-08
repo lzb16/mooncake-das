@@ -100,6 +100,19 @@ class MasterServiceTestPeer {
         return service.DfsWriteAllowed();
     }
 
+    static std::shared_lock<std::shared_mutex> LockMasterStateForRead(
+        MasterService& service) {
+        return std::shared_lock(service.master_state_mutex_);
+    }
+
+    static bool IsMasterStateWriterWaiting(const MasterService& service) {
+        return service.master_state_waiting_writers_.load() != 0;
+    }
+
+    static bool TryDfsRegistrationReadLock(MasterService& service) {
+        return service.TryLockMasterStateForDfsRegistration().owns_lock();
+    }
+
     static size_t GetDfsRecoveryFailureCount(const MasterService& service) {
         return service.dfs_recovery_consecutive_failures_.load();
     }
