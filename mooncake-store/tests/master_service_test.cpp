@@ -7460,6 +7460,8 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
     const auto saved_root = root + "_saved";
     ScopedBucketDfsEnv env(root, "1048576", "16");
     ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar guard_interval("MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS",
+                                "1");
     std::filesystem::path persisted_meta;
 
     {
@@ -7568,16 +7570,43 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         std::error_code ec;
         ASSERT_TRUE(std::filesystem::remove(root, ec));
         ASSERT_FALSE(ec);
+        const auto bad_meta =
+            std::filesystem::path(saved_root) / "bucket_000099.meta";
+        std::filesystem::create_symlink(bad_meta.filename(), bad_meta);
+        const auto restored_bad_meta =
+            std::filesystem::path(root) / bad_meta.filename();
         std::filesystem::rename(saved_root, root);
 
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(20);
-        while (!service.UsesDfsBucketAllocator() &&
-               std::chrono::steady_clock::now() < deadline) {
+        while (
+            !MasterServiceTestPeer::IsDfsBucketRecoveryUnavailable(service) &&
+            std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        ASSERT_TRUE(service.UsesDfsBucketAllocator())
-            << "master did not retry DFS allocator initialization";
+        ASSERT_TRUE(
+            MasterServiceTestPeer::IsDfsBucketRecoveryUnavailable(service));
+        ASSERT_EQ(service.GetDfsMasterEpoch(), UUID{});
+        const auto invalidations = service.BatchInvalidateDfsBuckets(
+            context.client_id, {{0}}, TenantId::Default());
+        ASSERT_EQ(invalidations.size(), 1u);
+        ASSERT_FALSE(invalidations.front());
+        EXPECT_EQ(invalidations.front().error(),
+                  ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        auto while_unavailable =
+            service.PutStart(context.client_id, "retry_legacy_write",
+                             TenantId::Default(), 4096, config);
+        ASSERT_TRUE(while_unavailable);
+        ASSERT_EQ(while_unavailable->size(), 1u);
+        EXPECT_TRUE(while_unavailable->front().is_memory_replica());
+        ASSERT_TRUE(std::filesystem::remove(restored_bad_meta));
+        const auto retry_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (service.GetDfsMasterEpoch() == UUID{} &&
+               std::chrono::steady_clock::now() < retry_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ASSERT_NE(service.GetDfsMasterEpoch(), UUID{});
 
         auto existing =
             service.GetReplicaList("retry_existing", TenantId::Default());

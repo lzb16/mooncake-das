@@ -1067,7 +1067,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     }
 
     auto init_result =
-        bucket_allocator
+        bucket_allocator && dfs_restore_from_bucket_metadata_
             ? bucket_allocator->InitWithDeferredRecovery(dfs_config)
             : allocator->Init(dfs_config);
     if (!init_result) {
@@ -1109,9 +1109,14 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
             static_cast<size_t>(dfs_eviction_concurrency_));
     }
     if (bucket_allocator && bucket_allocator->HasRecoveryData()) {
-        StartDfsBucketRecovery(bucket_allocator,
-                               dfs_restore_from_bucket_metadata_);
+        StartDfsBucketRecovery(
+            bucket_allocator, dfs_restore_from_bucket_metadata_,
+            std::chrono::milliseconds(dfs_config.bucket_recovery_timeout_ms));
     } else {
+        if (bucket_allocator) {
+            // In HA, object metadata is owned by snapshot restore and replay.
+            (void)bucket_allocator->TakeRecoveredReplicas();
+        }
         enable_dfs_.store(true, std::memory_order_release);
     }
     dfs_retry_needed_.store(false, std::memory_order_release);
@@ -5970,7 +5975,10 @@ auto MasterService::PutEndWithGeneration(
             [&pending_descriptors](const Replica& replica) {
                 pending_descriptors.push_back(replica.get_dfs_descriptor());
             });
-        if (!pending_descriptors.empty() && !DfsWriteAllowed()) {
+        const auto phase = dfs_recovery_phase_.load(std::memory_order_acquire);
+        if (!pending_descriptors.empty() &&
+            (phase == DfsRecoveryPhase::kPreparing ||
+             phase == DfsRecoveryPhase::kRegistering)) {
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
         for (const auto& descriptor : pending_descriptors) {
@@ -6394,12 +6402,6 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    const auto recovery_phase =
-        dfs_recovery_phase_.load(std::memory_order_acquire);
-    if (config.dfs_replica_num > 0 &&
-        recovery_phase != DfsRecoveryPhase::kInactive && !DfsWriteAllowed()) {
-        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-    }
     if (config.dfs_replica_num > 0 &&
         (dfs_filter_mode_.load(std::memory_order_acquire) & 1) != 0)
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
@@ -8300,8 +8302,14 @@ bool MasterService::RunBucketDfsEvictionInternal(
     double low_utilization_threshold, int low_utilization_eviction_limit,
     int low_utilization_attempt_limit) {
     auto* allocator = bucket_allocator_.get();
-    if (!allocator || !DfsWriteAllowed()) return false;
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
+    const auto access_allowed = [&] {
+        return invalidating_missing_bucket ? DfsReadAllowed()
+                                           : DfsWriteAllowed();
+    };
+    if (!allocator || !allocator->IsInitialized() || !access_allowed()) {
+        return false;
+    }
     const bool low_utilization_eviction = low_utilization_threshold >= 0.0;
     const int max_low_utilization_evictions =
         low_utilization_eviction_limit >= 0
@@ -8514,8 +8522,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
                 };
             // Coordinate allocator replacement without blocking unrelated keys.
             std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
-            accepted =
-                allocator == bucket_allocator_.get() && DfsWriteAllowed();
+            accepted = allocator == bucket_allocator_.get() && access_allowed();
             auto* ns = namespaces_.Lookup(tenant_id);
             const bool use_parallel =
                 pool_workers > 1 &&
@@ -12884,34 +12891,34 @@ void MasterService::DfsEvictionThreadFunc() {
             std::this_thread::sleep_for(std::chrono::milliseconds(kEvictionThreadSleepMs));
             continue;
         }
-        if (DfsWriteAllowed() && dfs_allocator_ &&
-            (dfs_allocator_->IsEvictionEnabled() ||
-             bucket_allocator_ != nullptr)) {
+        auto* allocator = dfs_allocator_.get();
+        auto* bucket = bucket_allocator_.get();
+        if (DfsReadAllowed() && allocator && allocator->IsInitialized() &&
+            (allocator->IsEvictionEnabled() || bucket != nullptr)) {
             ProcessInvalidatedDfsBuckets();
             const auto steady_now = std::chrono::steady_clock::now();
             const bool tuning_changed =
                 dfs_eviction_tuning_changed_.exchange(
                     false, std::memory_order_acq_rel);
             if (tuning_changed || steady_now >= next_dfs_eviction_time) {
-                if (dfs_allocator_->IsEvictionEnabled()) {
+                if (DfsWriteAllowed() && allocator->IsEvictionEnabled()) {
                     RunDfsEviction();
-                } else {
-                    bucket_allocator_->RetryFailedEvictions();
+                } else if (bucket) {
+                    bucket->RetryFailedEvictions();
                 }
                 // Free() defers its metadata write so it never fsyncs under a
                 // key lock. Flush once per tick after eviction frees space,
                 // including when eviction is disabled so deferred tombstones
                 // still become durable.
-                if (bucket_allocator_ != nullptr &&
-                    !dfs_root_recovery_in_progress_.load(
-                        std::memory_order_acquire)) {
-                    bucket_allocator_->FlushDirtyMetadata();
+                if (bucket && !dfs_root_recovery_in_progress_.load(
+                                  std::memory_order_acquire)) {
+                    bucket->FlushDirtyMetadata();
+                    bucket->RetryRecoveryCleanup();
                 }
                 // A runtime interval update wakes the next maintenance
                 // decision promptly; the new value is used for its deadline.
-                next_dfs_eviction_time =
-                    std::chrono::steady_clock::now() +
-                    dfs_allocator_->GetEvictionCheckInterval();
+                next_dfs_eviction_time = std::chrono::steady_clock::now() +
+                                         allocator->GetEvictionCheckInterval();
             }
         }
 
@@ -13075,20 +13082,13 @@ auto MasterService::BackfillExistingObject(
     return replica_list;
 }
 
-auto MasterService::PutStartInternal(const UUID& client_id, const std::string& key,
-                             const TenantId& tenant_id,
-                             const uint64_t slice_length,
-                             const ReplicateConfig& config,
+auto MasterService::PutStartInternal(
+    const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+    const uint64_t slice_length, const ReplicateConfig& config,
     const std::optional<DfsBatchReservation>& preallocated_dfs,
     bool skip_dfs_replica, std::optional<ErrorCode> dfs_fallback_reason,
     std::optional<bool> dfs_allocation_allowed_snapshot)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    const auto recovery_phase =
-        dfs_recovery_phase_.load(std::memory_order_acquire);
-    if (config.dfs_replica_num > 0 &&
-        recovery_phase != DfsRecoveryPhase::kInactive && !DfsWriteAllowed()) {
-        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-    }
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");

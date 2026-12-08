@@ -1765,7 +1765,7 @@ class MasterService {
     struct DfsBucketRecovery;
     void StartDfsBucketRecovery(
         std::shared_ptr<ImmutableBucketAllocator> allocator,
-        bool rebuild_metadata);
+        bool rebuild_metadata, std::chrono::milliseconds timeout);
     bool StopDfsBucketRecovery();
     void RunDfsBucketRecovery(
         const std::shared_ptr<DfsBucketRecovery>& recovery,
@@ -1993,12 +1993,11 @@ class MasterService {
                                     : ns_->objects.Write(ref)) {}
 
         struct TryCreateKey {};
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id,
-                           TryCreateKey)
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id, TryCreateKey)
             : service_(service),
-              object_id_(std::move(object_id)),
-              ns_(&service_->namespaces_.GetOrCreate(object_id_.tenant_id)),
-              guard_(ns_->objects.TryWriteKey(object_id_.user_key)) {}
+              ns_(&service_->namespaces_.GetOrCreate(object_id.tenant_id)),
+              guard_(ns_->objects.TryWriteKey(object_id.user_key)) {}
 
         bool HoldsKey() const { return guard_.has_value(); }
 
@@ -2961,6 +2960,10 @@ class MasterService {
     std::mutex dfs_recovery_publish_mutex_;
     std::atomic<DfsRecoveryPhase> dfs_recovery_phase_{
         DfsRecoveryPhase::kInactive};
+    std::atomic<bool> dfs_recovery_rebuild_metadata_{false};
+    // Owned by the DFS root guard thread.
+    std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};
+    std::chrono::seconds dfs_recovery_retry_interval_{5};
     std::shared_ptr<DfsBucketRecovery> dfs_bucket_recovery_;
     std::jthread dfs_bucket_recovery_thread_;
 };

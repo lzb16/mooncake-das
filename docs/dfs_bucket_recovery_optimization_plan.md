@@ -1,5 +1,13 @@
 # DFS bucket 副本恢复优化方案（并发协议与生命周期闭环版）
 
+## 当前实现
+
+非 HA Master 开启 `MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED=true` 后，启动时扫描 DFS 文件名，在后台读取 bucket 元数据并登记副本。旧客户端提交同时包含内存和 DFS 副本的请求时，恢复期间仍可分配内存副本。HA 启动保持同步初始化 allocator，副本记录由快照和日志恢复流程管理。
+
+Master 环境变量 `MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS` 默认 `1800000`（30 分钟），取正整数。准备失败或超时后会在校验 DFS 根目录后退避重试。登记超时后开放已登记副本的读取，后台继续登记，完成后恢复 DFS 写入。登记冲突时保留 Master 已发布的记录，并释放未被引用的旧 DFS extent。
+
+读取 bucket 文件和登记副本分别最多使用 8 个线程。下文保留原始方案，其中的 32 个登记线程、DeferredStaleManager 和 access epoch 属于设计规划。
+
 ## 1. 背景与目标
 
 当前 DFS bucket 副本恢复发生在 `MasterService` 初始化路径中。`ImmutableBucketAllocator::Init()` 扫描并校验 bucket 文件后，`RestoreRecoveredDfsReplicas()` 按 metadata shard 串行重建对象 metadata。恢复完成前 Master 不能快速进入 serving 状态，且大规模恢复会占用 shard 写锁。

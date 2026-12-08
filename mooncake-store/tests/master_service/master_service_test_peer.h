@@ -91,6 +91,11 @@ class MasterServiceTestPeer {
         return service.enable_dfs_.load(std::memory_order_acquire);
     }
 
+    static bool IsDfsBucketRecoveryUnavailable(const MasterService& service) {
+        return service.dfs_recovery_phase_.load(std::memory_order_acquire) ==
+               MasterService::DfsRecoveryPhase::kUnavailable;
+    }
+
     static bool IsDfsRootRecoveryNeeded(MasterService& service) {
         std::lock_guard lock(service.dfs_root_guard_mutex_);
         return service.dfs_root_recovery_needed_;

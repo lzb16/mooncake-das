@@ -164,7 +164,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     bool HasRecoveryData() const { return recovery_files_.has_value(); }
     tl::expected<void, ErrorCode> PrepareRecovery(
         const std::atomic<bool>& cancelled);
-    bool HasRecoveredReplicas() const;
 
     // Stop this allocator after the configured DFS root was replaced and
     // return a fresh, uninitialized allocator whose bucket ids and entry
@@ -310,7 +309,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::vector<RecoveredReplica> TakeRecoveredReplicas();
     // Release the key for future writes while preserving the old extent
     // until a newer committed snapshot durably replaces it.
-    bool DeferRecoveredReplica(const RecoveredReplica& replica);
+    bool HasCommittedRecoveredReplica(const RecoveredReplica& replica);
+    void RetryRecoveryCleanup();
 
     /**
      * @brief Bucket-granular eviction transaction.
@@ -534,7 +534,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         // this value can represent reclaimable live capacity.
         uint64_t live_bytes = 0;
         uint64_t pending_entries = 0;
-        size_t deferred_recovery_entries = 0;
         int64_t last_access_ns = 0;
         // Set between PrepareEviction and Commit/Abort. A frozen bucket
         // accepts no new allocations and cannot be selected again.
@@ -660,8 +659,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Returns nullptr when the descriptor is stale.
     BucketEntry* FindMatchingEntryLocked(const std::string& key,
                                          const DistributedFSDescriptor& desc,
-                                         BucketPtr* out_bucket,
-                                         bool require_index = true);
+                                         BucketPtr* out_bucket);
 
     struct RecoveryFiles {
         std::vector<int64_t> meta_ids;
@@ -671,14 +669,13 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     tl::expected<void, ErrorCode> InitImpl(
         const DistributedStorageConfig& config, bool defer_recovery);
-    tl::expected<void, ErrorCode> FinishInitialization();
+    tl::expected<void, ErrorCode> FinishInitialization(
+        const std::atomic<bool>& cancelled);
     tl::expected<RecoveryFiles, ErrorCode> ScanRecoveryFiles();
     tl::expected<void, ErrorCode> RecoverFromDisk(
         RecoveryFiles files, bool recover_metadata,
         const std::atomic<bool>& cancelled);
     void DiscardUnpublishedRecovery();
-    void ConfirmDeferredReplacementsLocked(
-        const PersistedBucketMetadata& persisted);
 
     tl::expected<void, ErrorCode> DeleteBucketFiles(int64_t bucket_id);
 
@@ -777,7 +774,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     std::optional<RecoveryFiles> recovery_files_;
     std::vector<RecoveredReplica> recovered_replicas_;
-    std::unordered_map<std::string, DistributedFSDescriptor> deferred_recovery_;
+    std::vector<int64_t> recovery_cleanup_ids_;
 
     std::shared_ptr<const BucketIdSnapshot> bucket_id_snapshot_;
     std::atomic<uint64_t> bucket_snapshot_version_{0};

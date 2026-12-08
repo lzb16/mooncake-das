@@ -5071,12 +5071,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    if (l4 && (!dfs_storage_backend_ || !DfsWriteAllowed())) {
+    const bool master_allows_dfs_write =
+        (master_dfs_recovery_access_.load(std::memory_order_acquire) & 2) != 0;
+    if (l4 && (!dfs_storage_backend_ ||
+               !dfs_write_allowed_.load(std::memory_order_acquire) ||
+               (!l3 && !master_allows_dfs_write))) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
     }
 
     ReplicateConfig client_cfg = config;
+    if (l4 && !master_allows_dfs_write) {
+        client_cfg.dfs_replica_num = 0;
+    }
     client_cfg.supports_dfs_only_fallback = true;
     client_cfg.backfill_missing_replicas = true;
     if (!host_id_.empty()) {
@@ -5122,7 +5129,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
-    if (l4) {
+    if (client_cfg.dfs_replica_num > 0) {
         SubmitDfsWrites(ops);
     }
     if (metrics_) {

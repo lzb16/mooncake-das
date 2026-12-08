@@ -250,6 +250,9 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.bucket_recovery_enabled = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED,
         config.bucket_recovery_enabled);
+    config.bucket_recovery_timeout_ms =
+        Environ::ReadOr(Variables::MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS,
+                        config.bucket_recovery_timeout_ms);
     config.ready_bucket_target = Environ::ReadOr(
         Variables::MOONCAKE_DFS_READY_BUCKET_COUNT, config.ready_bucket_target);
     config.bucket_create_concurrency = Environ::ReadOr(
@@ -308,6 +311,7 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", allocator_type=" << ToString(allocator_type)
         << ", bucket_capacity=" << bucket_capacity
         << ", bucket_recovery_enabled=" << bucket_recovery_enabled
+        << ", bucket_recovery_timeout_ms=" << bucket_recovery_timeout_ms
         << ", max_bucket_count=" << max_bucket_count
         << ", ready_bucket_target=" << ready_bucket_target
         << ", bucket_create_concurrency=" << bucket_create_concurrency
@@ -386,6 +390,12 @@ bool DistributedStorageConfig::ValidateForBucketAllocator() const {
         LOG(ERROR) << "DistributedStorageConfig: bucket_allocation_timeout_ms "
                       "must be positive, bucket_allocation_timeout_ms="
                    << bucket_allocation_timeout_ms;
+        return false;
+    }
+    if (bucket_recovery_timeout_ms <= 0) {
+        LOG(ERROR) << "DistributedStorageConfig: bucket_recovery_timeout_ms "
+                      "must be positive, bucket_recovery_timeout_ms="
+                   << bucket_recovery_timeout_ms;
         return false;
     }
     if (bucket_create_concurrency < 1 ||
