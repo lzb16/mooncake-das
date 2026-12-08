@@ -4,9 +4,9 @@
 
 非 HA Master 开启 `MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED=true` 后，启动时扫描 DFS 文件名，在后台读取 bucket 元数据并登记副本。旧客户端提交同时包含内存和 DFS 副本的请求时，恢复期间仍可分配内存副本。HA 启动保持同步初始化 allocator，副本记录由快照和日志恢复流程管理。
 
-Master 环境变量 `MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS` 默认 `1800000`（30 分钟），取正整数。准备失败或超时后会在校验 DFS 根目录后退避重试。登记超时后开放已登记副本的读取，后台继续登记，完成后恢复 DFS 写入。登记冲突时保留 Master 已发布的记录，并释放未被引用的旧 DFS extent。
+Master 环境变量 `MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS` 默认 `1800000`（30 分钟），取正整数。准备失败后先校验 DFS 根目录，再退避重试。同一个根目录复用已有的 bucket 管理器和登记进度。达到截止时间时，尚未完成的准备继续进行。准备完成后可以开放已登记副本的读取，后台继续登记，完成后恢复 DFS 写入。登记期间，默认租户的删除请求返回可重试错误。登记冲突时保留 Master 已发布的记录，并释放未被引用的旧 DFS extent。
 
-读取 bucket 文件和登记副本分别最多使用 8 个线程。下文保留原始方案，其中的 32 个登记线程、DeferredStaleManager 和 access epoch 属于设计规划。
+读取 bucket 文件最多使用 8 个线程，登记副本最多使用 32 个线程。每批最多 512 个 key，每次获取共享锁最多处理 32 个 key。下文保留原始方案，其中的 DeferredStaleManager 和 access epoch 属于设计规划。
 
 ## 1. 背景与目标
 

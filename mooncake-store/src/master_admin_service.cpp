@@ -1730,6 +1730,12 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
         // dispatches to the global (broadcast) RemoveAll, not the "default"
         // tenant-scoped one.
         long count = service->RemoveAll(force, tenant_id);
+        if (count < 0) {
+            WriteErrorResponse(resp,
+                               coro_http::status_type::service_unavailable,
+                               fromInt(static_cast<int32_t>(count)));
+            return;
+        }
         WriteJsonResponse(resp, coro_http::status_type::ok,
                           HttpRemoveAllResponse{.removed_count = count});
     });

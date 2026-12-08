@@ -1109,9 +1109,20 @@ TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
         allocator.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
     auto recovered = allocator.TakeRecoveredReplicas();
     ASSERT_EQ(recovered.size(), 1u);
-    ASSERT_TRUE(allocator.HasCommittedRecoveredReplica(recovered.front()));
+    using State = ImmutableBucketAllocator::RecoveredReplicaState;
+    ASSERT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              State::kCommitted);
+    {
+        auto pending = allocator.PrepareInvalidation(0);
+        ASSERT_EQ(pending.bucket_id(), 0);
+        EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+                  State::kFrozen);
+    }
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              State::kCommitted);
     allocator.Free(recovered.front().key, recovered.front().descriptor);
-    EXPECT_FALSE(allocator.HasCommittedRecoveredReplica(recovered.front()));
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              State::kMissing);
     ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);
     EXPECT_EQ(allocator.PrepareEvictionForAllocationFailure().bucket_id(), 0);
 }

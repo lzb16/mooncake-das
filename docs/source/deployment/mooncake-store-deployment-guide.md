@@ -1034,10 +1034,27 @@ filesystem access continues to use absolute paths. This does not make live
 mount changes atomic or check background bucket creation. Existing retry
 intervals still apply.
 
+#### Restoring DFS bucket replicas after restart
+
+For a non-HA master using the bucket allocator, set
+`MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED=true` in the master environment to restore
+replicas from sealed bucket metadata. Ordinary memory-replica writes can proceed
+while the master prepares the DFS allocator and registers recovered replicas.
+DFS reads and writes are paused during preparation and initial registration.
+
+Set `MOONCAKE_DFS_BUCKET_RECOVERY_TIMEOUT_MS` on the master to change the recovery
+deadline. The default is `1800000` milliseconds (30 minutes). DFS bucket
+initialization fails if the configured timeout is zero or negative. When the
+deadline passes, preparation still finishes. Once the allocator is prepared, the
+master can serve already registered DFS replicas in read-only mode and
+continues registration in the background. DFS writes resume when registration
+finishes. During metadata replay, delete operations for the default tenant
+and global `RemoveAll` return a retryable error.
+
 #### Restarting without recovering old DFS bucket replicas
 
-For `MOONCAKE_DFS_ALLOCATOR_TYPE=bucket`, the master normally recovers bucket
-metadata at startup. To ignore old DFS replicas and reclaim their files:
+For `MOONCAKE_DFS_ALLOCATOR_TYPE=bucket`, the master skips replica recovery by
+default. Use the following settings to reclaim existing DFS bucket files.
 
 ```bash
 export MOONCAKE_DFS_ALLOCATOR_TYPE=bucket

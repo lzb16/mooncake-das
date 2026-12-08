@@ -309,7 +309,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::vector<RecoveredReplica> TakeRecoveredReplicas();
     // Release the key for future writes while preserving the old extent
     // until a newer committed snapshot durably replaces it.
-    bool HasCommittedRecoveredReplica(const RecoveredReplica& replica);
+    enum class RecoveredReplicaState { kMissing, kFrozen, kCommitted };
+    RecoveredReplicaState GetRecoveredReplicaState(
+        const RecoveredReplica& replica);
     void RetryRecoveryCleanup();
 
     /**
@@ -659,7 +661,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Returns nullptr when the descriptor is stale.
     BucketEntry* FindMatchingEntryLocked(const std::string& key,
                                          const DistributedFSDescriptor& desc,
-                                         BucketPtr* out_bucket);
+                                         BucketPtr* out_bucket,
+                                         bool log_mismatch = true);
 
     struct RecoveryFiles {
         std::vector<int64_t> meta_ids;
@@ -676,6 +679,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         RecoveryFiles files, bool recover_metadata,
         const std::atomic<bool>& cancelled);
     void DiscardUnpublishedRecovery();
+    void QueueRecoveryCleanup(int64_t bucket_id);
 
     tl::expected<void, ErrorCode> DeleteBucketFiles(int64_t bucket_id);
 
@@ -774,7 +778,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     std::optional<RecoveryFiles> recovery_files_;
     std::vector<RecoveredReplica> recovered_replicas_;
-    std::vector<int64_t> recovery_cleanup_ids_;
+    std::mutex recovery_cleanup_mutex_;
+    std::deque<int64_t> recovery_cleanup_ids_;
+    std::chrono::steady_clock::time_point recovery_cleanup_retry_at_{};
 
     std::shared_ptr<const BucketIdSnapshot> bucket_id_snapshot_;
     std::atomic<uint64_t> bucket_snapshot_version_{0};

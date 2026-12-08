@@ -96,6 +96,24 @@ class MasterServiceTestPeer {
                MasterService::DfsRecoveryPhase::kUnavailable;
     }
 
+    static bool IsDfsWriteAllowed(const MasterService& service) {
+        return service.DfsWriteAllowed();
+    }
+
+    static size_t GetDfsRecoveryFailureCount(const MasterService& service) {
+        return service.dfs_recovery_consecutive_failures_.load();
+    }
+
+    static size_t GetRetiredDfsAllocatorCount(MasterService& service) {
+        std::shared_lock lock(service.master_state_mutex_);
+        return service.retired_dfs_allocators_.size();
+    }
+
+    static void SetDfsRegistering(MasterService& service) {
+        service.dfs_recovery_phase_.store(
+            MasterService::DfsRecoveryPhase::kRegistering);
+    }
+
     static bool IsDfsRootRecoveryNeeded(MasterService& service) {
         std::lock_guard lock(service.dfs_root_guard_mutex_);
         return service.dfs_root_recovery_needed_;

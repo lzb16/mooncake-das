@@ -7587,6 +7587,41 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         ASSERT_TRUE(
             MasterServiceTestPeer::IsDfsBucketRecoveryUnavailable(service));
         ASSERT_EQ(service.GetDfsMasterEpoch(), UUID{});
+        auto* original_allocator =
+            &MasterServiceTestPeer::BucketAllocator(service);
+        EXPECT_EQ(MasterServiceTestPeer::GetRetiredDfsAllocatorCount(service),
+                  0u);
+        const auto second_failure_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (MasterServiceTestPeer::GetDfsRecoveryFailureCount(service) < 2 &&
+               std::chrono::steady_clock::now() < second_failure_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ASSERT_GE(MasterServiceTestPeer::GetDfsRecoveryFailureCount(service),
+                  2u);
+        EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service),
+                  original_allocator);
+        EXPECT_EQ(MasterServiceTestPeer::GetRetiredDfsAllocatorCount(service),
+                  0u);
+        const auto remove =
+            service.Remove("retry_existing", TenantId::Default(), true);
+        ASSERT_FALSE(remove);
+        EXPECT_EQ(remove.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        const auto remove_by_regex =
+            service.RemoveByRegex("retry_.*", TenantId::Default(), true);
+        ASSERT_FALSE(remove_by_regex);
+        EXPECT_EQ(remove_by_regex.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        EXPECT_EQ(service.RemoveAll(true),
+                  toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        EXPECT_EQ(service.RemoveAll(TenantId::Default(), true),
+                  toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        const auto upsert =
+            service.UpsertStart(context.client_id, "retry_conflict",
+                                TenantId::Default(), 4096, config);
+        ASSERT_FALSE(upsert);
+        EXPECT_EQ(upsert.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        EXPECT_TRUE(
+            service.GetReplicaList("retry_conflict", TenantId::Default()));
         const auto invalidations = service.BatchInvalidateDfsBuckets(
             context.client_id, {{0}}, TenantId::Default());
         ASSERT_EQ(invalidations.size(), 1u);
@@ -7602,11 +7637,13 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         ASSERT_TRUE(std::filesystem::remove(restored_bad_meta));
         const auto retry_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (service.GetDfsMasterEpoch() == UUID{} &&
+        while (!MasterServiceTestPeer::IsDfsWriteAllowed(service) &&
                std::chrono::steady_clock::now() < retry_deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        ASSERT_NE(service.GetDfsMasterEpoch(), UUID{});
+        ASSERT_TRUE(MasterServiceTestPeer::IsDfsWriteAllowed(service));
+        EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service),
+                  original_allocator);
 
         auto existing =
             service.GetReplicaList("retry_existing", TenantId::Default());
@@ -8377,7 +8414,8 @@ TEST_F(MasterServiceTest, DfsBucketRestartRestoresQueryableReplicas) {
         // A fresh master over the same directory must recover the committed
         // entries as COMPLETE, queryable replicas, not just allocator state.
         MasterService service;
-        WaitUntil([&] { return service.GetDfsMasterEpoch() != UUID{}; });
+        WaitUntil(
+            [&] { return MasterServiceTestPeer::IsDfsWriteAllowed(service); });
         for (size_t i = 0; i < keys.size(); ++i) {
             auto query = service.GetReplicaList(keys[i], TenantId::Default());
             ASSERT_TRUE(query.has_value())
@@ -8391,6 +8429,25 @@ TEST_F(MasterServiceTest, DfsBucketRestartRestoresQueryableReplicas) {
             EXPECT_EQ(desc.aligned_size, before[i].aligned_size);
             EXPECT_EQ(desc.shard_idx, before[i].shard_idx);
         }
+
+        // A registered but hidden DFS copy must not make a plain Put a no-op.
+        const auto context = PrepareSimpleSegment(service);
+        MasterServiceTestPeer::SetDfsRegistering(service);
+        ReplicateConfig memory_only;
+        memory_only.replica_num = 1;
+        const auto put =
+            service.PutStart(context.client_id, keys.front(),
+                             TenantId::Default(), 4096, memory_only);
+        ASSERT_TRUE(put);
+        ASSERT_EQ(put->size(), 1u);
+        EXPECT_TRUE(put->front().is_memory_replica());
+        ASSERT_TRUE(service.PutEnd(context.client_id, keys.front(),
+                                   TenantId::Default(), ReplicaType::MEMORY));
+        const auto readable =
+            service.GetReplicaList(keys.front(), TenantId::Default());
+        ASSERT_TRUE(readable);
+        ASSERT_EQ(readable->replicas.size(), 1u);
+        EXPECT_TRUE(readable->replicas.front().is_memory_replica());
     }
 
     std::error_code ec;

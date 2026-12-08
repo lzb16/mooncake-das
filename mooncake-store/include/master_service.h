@@ -816,7 +816,7 @@ class MasterService {
     /**
      * @brief Remove all objects and their replicas across all tenants.
      * @param force If true, skip lease and replication task checks.
-     * @return return the number of objects removed
+     * @return Number of objects removed, or a negative ErrorCode.
      */
     long RemoveAll(bool force = false);
 
@@ -824,7 +824,7 @@ class MasterService {
      * @brief Remove all objects and their replicas for a single tenant.
      * @param tenant_id The tenant whose objects should be removed.
      * @param force If true, skip lease and replication task checks.
-     * @return return the number of objects removed
+     * @return Number of objects removed, or a negative ErrorCode.
      */
     long RemoveAll(const TenantId& tenant_id, bool force = false);
 
@@ -1765,13 +1765,15 @@ class MasterService {
     struct DfsBucketRecovery;
     void StartDfsBucketRecovery(
         std::shared_ptr<ImmutableBucketAllocator> allocator,
-        bool rebuild_metadata, std::chrono::milliseconds timeout);
+        bool rebuild_metadata, std::chrono::milliseconds timeout,
+        const DistributedStorageConfig* retry_config = nullptr);
     bool StopDfsBucketRecovery();
     void RunDfsBucketRecovery(
         const std::shared_ptr<DfsBucketRecovery>& recovery,
         std::stop_token stop, bool rebuild_metadata);
     bool RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                       std::stop_token stop);
+    bool DfsBucketMetadataRecoveryPending() const;
     uint8_t DfsAccessMask() const;
     bool DfsReadAllowed() const { return (DfsAccessMask() & 1) != 0; }
     bool DfsWriteAllowed() const { return (DfsAccessMask() & 2) != 0; }
@@ -2961,6 +2963,7 @@ class MasterService {
     std::atomic<DfsRecoveryPhase> dfs_recovery_phase_{
         DfsRecoveryPhase::kInactive};
     std::atomic<bool> dfs_recovery_rebuild_metadata_{false};
+    std::atomic<size_t> dfs_recovery_consecutive_failures_{0};
     // Owned by the DFS root guard thread.
     std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};
     std::chrono::seconds dfs_recovery_retry_interval_{5};
