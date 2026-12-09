@@ -12,6 +12,10 @@
 
 namespace mooncake {
 namespace device {
+
+// Keep the registrar linked when Store is consumed as a static archive.
+void EnsureHipAcceleratorDeviceLinked() {}
+
 namespace {
 
 std::shared_mutex &HipRuntimeStateMutex() {
