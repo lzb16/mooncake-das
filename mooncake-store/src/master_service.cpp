@@ -1123,9 +1123,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
             static_cast<size_t>(dfs_eviction_concurrency_));
     }
     if (bucket_allocator && bucket_allocator->HasRecoveryData()) {
-        StartDfsBucketRecovery(
-            bucket_allocator, dfs_restore_from_bucket_metadata_,
-            std::chrono::milliseconds(dfs_config.bucket_recovery_timeout_ms));
+        StartDfsBucketRecovery(bucket_allocator,
+                               dfs_restore_from_bucket_metadata_, dfs_config);
     } else {
         if (bucket_allocator) {
             // In HA, object metadata is owned by snapshot restore and replay.
@@ -1419,10 +1418,30 @@ MasterService::LockMasterStateExclusively() {
 }
 
 std::shared_lock<std::shared_mutex>
-MasterService::TryLockMasterStateForDfsRegistration() {
-    if (master_state_waiting_writers_.load() != 0) return {};
+MasterService::LockMasterStateForObjectRequest() const {
+    // The caller must not hold client_mutex_ or a client liveness guard:
+    // ReMount needs both before it can acquire the state lock.
+    for (;;) {
+        const size_t waiting = master_state_waiting_remounts_.load();
+        if (waiting != 0) {
+            master_state_waiting_remounts_.wait(waiting);
+            continue;
+        }
+        std::shared_lock lock(master_state_mutex_);
+        if (master_state_waiting_remounts_.load() == 0) return lock;
+    }
+}
+
+bool MasterService::HasWaitingMasterStateWriter() const {
+    return master_state_waiting_remounts_.load() != 0 ||
+           master_state_waiting_writers_.load() != 0;
+}
+
+std::shared_lock<std::shared_mutex> MasterService::TryLockMasterStateForRead()
+    const {
+    if (HasWaitingMasterStateWriter()) return {};
     std::shared_lock lock(master_state_mutex_, std::try_to_lock);
-    if (master_state_waiting_writers_.load() != 0) return {};
+    if (HasWaitingMasterStateWriter()) return {};
     return lock;
 }
 
@@ -1470,16 +1489,20 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         }
         // Preserve the client, liveness, state lock order. Failed attempts
         // release both outer locks before waiting, so Ping can proceed.
-        std::shared_lock snapshot_read(master_state_mutex_, std::defer_lock);
+        std::shared_lock<std::shared_mutex> snapshot_read;
         std::unique_lock snapshot_write(master_state_mutex_, std::defer_lock);
         if (require_exclusive) {
             if (!snapshot_write.try_lock()) {
+                if (!waiting_writer) {
+                    waiting_writer.emplace(master_state_waiting_remounts_);
+                }
                 retry_locks = true;
                 return false;
             }
             waiting_writer.reset();
         } else {
-            if (!snapshot_read.try_lock()) {
+            snapshot_read = TryLockMasterStateForRead();
+            if (!snapshot_read.owns_lock()) {
                 retry_locks = true;
                 return false;
             }
@@ -1821,9 +1844,6 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                            .count()
                     << ", suppressed=" << *suppressed;
             }
-        }
-        if (require_exclusive && !waiting_writer) {
-            waiting_writer.emplace(master_state_waiting_writers_);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         retry_locks = false;
@@ -3322,7 +3342,7 @@ auto MasterService::ProbeKey(const std::string& key, const TenantId& tenant_id)
 auto MasterService::ExistKeyImpl(const std::string& key,
                                  const TenantId& tenant_id, bool grant_lease)
     -> tl::expected<bool, ErrorCode> {
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    auto shared_lock = LockMasterStateForObjectRequest();
     MetadataAccessorRO accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
     if (!accessor.Exists()) {
@@ -3433,7 +3453,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
         return results;
     }
 
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    auto shared_lock = LockMasterStateForObjectRequest();
     for (size_t i = 0; i < keys.size(); ++i) {
         MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
         if (!accessor.Exists()) {
@@ -5148,7 +5168,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    auto shared_lock = LockMasterStateForObjectRequest();
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
     if (ns == nullptr) {
@@ -5179,7 +5199,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
 auto MasterService::GetReplicaList(const std::string& key,
                                    const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    auto shared_lock = LockMasterStateForObjectRequest();
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
 
     ReadFollowUps follow_ups;
@@ -5373,7 +5393,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
 
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     ReadFollowUps follow_ups;
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    auto shared_lock = LockMasterStateForObjectRequest();
     for (size_t i = 0; i < keys.size(); ++i) {
         MasterMetricManager::instance().inc_total_get_nums();
         MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
@@ -5972,7 +5992,7 @@ auto MasterService::PutEndWithGeneration(
     std::optional<uint64_t> dfs_generation, const TenantId& tenant_id,
     ReplicaType replica_type) -> tl::expected<void, ErrorCode> {
     const auto& key = object_meta.key;
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    auto shared_lock = LockMasterStateForObjectRequest();
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
@@ -6326,7 +6346,7 @@ auto MasterService::PutRevokeWithGeneration(
     const UUID& client_id, const std::string& key,
     std::optional<uint64_t> dfs_generation, const TenantId& tenant_id,
     ReplicaType replica_type) -> tl::expected<void, ErrorCode> {
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    auto shared_lock = LockMasterStateForObjectRequest();
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
@@ -6542,11 +6562,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
         allocation_committed_soft_pin_timeout;
     auto raw_admit = [&](bool* dfs_allocation_failed)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-        auto now = std::chrono::system_clock::now();
         {
             // --- Lock acquisition ---
-            std::shared_lock<std::shared_mutex> shared_lock(
-                master_state_mutex_);
+            auto shared_lock = LockMasterStateForObjectRequest();
+            auto now = std::chrono::system_clock::now();
             // The whole read-modify-write runs under the key's lock, held
             // whether or not the key holds an object, so a replacement is
             // published under the same lock that took the old object down
@@ -9141,7 +9160,7 @@ auto MasterService::Ping(const UUID& client_id)
         response.dfs_recovery_access = DfsAccessMask();
     }
     // The liveness path only copies ready state and never waits on DFS I/O.
-    std::shared_lock state_lock(master_state_mutex_, std::try_to_lock);
+    auto state_lock = TryLockMasterStateForRead();
     if (!state_lock.owns_lock() || !DfsReadAllowed()) {
         return response;
     }
@@ -13103,7 +13122,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyByReplica
     ReplicaType replica_type) {
     std::vector<tl::expected<bool, ErrorCode>> results;
     results.reserve(keys.size());
-    std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+    auto lock = LockMasterStateForObjectRequest();
     for (const auto& key : keys) {
         MetadataAccessorRO accessor(this, MakeObjectIdentityForRequest(key, tenant_id));
         results.emplace_back(accessor.IsPublished() && accessor.Get().HasReplica(
@@ -13284,8 +13303,8 @@ auto MasterService::PutStartInternal(
     auto admit = [&](bool* dfs_allocation_failed)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         allocation_error.reset();
+        auto shared_lock = LockMasterStateForObjectRequest();
         auto now = std::chrono::system_clock::now();
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
         if (object_id.tenant_id.IsDefault() && DfsRecoveryDiscardPending(key)) {

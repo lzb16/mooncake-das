@@ -265,6 +265,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::InitImpl(
             return parsed.value_or(true);
         })();
     bucket_recovery_enabled_ = config.bucket_recovery_enabled;
+    bucket_recovery_read_threads_ = config.bucket_recovery_read_threads;
 
     std::error_code ec;
     if (!std::filesystem::is_directory(fsdir_, ec) || ec) {
@@ -362,6 +363,7 @@ void ImmutableBucketAllocator::DiscardUnpublishedRecovery() {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     decltype(recovered_replicas_){}.swap(recovered_replicas_);
+    recovery_merged_at_.reset();
     recovery_isolated_bucket_ids_.clear();
     pending_retired_bucket_ids_.clear();
     {
@@ -2637,6 +2639,12 @@ ImmutableBucketAllocator::TakeRecoveredReplicas() {
     return std::move(recovered_replicas_);
 }
 
+std::optional<std::chrono::steady_clock::time_point>
+ImmutableBucketAllocator::RecoveryMergedAt() const {
+    std::lock_guard lock(mutex_);
+    return recovery_merged_at_;
+}
+
 // === eviction ===
 
 ImmutableBucketAllocator::RecoveredReplicaState
@@ -3392,7 +3400,8 @@ ImmutableBucketAllocator::PersistRecoveryRetirements(
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     RecoveryFiles files, bool recover_metadata,
     const std::atomic<bool>& cancelled) {
-    const auto started = std::chrono::steady_clock::now();
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
     auto& meta_ids = files.meta_ids;
     const auto& data_ids = files.data_ids;
     const int64_t max_seen_id = files.max_id;
@@ -3552,18 +3561,30 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         return read;
     };
 
-    std::deque<std::future<RecoveryRead>> pending;
-    const size_t worker_count = std::min<size_t>(8, meta_ids.size());
+    struct TimedRecoveryRead {
+        RecoveryRead read;
+        Clock::time_point started;
+        Clock::time_point finished;
+    };
+    std::deque<std::future<TimedRecoveryRead>> pending;
+    const size_t worker_count =
+        std::min(bucket_recovery_read_threads_, meta_ids.size());
     // The queue holds at most one snapshot per worker. The consumer merges
     // snapshots in ID order even when filesystem reads finish out of order.
     ThreadPool workers(worker_count);
     const auto enqueue = [&](size_t index) {
-        auto task = std::make_shared<std::packaged_task<RecoveryRead()>>(
-            [&, id = meta_ids[index]] { return read_bucket(id); });
+        auto task = std::make_shared<std::packaged_task<TimedRecoveryRead()>>(
+            [&, id = meta_ids[index]] {
+                const auto read_started = Clock::now();
+                auto result = read_bucket(id);
+                return TimedRecoveryRead{std::move(result), read_started,
+                                         Clock::now()};
+            });
         pending.push_back(task->get_future());
         workers.enqueue([task] { (*task)(); });
     };
     buckets_.reserve(meta_ids.size());
+    const auto read_merge_started = Clock::now();
     for (size_t i = 0; i < worker_count; ++i) enqueue(i);
 
     ErrorCode first_read_error = ErrorCode::OK;
@@ -3580,9 +3601,17 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         }
     };
 
+    auto first_read_started = Clock::time_point::max();
+    auto last_read_finished = Clock::time_point::min();
+    Clock::duration read_wait{};
+    const auto merge_started = Clock::now();
     for (size_t i = 0; i < meta_ids.size(); ++i) {
         const int64_t bucket_id = meta_ids[i];
-        auto read = pending.front().get();
+        const auto wait_started = Clock::now();
+        auto [read, read_started, read_finished] = pending.front().get();
+        read_wait += Clock::now() - wait_started;
+        first_read_started = std::min(first_read_started, read_started);
+        last_read_finished = std::max(last_read_finished, read_finished);
         pending.pop_front();
         if (cancelled.load(std::memory_order_acquire)) {
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -3780,6 +3809,9 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             buckets_.emplace(bucket_id, std::move(bucket));
         }
     }
+    // Reading and merging overlap. Measure the consumer's work independently
+    // of the time it spent waiting for the next read result.
+    auto merge_time = Clock::now() - merge_started - read_wait;
 
     if (!newly_retired.empty()) {
         char root_marker[sizeof(kDfsRootMarkerPayload)] = {};
@@ -3804,6 +3836,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     }
 
     // Drop entries that lost the duplicate-key race, then index the winners.
+    const auto index_started = Clock::now();
     std::unordered_set<int64_t> persist_before_retirement;
     key_index_.reserve(winners.size());
     recovered_replicas_.reserve(winners.size());
@@ -3844,6 +3877,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 MakeBucketDescriptor(*layout, bucket_id, entry.generation)});
         }
     }
+    const auto read_merge_finished = Clock::now();
+    merge_time += read_merge_finished - index_started;
 
     // A data file with no `.meta` at all is the signature of a crash while the
     // bucket was still active: its metadata only lived in memory, so nothing
@@ -3935,14 +3970,29 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         TrackLowUtilizationLocked(*buckets_.at(bucket_id));
     }
 
+    const auto read_parse_time = meta_ids.empty()
+                                     ? Clock::duration::zero()
+                                     : last_read_finished - first_read_started;
+    const auto duration_ms = [](Clock::duration duration) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(duration)
+            .count();
+    };
+    Clock::time_point merged_at;
+    {
+        std::lock_guard lock(mutex_);
+        PublishBucketIdSnapshotLocked();
+        merged_at = Clock::now();
+        recovery_merged_at_ = merged_at;
+    }
     LOG(INFO) << "DFS bucket recovery merged, fsdir=" << fsdir_
               << ", workers=" << worker_count << ", buckets=" << buckets_.size()
               << ", replicas=" << recovered_replicas_.size()
-              << ", retired_buckets=" << newly_retired.size() << ", elapsed_ms="
-              << std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - started)
-                     .count();
-    PublishBucketIdSnapshotLocked();
+              << ", retired_buckets=" << newly_retired.size()
+              << ", read_parse_ms=" << duration_ms(read_parse_time)
+              << ", merge_parse_ms=" << duration_ms(merge_time)
+              << ", read_merge_ms="
+              << duration_ms(read_merge_finished - read_merge_started)
+              << ", elapsed_ms=" << duration_ms(merged_at - started);
     return {};
 }
 

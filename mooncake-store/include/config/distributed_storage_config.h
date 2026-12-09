@@ -53,6 +53,9 @@ struct DistributedStorageConfig {
     bool bucket_recovery_enabled = false;
     // Time budget before opening reads once the async allocator is ready.
     int bucket_recovery_timeout_ms = 30 * 60 * 1000;
+    // Maximum workers for reading bucket snapshots and registering replicas.
+    int bucket_recovery_read_threads = 8;
+    int bucket_recovery_register_threads = 32;
     // BUCKET mode only: upper bound on live buckets. Also the fixed
     // denominator for eviction watermarks, so it must be > 0.
     int64_t max_bucket_count = 256;

@@ -5368,10 +5368,13 @@ TEST_F(MasterServiceTest, ReMountDoesNotRecoverSuspectedClient) {
     EXPECT_EQ(liveness->state(), ClientLivenessState::ACTIVE);
 }
 
-TEST_F(MasterServiceTest, ReMountWaitingForStateLetsPingProceed) {
+TEST_F(MasterServiceTest, WaitingReMountLetsPingProceedAndObjectRequestsYield) {
     MasterService service;
     const UUID heartbeat_client = generate_uuid();
     ASSERT_TRUE(service.ReMountSegment({}, heartbeat_client));
+    const auto context = PrepareSimpleSegment(service);
+    const auto key =
+        PutObjectOnSegment(service, context.client_id, "test_segment");
 
     const UUID remount_client = generate_uuid();
     const auto segment = MakeSegment("remount_waiting_for_state");
@@ -5387,6 +5390,15 @@ TEST_F(MasterServiceTest, ReMountWaitingForStateLetsPingProceed) {
     }
     EXPECT_TRUE(MasterServiceTestPeer::IsMasterStateWriterWaiting(service));
 
+    auto read = std::async(std::launch::async, [&] {
+        return service.GetReplicaList(key, TenantId::Default());
+    });
+    auto write = std::async(std::launch::async, [&] {
+        ReplicateConfig config;
+        config.replica_num = 1;
+        return service.PutStart(context.client_id, "put_behind_remount",
+                                TenantId::Default(), 1024, config);
+    });
     // Hold the shared lock past the former timeout before checking Ping.
     const auto remount_status =
         remount.wait_for(std::chrono::milliseconds(200));
@@ -5396,10 +5408,14 @@ TEST_F(MasterServiceTest, ReMountWaitingForStateLetsPingProceed) {
         return std::make_pair(recovery_reader, service.Ping(heartbeat_client));
     });
     const auto ping_status = heartbeat.wait_for(std::chrono::seconds(2));
+    const auto read_status = read.wait_for(std::chrono::milliseconds(0));
+    const auto write_status = write.wait_for(std::chrono::milliseconds(0));
     // Release the test-owned lock even if one of the assertions fails.
     state_lock.unlock();
 
     EXPECT_EQ(remount_status, std::future_status::timeout);
+    EXPECT_EQ(read_status, std::future_status::timeout);
+    EXPECT_EQ(write_status, std::future_status::timeout);
     ASSERT_EQ(ping_status, std::future_status::ready);
     auto [recovery_reader, ping] = heartbeat.get();
     EXPECT_FALSE(recovery_reader);
@@ -5409,6 +5425,12 @@ TEST_F(MasterServiceTest, ReMountWaitingForStateLetsPingProceed) {
               std::future_status::ready);
     EXPECT_TRUE(remount.get());
     EXPECT_FALSE(MasterServiceTestPeer::IsMasterStateWriterWaiting(service));
+    ASSERT_EQ(read.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_TRUE(read.get());
+    ASSERT_EQ(write.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_TRUE(write.get());
 }
 
 TEST_F(MasterServiceTest,
@@ -7687,6 +7709,14 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
                   original_allocator);
         EXPECT_EQ(MasterServiceTestPeer::GetRetiredDfsAllocatorCount(service),
                   0u);
+        // The locked key in this batch must not prevent a healthy DFS replica
+        // from being registered before the deadline.
+        auto existing =
+            service.GetReplicaList("retry_existing", TenantId::Default());
+        ASSERT_TRUE(existing);
+        ASSERT_EQ(existing->replicas.size(), 1u);
+        EXPECT_TRUE(existing->replicas.front().is_dfs_replica());
+
         MasterServiceTestPeer::SetDfsRootStatErrorForTesting(service, ENOENT);
         const auto guard_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -7729,10 +7759,6 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         ASSERT_TRUE(MasterServiceTestPeer::IsDfsWriteAllowed(service));
         EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service),
                   original_allocator);
-
-        auto existing =
-            service.GetReplicaList("retry_existing", TenantId::Default());
-        EXPECT_FALSE(existing);
 
         auto conflict_metadata =
             service.GetReplicaList("retry_conflict", TenantId::Default());

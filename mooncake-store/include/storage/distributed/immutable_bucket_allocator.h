@@ -308,6 +308,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         DistributedFSDescriptor descriptor;
     };
     std::vector<RecoveredReplica> TakeRecoveredReplicas();
+    std::optional<std::chrono::steady_clock::time_point> RecoveryMergedAt()
+        const;
     // A frozen bucket must wait for its eviction decision before registration.
     enum class RecoveredReplicaState { kMissing, kFrozen, kCommitted };
     RecoveredReplicaState GetRecoveredReplicaState(
@@ -757,6 +759,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::atomic<size_t> bucket_create_worker_count_{0};
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
+    size_t bucket_recovery_read_threads_ = 0;
     mutable std::mutex mutex_;
     // Serializes `.meta` writes and eviction deletion per bucket stripe while
     // allowing retirement to take an exclusive root barrier. Flush and eviction
@@ -817,6 +820,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     std::optional<RecoveryFiles> recovery_files_;
     std::vector<RecoveredReplica> recovered_replicas_;
+    std::optional<std::chrono::steady_clock::time_point> recovery_merged_at_;
     // The on-disk retirement list keeps these IDs out of future recovery.
     // Only IDs whose physical files still need cleanup consume capacity.
     std::unordered_set<int64_t> recovery_isolated_bucket_ids_;

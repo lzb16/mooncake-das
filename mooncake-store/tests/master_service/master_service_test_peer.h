@@ -113,11 +113,11 @@ class MasterServiceTestPeer {
     }
 
     static bool IsMasterStateWriterWaiting(const MasterService& service) {
-        return service.master_state_waiting_writers_.load() != 0;
+        return service.HasWaitingMasterStateWriter();
     }
 
     static bool TryDfsRegistrationReadLock(MasterService& service) {
-        return service.TryLockMasterStateForDfsRegistration().owns_lock();
+        return service.TryLockMasterStateForRead().owns_lock();
     }
 
     static size_t GetDfsRecoveryFailureCount(const MasterService& service) {
