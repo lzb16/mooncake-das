@@ -1285,19 +1285,24 @@ inline void ObjectRoute::MaybeEvict() const {
                                cur_keys <= lo_keys;
         if (bytes_done && keys_done) break;            // drove down to low
 
-        // Pick the coldest evictable resident slot under the LRU lock alone. We
-        // read only each slot's state_ (atomic) to decide evictability; the
-        // record itself is re-checked under the stripe lock below. No stripe or
-        // slot lock is held here, so the lock order is resident_lru_mutex_ ->
-        // stripe lock (the reverse of TouchResidentLocked's stripe -> lru), and
-        // we drop the LRU lock before taking the stripe lock to evict.
+        // Pick the coldest evictable resident slot and pin it BEFORE releasing
+        // the LRU lock. in_eviction_ is thread_local, so two threads can run
+        // MaybeEvict concurrently; both may select the same coldest slot from
+        // resident_lru_. If we only held a KeySlot* across the lock drop, a
+        // racing sweep could evict+erase+destroy that slot before we touched it
+        // again (a use-after-free). Taking a SlotHandle under the LRU lock
+        // fetch_adds state_ (a handle bit), so no other sweep can pick it as a
+        // victim (the pinned-bit skip in the scan) and SlotHandle::reset cannot
+        // erase it until we let go. The record itself is re-checked under the
+        // slot lock below.
         //
         // Skip slots with work in flight (a primary write, replication,
         // offloading or promotion task): evicting one drops its ObjectState and
         // the task's handle into it, a use-after-free (design §13). The owner's
         // in_flight_listed flag is a cheap unlocked proxy; the authoritative
-        // HasWorkInFlight() recheck runs under the stripe lock below.
-        KeySlot* victim = nullptr;
+        // HasWorkInFlight() recheck runs under the slot lock below.
+        std::optional<SlotHandle> pinned;
+        Stripe* victim_stripe = nullptr;
         {
             std::lock_guard<std::mutex> lk(resident_lru_mutex_);
             for (auto it = resident_lru_.begin(); it != resident_lru_.end(); ++it) {
@@ -1306,35 +1311,43 @@ inline void ObjectRoute::MaybeEvict() const {
                 const uint32_t st = slot.state_.load(std::memory_order_relaxed);
                 if ((st & ~KeySlot::kOccupied) != 0) continue;  // pinned
                 if (slot.owner_.in_flight_listed) continue;     // work in flight
-                victim = &slot;
+                // Pin under the LRU lock: the handle bit makes a concurrent
+                // sweep's pinned check skip this slot, and keeps the slot alive
+                // across the lock drop below. StripeOf reads the key, which is
+                // safe here because the slot is still linked (a teardown that
+                // unlinks needs this lock first).
+                victim_stripe = &StripeOf(slot.key());
+                pinned.emplace(*victim_stripe, slot);
                 break;
             }
         }
-        if (victim == nullptr) break;  // everything resident is pinned/busy; stop
+        if (!pinned) break;  // everything resident is pinned/busy; stop
+        KeySlot& victim = **pinned;
 
-        // Take the victim's stripe lock and recheck evictability under it. A
-        // guard may have grabbed the slot since the unlocked scan; if so, skip
-        // it (it stays linked; a later sweep retries).
-        Stripe& victim_stripe = StripeOf(victim->key());
-        std::unique_lock<std::shared_mutex> wl(victim_stripe.lock);
-        if (!victim->record_.has_value()) continue;
-        if ((victim->state_.load(std::memory_order_relaxed) &
-             ~KeySlot::kOccupied) != 0) {
-            continue;  // now pinned; skip
-        }
+        // Take the victim's stripe lock and recheck evictability under it. The
+        // slot is pinned by `pinned`, so these touches are safe. A concurrent
+        // MaybeEvict that also pinned this same victim may have already torn it
+        // down (record reset); detect that via has_value() and skip — our pin
+        // kept the KeySlot alive, so we then erase it on release. No separate
+        // handle-count check is needed: cursors/guards that would hold the slot
+        // cannot enter this stripe while we hold its exclusive lock, and the
+        // authoritative HasWorkInFlight() recheck below (under the slot lock)
+        // covers a PutStart/background task that started since.
+        std::unique_lock<std::shared_mutex> wl(victim_stripe->lock);
+        if (!victim.record_.has_value()) continue;  // raced + evicted by peer
         // Evict via a WriteGuard so its release runs the normal owner cleanup
         // (OnWriteRelease -> OnWrite Unfiles the eviction index, SyncInFlight
         // unlists in-flight work) AND SlotHandle::reset erases the now-empty
         // slot from the map. Evict()'s memory-only teardown keeps the rocksdb
         // copy. We CANNOT call FindSlot here (it would lift from backing and
         // recurse MaybeEvict); the victim is already resident, so build a
-        // SlotHandle directly. The stripe lock MUST be dropped before the guard
-        // is released: SlotHandle::reset re-takes the (non-recursive) stripe
-        // lock to erase. Mirrors LiftFromBacking's wl.unlock() before MaybeEvict.
-        SlotHandle handle(victim_stripe, *victim);
+        // WriteGuard on the pinned handle directly. The stripe lock MUST be
+        // dropped before the guard is released: SlotHandle::reset re-takes the
+        // (non-recursive) stripe lock to erase. Mirrors LiftFromBacking's
+        // wl.unlock() before MaybeEvict.
         wl.unlock();
         {
-            WriteGuard guard = MakeEvictionGuard(std::move(handle));
+            WriteGuard guard = MakeEvictionGuard(std::move(*pinned));
             // The guard now holds the slot's exclusive lock. Authoritative
             // in-flight recheck HERE (under the slot lock, the only lock that
             // guards ObjectState): a primary write or background task may have
@@ -1344,8 +1357,18 @@ inline void ObjectRoute::MaybeEvict() const {
             // release skips OnWriteRelease (the object is unchanged, so there
             // is nothing to Unfile/persist/erase) and just drops the lock +
             // handle; the slot stays resident and a later sweep retries.
-            if (guard.has_object() &&
-                guard.state().HasWorkInFlight()) {
+            //
+            // has_object() can be false if a concurrent MaybeEvict already
+            // evicted this slot: both sweeps can pick the same coldest victim,
+            // and the first to win the slot lock tears the record down before
+            // the second re-checks. Skip (hand the handle back without
+            // OnWriteRelease, so the owner state is untouched) instead of
+            // calling Evict() on an empty slot (which would LOG(FATAL)).
+            if (!guard.has_object()) {
+                guard.handed_out_ = false;
+                continue;
+            }
+            if (guard.state().HasWorkInFlight()) {
                 guard.handed_out_ = false;
                 continue;
             }
