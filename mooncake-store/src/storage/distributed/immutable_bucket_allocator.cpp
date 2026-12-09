@@ -3783,26 +3783,23 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         const auto dedup_started = Clock::now();
         for (const auto& [key, entry] : bucket->entries) {
             if (entry.state != BucketEntryState::COMMITTED) continue;
-            auto winner_it = winners.find(key);
-            const auto candidate =
-                std::tie(entry.generation, bucket_id, entry.entry_offset);
-            if (winner_it == winners.end()) {
-                winners[key] = {entry.generation, bucket_id,
-                                entry.entry_offset};
-            } else if (candidate > std::tie(winner_it->second.generation,
-                                            winner_it->second.bucket_id,
-                                            winner_it->second.entry_offset)) {
-                LOG(WARNING)
-                    << "DFS key " << key << " found in buckets "
-                    << winner_it->second.bucket_id << " and " << bucket_id
-                    << "; keeping the greater generation/location "
-                       "tuple";
-                winner_it->second = {entry.generation, bucket_id,
-                                     entry.entry_offset};
+            const RecoveryWinner candidate{entry.generation, bucket_id,
+                                           entry.entry_offset};
+            auto [winner_it, inserted] = winners.try_emplace(key, candidate);
+            if (inserted) continue;
+            auto& winner = winner_it->second;
+            if (std::tie(candidate.generation, candidate.bucket_id,
+                         candidate.entry_offset) >
+                std::tie(winner.generation, winner.bucket_id,
+                         winner.entry_offset)) {
+                LOG(WARNING) << "DFS key " << key << " found in buckets "
+                             << winner.bucket_id << " and " << bucket_id
+                             << "; keeping the greater generation/location "
+                                "tuple";
+                winner = candidate;
             } else {
                 LOG(WARNING) << "DFS key " << key << " in bucket " << bucket_id
-                             << " is superseded by bucket "
-                             << winner_it->second.bucket_id;
+                             << " is superseded by bucket " << winner.bucket_id;
             }
         }
 
