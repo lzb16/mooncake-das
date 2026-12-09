@@ -600,6 +600,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
                 MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS,
             kDefaultDfsBatchTimeoutFixedMs),
         std::memory_order_release);
+    dfs_completion_sleep_ms_.store(
+        Environ::ReadOr(
+            DistributedStorageEnvironmentVariables::
+                MOONCAKE_DEBUG_DFS_COMPLETION_SLEEP_MS,
+            uint64_t{0}),
+        std::memory_order_release);
     dfs_root_guard_interval_ = std::chrono::seconds(std::max(
         Environ::ReadOr(
             DistributedStorageEnvironmentVariables::
@@ -632,6 +638,14 @@ MasterService::MasterService(const MasterServiceConfig& config)
     LOG(INFO) << "DFS batch timeout fixed budget initialized to "
               << dfs_batch_timeout_fixed_ms_.load(std::memory_order_acquire)
               << "ms";
+    if (const uint64_t sleep_ms =
+            dfs_completion_sleep_ms_.load(std::memory_order_acquire);
+        sleep_ms != 0) {
+        LOG(WARNING) << "DEBUG-ONLY DFS completion sleep enabled at startup: "
+                     << sleep_ms
+                     << "ms per completion RPC (PutEndV2/PutRevokeV2, single"
+                        "-key or batched)";
+    }
 
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="

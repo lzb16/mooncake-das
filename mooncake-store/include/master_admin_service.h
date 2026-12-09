@@ -120,6 +120,10 @@ class MasterAdminServer {
                                        coro_http::coro_http_response& resp);
     void HandleSetDfsBatchTimeoutFixedMs(coro_http::coro_http_request& req,
                                          coro_http::coro_http_response& resp);
+    void HandleSetDfsCompletionSleepMs(coro_http::coro_http_request& req,
+                                       coro_http::coro_http_response& resp);
+    void HandleGetDfsCompletionSleepMs(coro_http::coro_http_request& req,
+                                       coro_http::coro_http_response& resp);
     void HandleGetDfsFilterMode(coro_http::coro_http_request& req,
                                 coro_http::coro_http_response& resp);
     void HandleSetDfsFilterMode(coro_http::coro_http_request& req,

@@ -171,6 +171,16 @@ class MasterService {
     tl::expected<uint32_t, ErrorCode> SetDfsHeartbeatInterval(
         uint32_t new_interval_seconds);
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
+    // DEBUG-ONLY reproducer: one sleep per PutEnd/PutRevoke completion RPC, no
+    // matter how many keys that RPC carries. Simulates a slower Master handler
+    // without changing the per-key cost, so a single-key client and a batched
+    // client are slowed by the same amount per request. 0 disables it.
+    // Returns the previous value.
+    uint64_t SetDfsCompletionSleepMs(uint64_t new_sleep_ms);
+    uint64_t GetDfsCompletionSleepMs() const {
+        return dfs_completion_sleep_ms_.load(std::memory_order_acquire);
+    }
+    void DebugSleepPerDfsCompletionRpc(const char* action) const;
 
     // 1 filters DFS allocation and existence checks; Get may still read DFS.
     uint8_t GetDfsFilterMode() const {
@@ -2285,6 +2295,7 @@ class MasterService {
     std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
     std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
         kDefaultDfsBatchTimeoutFixedMs};
+    std::atomic<uint64_t> dfs_completion_sleep_ms_{0};
     mutable std::mutex dfs_epoch_mutex_;
     UUID dfs_snapshot_epoch_{};
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;

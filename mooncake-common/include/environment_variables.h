@@ -183,6 +183,11 @@ struct DistributedStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS);
     MC_DEFINE_ENV_VAR(std::size_t, MC_STORE_DFS_PINNED_POOL_BYTES);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS);
+    // DEBUG-ONLY: initial per-RPC sleep (ms) applied once to each PutEndV2 /
+    // PutRevokeV2 completion request, single-key or batched, to reproduce slow
+    // Master completion. 0 (default) or unset disables it. Adjustable at
+    // runtime via the master admin API.
+    MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_DEBUG_DFS_COMPLETION_SLEEP_MS);
     // Write-probe garbage collection: defaults are 1 hours and 2 hour.
     // Both durations are clamped to at least 61 seconds, with a warning.
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_HEALTH_PROBE_TTL_SECONDS);
