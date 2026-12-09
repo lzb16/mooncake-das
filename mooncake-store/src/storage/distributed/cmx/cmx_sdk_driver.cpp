@@ -1,0 +1,1357 @@
+#include "storage/distributed/cmx/cmx_sdk_driver.h"
+
+#include <dlfcn.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <future>
+#include <limits>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <glog/logging.h>
+#include <yaml-cpp/yaml.h>
+
+#include "storage/distributed/cmx/cmx_driver.h"
+
+namespace mooncake {
+namespace {
+
+std::mutex& TestDriverFactoryMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+CmxDriverFactory& TestDriverFactorySlot() {
+    static CmxDriverFactory factory;
+    return factory;
+}
+
+std::mutex& DsoCacheMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, void*>& DsoCache() {
+    static auto* cache = new std::unordered_map<std::string, void*>();
+    return *cache;
+}
+
+// Process-resident DSO loader: never calls dlclose() on CMX runtime libs.
+void* OpenResidentSharedLibrary(const std::string& path, int flags) {
+    if (path.empty()) return nullptr;
+    std::lock_guard lock(DsoCacheMutex());
+    auto& cache = DsoCache();
+    if (auto it = cache.find(path); it != cache.end()) {
+        return it->second;
+    }
+    void* handle = ::dlopen(path.c_str(), flags);
+    if (handle != nullptr) {
+        cache.emplace(path, handle);
+    }
+    return handle;
+}
+
+template <typename Fn>
+Fn ResolveRequiredSymbol(void* handle, const char* name) {
+    return reinterpret_cast<Fn>(::dlsym(handle, name));
+}
+
+class DedicatedWorkerThread {
+   public:
+    DedicatedWorkerThread() = default;
+    ~DedicatedWorkerThread() { Stop(); }
+
+    DedicatedWorkerThread(const DedicatedWorkerThread&) = delete;
+    DedicatedWorkerThread& operator=(const DedicatedWorkerThread&) = delete;
+
+    void Start() {
+        std::lock_guard lock(mutex_);
+        if (running_) return;
+        stop_ = false;
+        running_ = true;
+        thread_ = std::thread([this] { RunLoop(); });
+    }
+
+    template <typename Fn>
+    auto Dispatch(Fn&& fn) -> decltype(fn()) {
+        using ReturnT = decltype(fn());
+        auto promise = std::make_shared<std::promise<ReturnT>>();
+        auto future = promise->get_future();
+        auto task_fn =
+            std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
+        {
+            std::lock_guard lock(mutex_);
+            if (!running_ || stop_) {
+                if constexpr (std::is_void_v<ReturnT>) {
+                    return;
+                } else {
+                    return ReturnT{};
+                }
+            }
+            queue_.emplace_back([promise, task_fn]() mutable {
+                try {
+                    if constexpr (std::is_void_v<ReturnT>) {
+                        (*task_fn)();
+                        promise->set_value();
+                    } else {
+                        promise->set_value((*task_fn)());
+                    }
+                } catch (...) {
+                    promise->set_exception(std::current_exception());
+                }
+            });
+        }
+        cv_.notify_one();
+        return future.get();
+    }
+
+    template <typename Fn, typename Fallback>
+    auto DispatchOr(Fn&& fn, Fallback fallback) -> decltype(fn()) {
+        using ReturnT = decltype(fn());
+        auto promise = std::make_shared<std::promise<ReturnT>>();
+        auto future = promise->get_future();
+        auto task_fn =
+            std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
+        {
+            std::lock_guard lock(mutex_);
+            if (!running_ || stop_) {
+                return static_cast<ReturnT>(fallback);
+            }
+            queue_.emplace_back([promise, task_fn]() mutable {
+                try {
+                    promise->set_value((*task_fn)());
+                } catch (...) {
+                    promise->set_exception(std::current_exception());
+                }
+            });
+        }
+        cv_.notify_one();
+        return future.get();
+    }
+
+    void Stop() {
+        std::thread to_join;
+        {
+            std::lock_guard lock(mutex_);
+            if (!running_) return;
+            stop_ = true;
+            running_ = false;
+            to_join = std::move(thread_);
+        }
+        cv_.notify_all();
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+    }
+
+   private:
+    void RunLoop() {
+        while (true) {
+            std::function<void()> task;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) {
+                    return;
+                }
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::thread thread_;
+    bool running_ = false;
+    bool stop_ = false;
+};
+
+void ReplaceAll(std::string& target, std::string_view needle,
+                std::string_view replacement) {
+    size_t pos = 0;
+    while ((pos = target.find(needle, pos)) != std::string::npos) {
+        target.replace(pos, needle.size(), replacement);
+        pos += replacement.size();
+    }
+}
+
+std::string ExpandRankPlaceholders(std::string value) {
+    if (value.find('{') == std::string::npos) {
+        return value;
+    }
+    const char* local_rank_env = std::getenv("LOCAL_RANK");
+    const std::string local_rank =
+        (local_rank_env && local_rank_env[0] != '\0') ? local_rank_env : "0";
+    const char* rank_env = std::getenv("RANK");
+    const std::string rank =
+        (rank_env && rank_env[0] != '\0') ? rank_env : local_rank;
+    const std::string pid = std::to_string(::getpid());
+
+    ReplaceAll(value, "{local_rank}", local_rank);
+    ReplaceAll(value, "{rank}", rank);
+    ReplaceAll(value, "{pid}", pid);
+    // SGLang can isolate each spawned worker with CUDA_VISIBLE_DEVICES while
+    // LOCAL_RANK is unset. Keep the SDK instance tied to that physical device.
+    const char* visible = std::getenv("HIP_VISIBLE_DEVICES");
+    if (!visible || visible[0] == '\0') {
+        visible = std::getenv("CUDA_VISIBLE_DEVICES");
+    }
+    if (visible && visible[0] != '\0' &&
+        std::string_view(visible).find(',') == std::string_view::npos) {
+        ReplaceAll(value, "{visible_device}", visible);
+    }
+    return value;
+}
+
+CmxKvbIdC MakeCmxKvbId(std::string_view provider_key) {
+    CmxKvbIdC kvb{};
+    auto digest = DeriveCmxAkey16(provider_key);
+    const bool all_zero =
+        std::all_of(digest.begin(), digest.end(),
+                    [](uint8_t b) { return b == 0; });
+    if (all_zero) {
+        digest[0] = 1;
+    }
+    std::memcpy(kvb.dkey, digest.data(), sizeof(kvb.dkey));
+    std::memcpy(kvb.akey, digest.data(), sizeof(kvb.akey));
+    return kvb;
+}
+
+ErrorCode MapCmxResult(int32_t rc, bool is_put, bool is_get) {
+    switch (rc) {
+        case CMX_OK:
+            return ErrorCode::OK;
+        case CMX_E_INVALID_ARGUMENT:
+        case CMX_E_ABI_MISMATCH:
+            return ErrorCode::INVALID_PARAMS;
+        case CMX_E_UNSUPPORTED:
+            return ErrorCode::NOT_SUPPORTED;
+        case CMX_E_BUSY:
+            return ErrorCode::NO_AVAILABLE_HANDLE;
+        case CMX_E_TIMEOUT:
+        case CMX_E_CANCELLED:
+            return ErrorCode::RPC_TIMEOUT;
+        case CMX_E_NOT_READY:
+        case CMX_E_STALE_HANDLE:
+        case CMX_E_CLIENT_QUARANTINED:
+            return ErrorCode::DFS_SERVICE_UNAVAILABLE;
+        case CMX_E_IO:
+        case CMX_E_INDETERMINATE:
+            if (is_put) return ErrorCode::FILE_WRITE_FAIL;
+            if (is_get) return ErrorCode::FILE_READ_FAIL;
+            return ErrorCode::RPC_FAIL;
+        case CMX_E_INTERNAL:
+        default:
+            return ErrorCode::INTERNAL_ERROR;
+    }
+}
+
+uint32_t BoundedTimeoutMs(uint64_t timeout_ms) {
+    if (timeout_ms == 0) return 1;
+    if (timeout_ms > std::numeric_limits<uint32_t>::max()) {
+        return std::numeric_limits<uint32_t>::max();
+    }
+    return static_cast<uint32_t>(timeout_ms);
+}
+
+uint32_t RemainingTimeoutMs(
+    std::chrono::steady_clock::time_point deadline) {
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) return 0;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        remaining)
+                        .count();
+    return BoundedTimeoutMs(static_cast<uint64_t>(std::max<int64_t>(1, ms)));
+}
+
+void SleepBounded(std::chrono::steady_clock::time_point deadline,
+                  uint32_t poll_interval_us) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return;
+    const auto remaining = deadline - now;
+    const auto interval = std::chrono::microseconds(poll_interval_us);
+    std::this_thread::sleep_for(
+        remaining < interval
+            ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  remaining)
+            : std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  interval));
+}
+
+tl::expected<uint32_t, ErrorCode> ResolveDeploymentIoDepthLimit(
+    const std::string& path, uint32_t configured_io_depth) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        return configured_io_depth;
+    }
+    try {
+        const YAML::Node root = YAML::LoadFile(path);
+        if (!root || !root.IsMap()) {
+            LOG(ERROR) << "Invalid CMX deployment config '" << path
+                       << "': expected top-level object";
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        uint32_t sdk_limit = std::numeric_limits<uint32_t>::max();
+        if (const YAML::Node common = root["common"]; common) {
+            if (!common.IsMap()) {
+                LOG(ERROR) << "Invalid CMX deployment config '" << path
+                           << "': 'common' must be an object";
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            if (common["route_insecure_lab"] &&
+                !common["route_insecure_lab"].IsNull()) {
+                LOG(ERROR) << "Unsupported legacy field 'route_insecure_lab' "
+                              "in CMX deployment config '"
+                           << path
+                           << "'; schema v1 requires 'route_insecure: true' "
+                              "(CPU+DRAM lab) or 'route_tls'";
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            for (const char* key :
+                 {"queue_depth", "operation_capacity", "max_restore_tasks"}) {
+                const YAML::Node node = common[key];
+                if (!node || node.IsNull()) continue;
+                const int64_t val = node.as<int64_t>();
+                if (val <= 0 ||
+                    val > static_cast<int64_t>(
+                              std::numeric_limits<uint32_t>::max())) {
+                    LOG(ERROR) << "Invalid CMX deployment limit '" << key
+                               << "'=" << val << " in '" << path << "'";
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                sdk_limit =
+                    std::min(sdk_limit, static_cast<uint32_t>(val));
+            }
+        }
+        const uint32_t effective = std::min(configured_io_depth, sdk_limit);
+        if (effective < configured_io_depth) {
+            LOG(WARNING) << "Clamping CMX io_depth from "
+                         << configured_io_depth << " to " << effective
+                         << " to fit deployment limits (queue_depth / "
+                            "operation_capacity / max_restore_tasks)";
+        }
+        return effective;
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Failed to parse CMX deployment config '" << path
+                   << "': " << error.what();
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+}
+
+bool ValidateClientApi(const CmxClientApi& api) {
+    if (api.abi_version != kCmxClientAbiVersionV1) {
+        return false;
+    }
+    if (!api.client_open || !api.mem_unregister || !api.kvb_query ||
+        !api.client_poll || !api.kvb_cancel || !api.client_status ||
+        !api.client_close) {
+        return false;
+    }
+    return static_cast<bool>(api.mem_register_dram_v1) &&
+           static_cast<bool>(api.kvb_load_v1) &&
+           static_cast<bool>(api.kvb_save_v1);
+}
+
+bool ValidateMemoryOps(const CmxMemoryOps& ops) {
+    return static_cast<bool>(ops.alloc_dram) &&
+           static_cast<bool>(ops.free_dram);
+}
+
+class CmxClientSdkDriver final : public CmxDriver {
+   public:
+    CmxClientSdkDriver(CmxConfig config, CmxClientApi api, CmxMemoryOps mem_ops)
+        : config_(std::move(config)),
+          api_(std::move(api)),
+          mem_ops_(std::move(mem_ops)) {}
+
+    ~CmxClientSdkDriver() override { Shutdown(); }
+
+    tl::expected<void, ErrorCode> Init() override {
+        std::lock_guard lock(lifecycle_mutex_);
+        if (initialized_.load(std::memory_order_acquire)) {
+            return {};
+        }
+        if (quarantined_.load(std::memory_order_acquire)) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (!config_.Validate() || !ValidateClientApi(api_) ||
+            !ValidateMemoryOps(mem_ops_)) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (config_.deployment_config_path.empty() ||
+            config_.bucket_name.empty() || config_.instance_key.empty()) {
+            LOG(ERROR) << "CMX Client driver requires deployment_config_path, "
+                          "bucket_name, and instance_key";
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+
+        const char* format = std::getenv("CMX_V4_OBJECT_FORMAT");
+        immutable_kv_ = format && std::string_view(format) == "immutable-kv-v1";
+        if (immutable_kv_ && !api_.kvb_query_known_layout) {
+            LOG(ERROR) << "Immutable CMX requires cmx_kvb_query_known_layout";
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
+
+        data_owner_.Start();
+        meta_owner_.Start();
+
+        auto init_res = data_owner_.Dispatch(
+            [this]() -> tl::expected<void, ErrorCode> {
+                return InitializeOnDataOwner();
+            });
+        if (!init_res) {
+            data_owner_.Stop();
+            meta_owner_.Stop();
+            return init_res;
+        }
+        initialized_.store(true, std::memory_order_release);
+        return {};
+    }
+
+    void Shutdown() override {
+        std::lock_guard lock(lifecycle_mutex_);
+        const bool was_initialized =
+            initialized_.exchange(false, std::memory_order_acq_rel);
+        // Drain metadata owner first so no concurrent kvb_query can observe
+        // client_ while CleanupDataResourcesOnDataOwner() closes it.
+        meta_owner_.Stop();
+        if (was_initialized || client_.load(std::memory_order_acquire) != 0 ||
+            staging_ptr_ != nullptr) {
+            data_owner_.Dispatch([this] { CleanupDataResourcesOnDataOwner(); });
+        }
+        data_owner_.Stop();
+    }
+
+    tl::expected<void, ErrorCode> CheckHealth() override {
+        const uint64_t client = client_.load(std::memory_order_acquire);
+        if (!initialized_.load(std::memory_order_acquire) ||
+            quarantined_.load(std::memory_order_acquire) || client == 0) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        uint32_t state = 0;
+        const int32_t rc = api_.client_status(client, &state);
+        if (rc != CMX_OK) {
+            if (rc == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true, std::memory_order_release);
+            }
+            return tl::make_unexpected(MapCmxResult(rc, false, false));
+        }
+        if (state == CMX_CLIENT_QUARANTINED) {
+            quarantined_.store(true, std::memory_order_release);
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (state != CMX_CLIENT_READY) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        // READY is local lifecycle state; verify the actual Target path too.
+        // Reuse one content-stable object since the SDK has no Delete API.
+        const std::string probe_key = config_.key_prefix + "hp";
+        std::string payload(std::min<uint64_t>(MaxValueSize(), 4096), 'H');
+        std::string readback(payload.size(), '\0');
+        std::vector<CmxIoRequest> writes{
+            {probe_key, {{payload.data(), payload.size()}}, payload.size()}};
+        auto written = BatchPut(writes);
+        if (!written.front()) {
+            return tl::make_unexpected(written.front().error());
+        }
+        std::vector<CmxIoRequest> reads{
+            {probe_key, {{readback.data(), readback.size()}}, readback.size()}};
+        auto read = BatchGet(reads);
+        if (!read.front()) return tl::make_unexpected(read.front().error());
+        if (readback != payload) {
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        return {};
+    }
+
+    uint64_t MaxValueSize() const override {
+        return std::min(config_.max_value_size, config_.staging_buffer_bytes);
+    }
+    uint32_t MaxKeySize() const override { return config_.max_key_size; }
+    const std::string& KeyPrefix() const override { return config_.key_prefix; }
+
+    CmxIoResults BatchPut(std::span<const CmxIoRequest> requests) override {
+        CmxIoResults results(requests.size(),
+                             tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        if (requests.empty()) return results;
+        if (!initialized_.load(std::memory_order_acquire) ||
+            quarantined_.load(std::memory_order_acquire)) {
+            return CmxIoResults(
+                requests.size(),
+                tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        }
+
+        std::vector<size_t> valid_indices;
+        valid_indices.reserve(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const auto& req = requests[i];
+            if (!IsValidIoRequest(req)) {
+                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            valid_indices.push_back(i);
+        }
+        if (valid_indices.empty()) return results;
+
+        const auto chunks = BuildStagingChunks(requests, valid_indices);
+        for (const auto& chunk : chunks) {
+            const bool dispatched = data_owner_.DispatchOr(
+                [&]() -> bool {
+                    ExecutePutChunkOnDataOwner(requests, chunk, results);
+                    return true;
+                },
+                false);
+            if (!dispatched) {
+                for (const auto& item : chunk) {
+                    results[item.req_index] = tl::make_unexpected(
+                        ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                }
+            }
+        }
+        return results;
+    }
+
+    CmxIoResults BatchGet(std::span<const CmxIoRequest> requests) override {
+        CmxIoResults results(requests.size(),
+                             tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        if (requests.empty()) return results;
+        if (!initialized_.load(std::memory_order_acquire) ||
+            quarantined_.load(std::memory_order_acquire)) {
+            return CmxIoResults(
+                requests.size(),
+                tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        }
+
+        std::vector<size_t> valid_indices;
+        valid_indices.reserve(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const auto& req = requests[i];
+            if (!IsValidIoRequest(req)) {
+                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            valid_indices.push_back(i);
+        }
+        if (valid_indices.empty()) return results;
+
+        std::vector<size_t> io_failed_indices;
+        const auto chunks = BuildStagingChunks(requests, valid_indices);
+        for (const auto& chunk : chunks) {
+            const bool dispatched = data_owner_.DispatchOr(
+                [&]() -> bool {
+                    ExecuteGetChunkOnDataOwner(requests, chunk, results,
+                                               io_failed_indices);
+                    return true;
+                },
+                false);
+            if (!dispatched) {
+                for (const auto& item : chunk) {
+                    results[item.req_index] = tl::make_unexpected(
+                        ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                }
+            }
+        }
+
+        if (!io_failed_indices.empty() &&
+            !quarantined_.load(std::memory_order_acquire)) {
+            DisambiguateGetFailures(requests, io_failed_indices, results);
+        }
+        return results;
+    }
+
+    tl::expected<bool, ErrorCode> Exists(
+        const ObjectKey& provider_key) override {
+        if (!initialized_.load(std::memory_order_acquire) ||
+            quarantined_.load(std::memory_order_acquire) ||
+            client_.load(std::memory_order_acquire) == 0) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (!IsCmxKeyStringSafe(provider_key, config_.max_key_size)) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        // Immutable presence queries require an authoritative object length.
+        // Mooncake uses Master metadata for key-only existence checks.
+        if (immutable_kv_) return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        const CmxKvbIdC kvb = MakeCmxKvbId(provider_key);
+        CmxKvbQueryResultC qr{};
+        const int32_t rc = meta_owner_.DispatchOr(
+            [&]() -> int32_t {
+                const uint64_t client = client_.load(std::memory_order_acquire);
+                if (client == 0 ||
+                    !initialized_.load(std::memory_order_acquire)) {
+                    return CMX_E_NOT_READY;
+                }
+                return api_.kvb_query(
+                    client, &kvb, 1,
+                    BoundedTimeoutMs(config_.operation_timeout_ms), &qr);
+            },
+            CMX_E_NOT_READY);
+        if (rc != CMX_OK) {
+            if (rc == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true, std::memory_order_release);
+            }
+            return tl::make_unexpected(MapCmxResult(rc, false, false));
+        }
+        if (qr.status == CMX_KVB_COMMITTED) return true;
+        if (qr.status == CMX_KVB_MISSING) return false;
+        const int32_t item_rc =
+            qr.stable_error_code == 0
+                ? CMX_E_INTERNAL
+                : -static_cast<int32_t>(qr.stable_error_code);
+        return tl::make_unexpected(MapCmxResult(item_rc, false, false));
+    }
+
+   private:
+    struct ChunkItem {
+        size_t req_index = 0;
+        uint64_t staging_offset = 0;
+    };
+
+    bool IsValidIoRequest(const CmxIoRequest& req) const {
+        if (!IsCmxKeyStringSafe(req.provider_key, config_.max_key_size) ||
+            req.size == 0 || req.size > config_.max_value_size ||
+            req.size > config_.staging_buffer_bytes || req.slices.empty()) {
+            return false;
+        }
+        uint64_t total = 0;
+        for (const auto& s : req.slices) {
+            if (s.ptr == nullptr || s.size == 0 ||
+                s.size > req.size - total) {
+                return false;
+            }
+            total += s.size;
+        }
+        return total == req.size;
+    }
+
+    std::vector<std::vector<ChunkItem>> BuildStagingChunks(
+        std::span<const CmxIoRequest> requests,
+        const std::vector<size_t>& valid_indices) const {
+        const size_t max_items = std::max<size_t>(1, effective_io_depth_);
+        std::vector<std::vector<ChunkItem>> chunks;
+        std::vector<ChunkItem> current;
+        uint64_t offset = 0;
+        for (size_t idx : valid_indices) {
+            const uint64_t sz = requests[idx].size;
+            const uint64_t aligned_offset = (offset + 4095) & ~uint64_t{4095};
+            if (!current.empty() &&
+                (current.size() >= max_items ||
+                 aligned_offset > config_.staging_buffer_bytes ||
+                 sz > config_.staging_buffer_bytes - aligned_offset)) {
+                chunks.push_back(std::move(current));
+                current.clear();
+                offset = 0;
+            } else {
+                offset = aligned_offset;
+            }
+            current.push_back({idx, offset});
+            offset += sz;
+        }
+        if (!current.empty()) {
+            chunks.push_back(std::move(current));
+        }
+        return chunks;
+    }
+
+    tl::expected<void, ErrorCode> InitializeOnDataOwner() {
+        auto effective_depth = ResolveDeploymentIoDepthLimit(
+            config_.deployment_config_path, config_.io_depth);
+        if (!effective_depth) {
+            return tl::make_unexpected(effective_depth.error());
+        }
+        effective_io_depth_ = *effective_depth;
+
+        const std::string resolved_instance_key =
+            ExpandRankPlaceholders(config_.instance_key);
+        const std::string resolved_worker_id =
+            config_.worker_id.empty()
+                ? ("mooncake-" + std::to_string(::getpid()))
+                : ExpandRankPlaceholders(config_.worker_id);
+        CmxWorkerContextC worker_ctx{};
+        worker_ctx.instance_key = resolved_instance_key.c_str();
+        worker_ctx.worker_id = resolved_worker_id.c_str();
+        worker_ctx.visible_device_ordinal = -1;
+        worker_ctx.reserved = 0;
+
+        uint64_t opened_client = 0;
+        const int32_t open_rc =
+            api_.client_open(config_.deployment_config_path.c_str(),
+                             config_.bucket_name.c_str(), &worker_ctx,
+                             &opened_client);
+        if (open_rc != CMX_OK || opened_client == 0) {
+            if (open_rc == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true, std::memory_order_release);
+            }
+            return tl::make_unexpected(
+                open_rc == CMX_OK ? ErrorCode::INTERNAL_ERROR
+                                  : MapCmxResult(open_rc, false, false));
+        }
+        client_.store(opened_client, std::memory_order_release);
+
+        auto staging = mem_ops_.alloc_dram(
+            static_cast<size_t>(config_.staging_buffer_bytes));
+        if (!staging) {
+            CleanupDataResourcesOnDataOwner();
+            return tl::make_unexpected(staging.error());
+        }
+        staging_ptr_ = *staging;
+        if (staging_ptr_ == nullptr ||
+            reinterpret_cast<uintptr_t>(staging_ptr_) % 4096 != 0) {
+            CleanupDataResourcesOnDataOwner();
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+
+        uint64_t staging_handle = 0;
+        CmxMemRegionC region{};
+        region.address = reinterpret_cast<uint64_t>(staging_ptr_);
+        region.length = config_.staging_buffer_bytes;
+        const int32_t reg_rc = api_.mem_register_dram_v1(
+            opened_client, &region, &staging_handle);
+        if (reg_rc != CMX_OK || staging_handle == 0) {
+            if (reg_rc == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true, std::memory_order_release);
+            }
+            CleanupDataResourcesOnDataOwner();
+            return tl::make_unexpected(
+                reg_rc == CMX_OK ? ErrorCode::INTERNAL_ERROR
+                                 : MapCmxResult(reg_rc, false, false));
+        }
+        staging_handle_ = staging_handle;
+        return {};
+    }
+
+    void CleanupDataResourcesOnDataOwner() {
+        const uint64_t client = client_.load(std::memory_order_acquire);
+        const auto close_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(config_.close_timeout_ms);
+
+        auto poll_for_cleanup = [&]() -> bool {
+            std::vector<CmxKvbCompletionC> completions(64);
+            uint32_t count = 0;
+            const int32_t poll_rc = api_.client_poll(
+                client, completions.data(),
+                static_cast<uint32_t>(completions.size()), &count);
+            if (poll_rc != CMX_OK || count > completions.size()) {
+                quarantined_.store(true, std::memory_order_release);
+                LOG(ERROR) << "cmx_client_poll during cleanup failed (rc="
+                           << poll_rc << ", count=" << count
+                           << "); quarantining client";
+                return false;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                if (completions[i].result == CMX_E_CLIENT_QUARANTINED) {
+                    quarantined_.store(true, std::memory_order_release);
+                    return false;
+                }
+            }
+            if (count == 0) {
+                SleepBounded(close_deadline, config_.poll_interval_us);
+            }
+            return true;
+        };
+
+        if (staging_handle_ != 0 && client != 0 &&
+            !quarantined_.load(std::memory_order_acquire)) {
+            int32_t rc = api_.mem_unregister(client, staging_handle_);
+            while (rc == CMX_E_BUSY &&
+                   !quarantined_.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < close_deadline) {
+                if (!poll_for_cleanup()) {
+                    rc = CMX_E_CLIENT_QUARANTINED;
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= close_deadline) break;
+                rc = api_.mem_unregister(client, staging_handle_);
+            }
+            if (rc == CMX_OK) {
+                staging_handle_ = 0;
+            } else {
+                quarantined_.store(true, std::memory_order_release);
+                LOG(ERROR) << "cmx_mem_unregister failed (rc=" << rc
+                           << "); retaining staging buffer until process exit";
+            }
+        }
+
+        if (client != 0) {
+            uint32_t close_ms =
+                std::max<uint32_t>(1, RemainingTimeoutMs(close_deadline));
+            int32_t close_rc = api_.client_close(client, close_ms);
+            while (close_rc == CMX_E_BUSY &&
+                   !quarantined_.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < close_deadline) {
+                if (!poll_for_cleanup()) {
+                    close_rc = CMX_E_CLIENT_QUARANTINED;
+                    break;
+                }
+                const uint32_t rem_ms = RemainingTimeoutMs(close_deadline);
+                if (rem_ms == 0) break;
+                close_rc = api_.client_close(client, rem_ms);
+            }
+            if (close_rc == CMX_OK) {
+                client_.store(0, std::memory_order_release);
+            } else {
+                quarantined_.store(true, std::memory_order_release);
+                LOG(ERROR) << "cmx_client_close failed (rc=" << close_rc
+                           << "); retaining client handle and registered "
+                              "buffers until process exit";
+            }
+        }
+        if (!quarantined_.load(std::memory_order_acquire) &&
+            client_.load(std::memory_order_acquire) == 0) {
+            if (staging_ptr_ && staging_handle_ == 0) {
+                mem_ops_.free_dram(staging_ptr_);
+                staging_ptr_ = nullptr;
+            }
+        }
+    }
+
+    enum class PollStepOutcome { kAdvanced, kEmpty, kError };
+
+    PollStepOutcome PollStep(
+        std::unordered_map<uint64_t, size_t>& inflight,
+        const std::unordered_map<size_t, uint64_t>& index_to_offset,
+        std::vector<CmxKvbCompletionC>& completions,
+        bool timed_out_phase,
+        const std::function<void(size_t, uint64_t, int32_t)>& on_terminal) {
+        uint32_t count = 0;
+        const int32_t rc = api_.client_poll(
+            client_.load(std::memory_order_acquire), completions.data(),
+            static_cast<uint32_t>(completions.size()), &count);
+        if (rc != CMX_OK || count > completions.size()) {
+            const int32_t err_rc = rc != CMX_OK ? rc : CMX_E_INTERNAL;
+            // Any poll failure with active in-flight ops leaves DMA completion
+            // state unknown, so quarantine to protect staging buffers from
+            // reuse or deallocation.
+            if (!inflight.empty() || err_rc == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true, std::memory_order_release);
+                LOG(ERROR) << "cmx_client_poll failed (rc=" << rc
+                           << ", count=" << count << ") with " << inflight.size()
+                           << " inflight CMX operations; client quarantined";
+            }
+            for (const auto& [op_id, req_idx] : inflight) {
+                (void)op_id;
+                on_terminal(req_idx, index_to_offset.at(req_idx),
+                            timed_out_phase &&
+                                    err_rc != CMX_E_CLIENT_QUARANTINED
+                                ? CMX_E_TIMEOUT
+                                : err_rc);
+            }
+            inflight.clear();
+            return PollStepOutcome::kError;
+        }
+        size_t consumed_tracked = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& comp = completions[i];
+            if (comp.result == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true, std::memory_order_release);
+            }
+            auto it = inflight.find(comp.op_id);
+            if (it == inflight.end()) continue;
+            const size_t req_idx = it->second;
+            inflight.erase(it);
+            on_terminal(req_idx, index_to_offset.at(req_idx), comp.result);
+            ++consumed_tracked;
+        }
+        return consumed_tracked > 0 ? PollStepOutcome::kAdvanced
+                                    : PollStepOutcome::kEmpty;
+    }
+
+    bool PollUntilSettled(
+        std::unordered_map<uint64_t, size_t>& inflight,
+        const std::unordered_map<size_t, uint64_t>& index_to_offset,
+        std::chrono::steady_clock::time_point deadline,
+        const std::function<void(size_t, uint64_t, int32_t)>& on_terminal) {
+        const size_t poll_cap =
+            std::max<size_t>(16, std::min<size_t>(inflight.size() * 2, 1024));
+        std::vector<CmxKvbCompletionC> completions(poll_cap);
+
+        while (!inflight.empty() &&
+               std::chrono::steady_clock::now() < deadline) {
+            const auto outcome = PollStep(inflight, index_to_offset,
+                                          completions, false, on_terminal);
+            if (outcome == PollStepOutcome::kError) {
+                return false;
+            }
+            if (!inflight.empty() && outcome == PollStepOutcome::kEmpty) {
+                SleepBounded(deadline, config_.poll_interval_us);
+            }
+        }
+
+        if (inflight.empty()) {
+            return !quarantined_.load(std::memory_order_acquire);
+        }
+
+        // Cancel all remaining timed-out ops and wait for physical DMA drain.
+        const uint64_t client = client_.load(std::memory_order_acquire);
+        for (const auto& [op_id, req_idx] : inflight) {
+            (void)req_idx;
+            const int32_t cancel_rc = api_.kvb_cancel(client, op_id);
+            if (cancel_rc == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true, std::memory_order_release);
+            }
+        }
+        const auto drain_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(config_.close_timeout_ms);
+        while (!inflight.empty() &&
+               std::chrono::steady_clock::now() < drain_deadline) {
+            const auto outcome = PollStep(inflight, index_to_offset,
+                                          completions, true, on_terminal);
+            if (outcome == PollStepOutcome::kError) {
+                return !quarantined_.load(std::memory_order_acquire);
+            }
+            if (!inflight.empty() && outcome == PollStepOutcome::kEmpty) {
+                SleepBounded(drain_deadline, config_.poll_interval_us);
+            }
+        }
+
+        if (!inflight.empty()) {
+            quarantined_.store(true, std::memory_order_release);
+            for (const auto& [op_id, req_idx] : inflight) {
+                (void)op_id;
+                on_terminal(req_idx, index_to_offset.at(req_idx),
+                            CMX_E_CLIENT_QUARANTINED);
+            }
+            inflight.clear();
+            LOG(ERROR) << "Timed out waiting for cancelled CMX operations to "
+                          "drain; client quarantined";
+            return false;
+        }
+        return !quarantined_.load(std::memory_order_acquire);
+    }
+
+    template <typename SubmitFn>
+    int32_t SubmitWithBusyRetry(
+        SubmitFn&& submit_fn,
+        std::unordered_map<uint64_t, size_t>& inflight,
+        const std::unordered_map<size_t, uint64_t>& index_to_offset,
+        std::chrono::steady_clock::time_point deadline,
+        const std::function<void(size_t, uint64_t, int32_t)>& on_terminal,
+        uint64_t* out_op_id) {
+        const size_t poll_cap =
+            std::max<size_t>(16, std::min<size_t>(effective_io_depth_ * 2, 1024));
+        std::vector<CmxKvbCompletionC> completions(poll_cap);
+
+        while (!quarantined_.load(std::memory_order_acquire)) {
+            const uint32_t rem_ms = RemainingTimeoutMs(deadline);
+            if (rem_ms == 0) {
+                return CMX_E_TIMEOUT;
+            }
+            *out_op_id = 0;
+            const int32_t rc = submit_fn(rem_ms, out_op_id);
+            if (rc != CMX_E_BUSY) {
+                return rc;
+            }
+
+            while (!quarantined_.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                const auto outcome = PollStep(inflight, index_to_offset,
+                                              completions, false, on_terminal);
+                if (outcome == PollStepOutcome::kError) {
+                    return quarantined_.load(std::memory_order_acquire)
+                               ? CMX_E_CLIENT_QUARANTINED
+                               : CMX_E_INTERNAL;
+                }
+                if (outcome == PollStepOutcome::kAdvanced) {
+                    break;
+                }
+                SleepBounded(deadline, config_.poll_interval_us);
+                if (inflight.empty()) {
+                    break;
+                }
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return CMX_E_TIMEOUT;
+            }
+        }
+        return CMX_E_CLIENT_QUARANTINED;
+    }
+
+    void ExecutePutChunkOnDataOwner(std::span<const CmxIoRequest> requests,
+                                    const std::vector<ChunkItem>& chunk,
+                                    CmxIoResults& results) {
+        const uint64_t client = client_.load(std::memory_order_acquire);
+        if (quarantined_.load(std::memory_order_acquire) || client == 0) {
+            for (const auto& item : chunk) {
+                results[item.req_index] =
+                    tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+            return;
+        }
+        std::unordered_map<uint64_t, size_t> inflight;
+        std::unordered_map<size_t, uint64_t> index_to_offset;
+        auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(
+                                  config_.operation_timeout_ms);
+        auto on_terminal = [&](size_t req_idx, uint64_t, int32_t comp_rc) {
+            if (comp_rc == CMX_OK) {
+                results[req_idx] = {};
+            } else {
+                results[req_idx] =
+                    tl::make_unexpected(MapCmxResult(comp_rc, true, false));
+            }
+        };
+
+        for (size_t ci = 0; ci < chunk.size(); ++ci) {
+            if (quarantined_.load(std::memory_order_acquire)) {
+                for (size_t rem = ci; rem < chunk.size(); ++rem) {
+                    results[chunk[rem].req_index] = tl::make_unexpected(
+                        ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                }
+                break;
+            }
+            const auto& item = chunk[ci];
+            const auto& req = requests[item.req_index];
+            if (std::chrono::steady_clock::now() >= deadline) {
+                results[item.req_index] =
+                    tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+                continue;
+            }
+            uint64_t slice_off = 0;
+            for (const auto& slice : req.slices) {
+                std::memcpy(staging_base + item.staging_offset + slice_off,
+                            slice.ptr, slice.size);
+                slice_off += slice.size;
+            }
+
+            CmxKvbIoDescC desc{};
+            desc.kvb = MakeCmxKvbId(req.provider_key);
+            desc.memory = staging_handle_;
+            desc.memory_offset = item.staging_offset;
+            desc.object_offset = 0;
+            desc.length = req.size;
+            desc.kvb_length = req.size;
+
+            uint64_t op_id = 0;
+            int32_t rc = SubmitWithBusyRetry(
+                [&](uint32_t rem_ms, uint64_t* out_op) {
+                    return api_.kvb_save_v1(client, &desc, 1, rem_ms, out_op);
+                },
+                inflight, index_to_offset, deadline, on_terminal, &op_id);
+            if (rc != CMX_OK || op_id == 0) {
+                if (rc == CMX_E_CLIENT_QUARANTINED) {
+                    quarantined_.store(true, std::memory_order_release);
+                }
+                results[item.req_index] = tl::make_unexpected(
+                    rc == CMX_OK ? ErrorCode::INTERNAL_ERROR
+                                 : MapCmxResult(rc, true, false));
+                continue;
+            }
+            inflight.emplace(op_id, item.req_index);
+            index_to_offset.emplace(item.req_index, item.staging_offset);
+        }
+
+        PollUntilSettled(
+            inflight, index_to_offset, deadline, on_terminal);
+    }
+
+    void ExecuteGetChunkOnDataOwner(std::span<const CmxIoRequest> requests,
+                                    const std::vector<ChunkItem>& chunk,
+                                    CmxIoResults& results,
+                                    std::vector<size_t>& io_failed_indices) {
+        const uint64_t client = client_.load(std::memory_order_acquire);
+        if (quarantined_.load(std::memory_order_acquire) || client == 0) {
+            for (const auto& item : chunk) {
+                results[item.req_index] =
+                    tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+            return;
+        }
+        std::unordered_map<uint64_t, size_t> inflight;
+        std::unordered_map<size_t, uint64_t> index_to_offset;
+        auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(
+                                  config_.operation_timeout_ms);
+        auto on_terminal = [&](size_t req_idx, uint64_t off, int32_t comp_rc) {
+            if (comp_rc != CMX_OK) {
+                if (comp_rc == CMX_E_IO) io_failed_indices.push_back(req_idx);
+                results[req_idx] =
+                    tl::make_unexpected(MapCmxResult(comp_rc, false, true));
+                return;
+            }
+            const auto& req = requests[req_idx];
+            uint64_t slice_off = 0;
+            for (const auto& slice : req.slices) {
+                std::memcpy(slice.ptr, staging_base + off + slice_off,
+                            slice.size);
+                slice_off += slice.size;
+            }
+            results[req_idx] = {};
+        };
+
+        for (size_t ci = 0; ci < chunk.size(); ++ci) {
+            if (quarantined_.load(std::memory_order_acquire)) {
+                for (size_t rem = ci; rem < chunk.size(); ++rem) {
+                    results[chunk[rem].req_index] = tl::make_unexpected(
+                        ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                }
+                break;
+            }
+            const auto& item = chunk[ci];
+            const auto& req = requests[item.req_index];
+            if (std::chrono::steady_clock::now() >= deadline) {
+                results[item.req_index] =
+                    tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+                continue;
+            }
+            CmxKvbIoDescC desc{};
+            desc.kvb = MakeCmxKvbId(req.provider_key);
+            desc.memory = staging_handle_;
+            desc.memory_offset = item.staging_offset;
+            desc.object_offset = 0;
+            desc.length = req.size;
+            desc.kvb_length = req.size;
+
+            uint64_t op_id = 0;
+            int32_t rc = SubmitWithBusyRetry(
+                [&](uint32_t rem_ms, uint64_t* out_op) {
+                    return api_.kvb_load_v1(client, &desc, 1, rem_ms, out_op);
+                },
+                inflight, index_to_offset, deadline, on_terminal, &op_id);
+            if (rc != CMX_OK || op_id == 0) {
+                if (rc == CMX_E_CLIENT_QUARANTINED) {
+                    quarantined_.store(true, std::memory_order_release);
+                } else if (rc == CMX_E_IO) {
+                    io_failed_indices.push_back(item.req_index);
+                }
+                results[item.req_index] = tl::make_unexpected(
+                    rc == CMX_OK ? ErrorCode::INTERNAL_ERROR
+                                 : MapCmxResult(rc, false, true));
+                continue;
+            }
+            inflight.emplace(op_id, item.req_index);
+            index_to_offset.emplace(item.req_index, item.staging_offset);
+        }
+
+        PollUntilSettled(
+            inflight, index_to_offset, deadline, on_terminal);
+    }
+
+    void DisambiguateGetFailures(std::span<const CmxIoRequest> requests,
+                                 const std::vector<size_t>& failed_indices,
+                                 CmxIoResults& results) {
+        const size_t query_batch = std::max<size_t>(1, effective_io_depth_);
+        for (size_t offset = 0; offset < failed_indices.size();
+             offset += query_batch) {
+            if (quarantined_.load(std::memory_order_acquire)) return;
+            const size_t count =
+                std::min(query_batch, failed_indices.size() - offset);
+            std::vector<CmxKvbIdC> kvbs;
+            kvbs.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                kvbs.push_back(
+                    MakeCmxKvbId(requests[failed_indices[offset + i]].provider_key));
+            }
+            std::vector<uint32_t> lengths;
+            lengths.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                lengths.push_back(static_cast<uint32_t>(
+                    requests[failed_indices[offset + i]].size));
+            }
+            std::vector<CmxKvbQueryResultC> query_results(kvbs.size());
+            const int32_t rc = meta_owner_.DispatchOr(
+                [&]() -> int32_t {
+                    const uint64_t client =
+                        client_.load(std::memory_order_acquire);
+                    if (client == 0 ||
+                        !initialized_.load(std::memory_order_acquire)) {
+                        return CMX_E_NOT_READY;
+                    }
+                    if (immutable_kv_) {
+                        return api_.kvb_query_known_layout(
+                            client, kvbs.data(), lengths.data(),
+                            static_cast<uint32_t>(kvbs.size()),
+                            BoundedTimeoutMs(config_.operation_timeout_ms),
+                            query_results.data(), nullptr);
+                    }
+                    return api_.kvb_query(
+                        client, kvbs.data(), static_cast<uint32_t>(kvbs.size()),
+                        BoundedTimeoutMs(config_.operation_timeout_ms),
+                        query_results.data());
+                },
+                CMX_E_NOT_READY);
+            if (rc != CMX_OK) {
+                if (rc == CMX_E_CLIENT_QUARANTINED) {
+                    quarantined_.store(true, std::memory_order_release);
+                }
+                return;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (query_results[i].status == CMX_KVB_MISSING) {
+                    results[failed_indices[offset + i]] =
+                        tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+                }
+            }
+        }
+    }
+
+    CmxConfig config_;
+    CmxClientApi api_;
+    CmxMemoryOps mem_ops_;
+
+    std::mutex lifecycle_mutex_;
+    std::atomic<bool> initialized_{false};
+    std::atomic<bool> quarantined_{false};
+    DedicatedWorkerThread data_owner_;
+    DedicatedWorkerThread meta_owner_;
+
+    std::atomic<uint64_t> client_{0};
+    void* staging_ptr_ = nullptr;
+    uint64_t staging_handle_ = 0;
+    uint32_t effective_io_depth_ = 1;
+    bool immutable_kv_ = false;
+};
+
+}  // namespace
+
+tl::expected<CmxClientApi, ErrorCode> LoadCmxClientApi(
+    const std::string& library_path) {
+    void* handle =
+        OpenResidentSharedLibrary(library_path, RTLD_NOW | RTLD_LOCAL);
+    if (handle == nullptr) {
+        LOG(WARNING) << "CMX SDK library '" << library_path
+                     << "' is unavailable: " << ::dlerror();
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    CmxClientApi api;
+    auto* abi_fn =
+        ResolveRequiredSymbol<uint32_t (*)()>(handle, "cmx_client_abi_version");
+    if (abi_fn == nullptr) {
+        LOG(ERROR) << "CMX SDK library '" << library_path
+                   << "' missing symbol cmx_client_abi_version";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    api.abi_version = abi_fn();
+    if (api.abi_version != kCmxClientAbiVersionV1) {
+        LOG(ERROR) << "Expected CMX client ABI v1, got " << api.abi_version;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto* open_fn =
+        ResolveRequiredSymbol<int32_t (*)(const char*, const char*,
+                                          const CmxWorkerContextC*, uint64_t*)>(
+            handle, "cmx_client_open");
+    auto* unreg_fn = ResolveRequiredSymbol<int32_t (*)(uint64_t, uint64_t)>(
+        handle, "cmx_mem_unregister");
+    auto* query_fn =
+        ResolveRequiredSymbol<int32_t (*)(uint64_t, const CmxKvbIdC*, uint32_t,
+                                          uint32_t, CmxKvbQueryResultC*)>(
+            handle, "cmx_kvb_query");
+    auto* poll_fn =
+        ResolveRequiredSymbol<int32_t (*)(uint64_t, CmxKvbCompletionC*,
+                                          uint32_t, uint32_t*)>(
+            handle, "cmx_client_poll");
+    auto* cancel_fn = ResolveRequiredSymbol<int32_t (*)(uint64_t, uint64_t)>(
+        handle, "cmx_kvb_cancel");
+    auto* status_fn = ResolveRequiredSymbol<int32_t (*)(uint64_t, uint32_t*)>(
+        handle, "cmx_client_status");
+    auto* close_fn = ResolveRequiredSymbol<int32_t (*)(uint64_t, uint32_t)>(
+        handle, "cmx_client_close");
+    if (!open_fn || !unreg_fn || !query_fn || !poll_fn || !cancel_fn ||
+        !status_fn || !close_fn) {
+        LOG(ERROR) << "CMX SDK library '" << library_path
+                   << "' is missing required core cmx_client_*/cmx_kvb_* symbols";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    api.client_open = open_fn;
+    api.mem_unregister = unreg_fn;
+    api.kvb_query = query_fn;
+    api.kvb_query_known_layout = ResolveRequiredSymbol<int32_t (*)(
+        uint64_t, const CmxKvbIdC*, const uint32_t*, uint32_t, uint32_t,
+        CmxKvbQueryResultC*, uint64_t*)>(handle, "cmx_kvb_query_known_layout");
+    api.client_poll = poll_fn;
+    api.kvb_cancel = cancel_fn;
+    api.client_status = status_fn;
+    api.client_close = close_fn;
+
+    auto* reg_dram_v1 = ResolveRequiredSymbol<int32_t (*)(
+        uint64_t, const CmxMemRegionC*, uint64_t*)>(handle,
+                                                    "cmx_mem_register_dram_v1");
+    auto* load_v1 = ResolveRequiredSymbol<int32_t (*)(
+        uint64_t, const CmxKvbIoDescC*, uint32_t, uint32_t, uint64_t*)>(
+        handle, "cmx_kvb_load");
+    auto* save_v1 = ResolveRequiredSymbol<int32_t (*)(
+        uint64_t, const CmxKvbIoDescC*, uint32_t, uint32_t, uint64_t*)>(
+        handle, "cmx_kvb_save");
+    if (!reg_dram_v1 || !load_v1 || !save_v1) {
+        LOG(ERROR) << "CMX SDK ABI v1 library missing DRAM registration/load/save";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    api.mem_register_dram_v1 = reg_dram_v1;
+    api.kvb_load_v1 = load_v1;
+    api.kvb_save_v1 = save_v1;
+    return api;
+}
+
+tl::expected<CmxMemoryOps, ErrorCode> CreateDefaultCmxMemoryOps() {
+    CmxMemoryOps ops;
+    ops.alloc_dram = [](size_t bytes) -> tl::expected<void*, ErrorCode> {
+        void* ptr = nullptr;
+        if (::posix_memalign(&ptr, 4096, bytes) != 0 || ptr == nullptr) {
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        return ptr;
+    };
+    ops.free_dram = [](void* ptr) { std::free(ptr); };
+    return ops;
+}
+
+tl::expected<std::unique_ptr<CmxDriver>, ErrorCode>
+CreateCmxClientDriverWithApiForTesting(const CmxConfig& config,
+                                       CmxClientApi api,
+                                       CmxMemoryOps mem_ops) {
+    if (!config.Validate() || !ValidateClientApi(api) ||
+        !ValidateMemoryOps(mem_ops)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return std::make_unique<CmxClientSdkDriver>(config, std::move(api),
+                                                std::move(mem_ops));
+}
+
+void SetCmxDriverFactoryForTesting(CmxDriverFactory factory) {
+    std::lock_guard lock(TestDriverFactoryMutex());
+    TestDriverFactorySlot() = std::move(factory);
+}
+
+tl::expected<std::unique_ptr<CmxDriver>, ErrorCode> CreateCmxSdkDriver(
+    const CmxConfig& config) {
+    if (!config.Validate()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    {
+        std::lock_guard lock(TestDriverFactoryMutex());
+        if (TestDriverFactorySlot()) {
+            return TestDriverFactorySlot()(config);
+        }
+    }
+    auto api = LoadCmxClientApi(config.sdk_library_path);
+    if (!api) {
+        return tl::make_unexpected(api.error());
+    }
+    auto mem_ops = CreateDefaultCmxMemoryOps();
+    if (!mem_ops) {
+        return tl::make_unexpected(mem_ops.error());
+    }
+    return std::make_unique<CmxClientSdkDriver>(config, std::move(*api),
+                                                std::move(*mem_ops));
+}
+
+}  // namespace mooncake
