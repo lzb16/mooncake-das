@@ -912,11 +912,11 @@ Client::~Client() {
 
 ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
-        // KVCS is represented by one Mooncake DFS descriptor. The adapter
-        // independently handles target placement and provider replicas, so a
-        // Mooncake replica count greater than one must not create a policy the
-        // single target descriptor cannot satisfy.
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesObjectDfsReplica()) {
+        // Object-backed L4 DFS is represented by one Mooncake DFS descriptor.
+        // The adapter independently handles target placement and provider
+        // replicas, so a Mooncake replica count greater than one must not
+        // create a policy the single target descriptor cannot satisfy.
         client_cfg.dfs_replica_num = 1;
     }
     if (!host_id_.empty()) {
@@ -938,9 +938,26 @@ ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
     return client_cfg;
 }
 
+static bool IsObjectDfsAdapterType(std::string_view fs_adapter_type) {
+    return fs_adapter_type == "kvcs-lowlevel" || fs_adapter_type == "cmx";
+}
+
 // Validate the Master-owned DFS identity and layout before applying it to this
 // Client's local options.
 static bool ValidateMasterDfsConfig(const DfsConfig& master_dfs_config) {
+    if (IsObjectDfsAdapterType(master_dfs_config.fs_adapter_type)) {
+        if (master_dfs_config.root_identity.size() > kMaxDfsRootIdentitySize) {
+            LOG(ERROR) << "Invalid Master DFS root_identity length: "
+                       << master_dfs_config.root_identity.size();
+            return false;
+        }
+        if (!master_dfs_config.single_tenant) {
+            LOG(ERROR) << "Unsupported Master object DFS tenant mode: "
+                          "single_tenant must be true";
+            return false;
+        }
+        return true;
+    }
     if (master_dfs_config.fsdir.empty() ||
         !std::filesystem::path(master_dfs_config.fsdir).is_absolute()) {
         LOG(ERROR) << "Invalid Master DFS fsdir: " << master_dfs_config.fsdir;
@@ -970,6 +987,49 @@ static bool ValidateMasterDfsConfig(const DfsConfig& master_dfs_config) {
 
 bool Client::ApplyMasterDfsConfig(const DfsConfig& master_dfs_config) {
     if (!ValidateMasterDfsConfig(master_dfs_config)) return false;
+
+    const bool is_object_dfs =
+        IsObjectDfsAdapterType(master_dfs_config.fs_adapter_type);
+    if (is_object_dfs) {
+        if (!dfs_options_.descriptor_root_dir.empty()) {
+            LOG(ERROR) << "DFS local mount mapping is unsupported for object "
+                          "DFS adapter: "
+                       << master_dfs_config.fs_adapter_type;
+            return false;
+        }
+        auto merged_storage = dfs_options_.distributed_storage_config;
+        const auto previous_adapter = merged_storage.fs_adapter_type;
+        merged_storage.fs_adapter_type = master_dfs_config.fs_adapter_type;
+        merged_storage.single_tenant = master_dfs_config.single_tenant;
+        merged_storage.alignment =
+            (master_dfs_config.alignment > 0 &&
+             (master_dfs_config.alignment & (master_dfs_config.alignment - 1)) ==
+                 0)
+                ? master_dfs_config.alignment
+                : kDefaultDfsAlignment;
+        merged_storage.batch_timeout_fixed_ms =
+            dfs_options_.dfs_batch_timeout_fixed_ms;
+        if (merged_storage.UsesCmx() && previous_adapter != "cmx") {
+            merged_storage.object_storage_config_path = Environ::ReadOr(
+                DistributedStorageEnvironmentVariables::MOONCAKE_CMX_CONFIG,
+                std::string{});
+        } else if (merged_storage.UsesKvcs() &&
+                   previous_adapter != "kvcs-lowlevel") {
+            merged_storage.object_storage_config_path = Environ::ReadOr(
+                DistributedStorageEnvironmentVariables::
+                    MOONCAKE_KVCS_EFC_CONFIG,
+                std::string{});
+        }
+        if (!merged_storage.Validate()) {
+            LOG(ERROR) << "Invalid Master object DFS configuration";
+            return false;
+        }
+        effective_dfs_config_ =
+            EffectiveDfsConfig{std::move(merged_storage), {}, {}};
+        dfs_write_alignment_ =
+            effective_dfs_config_->distributed_storage_config.alignment;
+        return true;
+    }
 
     const bool has_local_mount_mapping =
         !dfs_options_.descriptor_root_dir.empty();
@@ -5270,7 +5330,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
 }
 
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesObjectDfsReplica()) {
         auto results = BatchRemove({key}, force);
         if (results.size() != 1)
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -5295,9 +5355,10 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
-    // KVCS has no provider-side key listing or conditional bulk delete yet.
-    // Removing only Master metadata would skip provider cleanup.
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    // Object-backed L4 DFS adapters have no provider-side key listing or
+    // conditional bulk delete yet. Removing only Master metadata would skip
+    // provider cleanup.
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesObjectDfsReplica())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
@@ -5318,7 +5379,7 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
 }
 
 tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesObjectDfsReplica())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
@@ -5335,6 +5396,11 @@ tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
     const std::vector<ObjectKey>& keys, bool force) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesObjectDfsReplica() &&
+        !dfs_storage_backend_->SupportsObjectDelete()) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
     if (hot_cache_) {
         hot_cache_->BumpKeyGenerations(keys);
     }
@@ -5353,7 +5419,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
         }
     }
 
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesObjectDfsReplica() &&
         !removed_keys.empty()) {
         const auto deleted =
             dfs_storage_backend_->BatchDeleteObjects(removed_keys);
@@ -6811,7 +6877,7 @@ ErrorCode Client::ReadDfsReplica(const std::string& key,
 void Client::ReconcileMissingKvcsReplica(
     const std::string& key, const QueryResult& query_result,
     const Replica::Descriptor& replica_descriptor) {
-    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesKvcs() ||
+    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesObjectDfsReplica() ||
         !replica_descriptor.is_dfs_replica()) {
         return;
     }
@@ -7556,11 +7622,11 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExistByReplicaType(
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
-        // KVCS is represented by one Mooncake DFS descriptor. The adapter
-        // independently handles target placement and provider replicas, so a
-        // Mooncake replica count greater than one must not create a policy the
-        // single target descriptor cannot satisfy.
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesObjectDfsReplica()) {
+        // Object-backed L4 DFS is represented by one Mooncake DFS descriptor.
+        // The adapter independently handles target placement and provider
+        // replicas, so a Mooncake replica count greater than one must not
+        // create a policy the single target descriptor cannot satisfy.
         client_cfg.dfs_replica_num = 1;
     }
     if (!host_id_.empty()) {

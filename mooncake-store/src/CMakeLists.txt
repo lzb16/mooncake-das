@@ -29,6 +29,8 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp
+    storage/distributed/cmx/cmx_config.cpp
+    storage/distributed/cmx/cmx_sdk_driver.cpp
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
@@ -125,6 +127,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     master_client.cpp
     storage_backend.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
+    storage/distributed/cmx/cmx_object_storage_adapter.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp
