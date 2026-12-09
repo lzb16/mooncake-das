@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1284,15 +1285,37 @@ TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
     using State = ImmutableBucketAllocator::RecoveredReplicaState;
     ASSERT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
               State::kCommitted);
+    std::array candidates{recovered.front(), recovered.front()};
+    candidates.back().key = "missing";
+    std::array<State, 2> states{};
+    const auto committed_version =
+        allocator.GetRecoveredReplicaStates(candidates, states);
+    EXPECT_TRUE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(committed_version));
+    EXPECT_EQ(states.front(), State::kCommitted);
+    EXPECT_EQ(states.back(), State::kMissing);
+    uint64_t frozen_version = 0;
     {
         auto pending = allocator.PrepareInvalidation(0);
         ASSERT_EQ(pending.bucket_id(), 0);
+        EXPECT_FALSE(
+            allocator.IsRecoveredReplicaStateVersionCurrent(committed_version));
+        frozen_version =
+            allocator.GetRecoveredReplicaStates(candidates, states);
+        EXPECT_EQ(states.front(), State::kFrozen);
+        EXPECT_EQ(states.back(), State::kMissing);
         EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
                   State::kFrozen);
     }
+    EXPECT_FALSE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(frozen_version));
     EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
               State::kCommitted);
+    const auto thawed_version =
+        allocator.GetRecoveredReplicaStates(candidates, states);
     allocator.Free(recovered.front().key, recovered.front().descriptor);
+    EXPECT_FALSE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(thawed_version));
     EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
               State::kMissing);
     ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);

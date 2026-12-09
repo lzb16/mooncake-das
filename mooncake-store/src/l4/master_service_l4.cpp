@@ -15,6 +15,7 @@
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/shard_allocator.h"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <deque>
@@ -1620,15 +1621,16 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                                  std::stop_token stop) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
+    auto& allocator = *recovery.allocator;
     auto& candidates = recovery.candidates;
     if (candidates.empty()) {
-        candidates = recovery.allocator->TakeRecoveredReplicas();
+        candidates = allocator.TakeRecoveredReplicas();
     }
     auto& metrics = MasterMetricManager::instance();
     metrics.set_dfs_bucket_recovery_progress(recovery.processed,
                                              candidates.size());
     const auto log_summary = [&](size_t workers, size_t skipped) {
-        const auto merged_at = recovery.allocator->RecoveryMergedAt();
+        const auto merged_at = allocator.RecoveryMergedAt();
         const auto finished = Clock::now();
         const auto elapsed_ms = [finished](Clock::time_point since) {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1707,13 +1709,16 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
     enum class RegistrationResult { kRetry, kExisting, kDiscarded, kRestored };
     using ReplicaState = ImmutableBucketAllocator::RecoveredReplicaState;
     const auto register_entry =
-        [&](const ImmutableBucketAllocator::RecoveredReplica& entry) {
+        [&](const ImmutableBucketAllocator::RecoveredReplica& entry,
+            ReplicaState state, uint64_t state_version) {
             MetadataAccessorRW key(this, {tenant, entry.key},
                                    MetadataAccessorRW::TryCreateKey{});
             if (!key.HoldsKey()) return RegistrationResult::kRetry;
 
-            const auto state =
-                recovery.allocator->GetRecoveredReplicaState(entry);
+            if (!allocator.IsRecoveredReplicaStateVersionCurrent(
+                    state_version)) {
+                state = allocator.GetRecoveredReplicaState(entry);
+            }
             if (state == ReplicaState::kFrozen)
                 return RegistrationResult::kRetry;
             if (state == ReplicaState::kMissing)
@@ -1737,12 +1742,12 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                         std::chrono::system_clock::now()) {
                     return RegistrationResult::kRetry;
                 }
-                recovery.allocator->DiscardUnregisteredRecoveredReplicas(
+                allocator.DiscardUnregisteredRecoveredReplicas(
                     std::span(&entry, 1));
                 return RegistrationResult::kDiscarded;
             }
             if (!key.Grow(0)) {
-                recovery.allocator->DiscardUnregisteredRecoveredReplicas(
+                allocator.DiscardUnregisteredRecoveredReplicas(
                     std::span(&entry, 1));
                 return RegistrationResult::kDiscarded;
             }
@@ -1760,6 +1765,7 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
         pool.enqueue([&] {
             size_t installed = 0;
             size_t stale = 0;
+            std::array<ReplicaState, kKeysPerSharedLock> group_states{};
             try {
                 while (can_start_registration()) {
                     size_t batch;
@@ -1789,6 +1795,14 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                 state_lock.try_lock() &&
                                 !ShouldYieldDfsRegistration() &&
                                 can_start_registration()) {
+                                const size_t group_start = i;
+                                const size_t group_size = limit - group_start;
+                                const auto state_version =
+                                    allocator.GetRecoveredReplicaStates(
+                                        std::span(candidates)
+                                            .subspan(group_start, group_size),
+                                        std::span(group_states)
+                                            .first(group_size));
                                 if (group_hook) {
                                     group_hook(recovery.deadline,
                                                candidates[i].key);
@@ -1796,13 +1810,17 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                 for (; i < limit && can_register() &&
                                        !ShouldYieldDfsRegistration();
                                      ++i) {
-                                    const auto result =
-                                        register_entry(candidates[i]);
+                                    const auto result = register_entry(
+                                        candidates[i],
+                                        group_states[i - group_start],
+                                        state_version);
                                     if (result == RegistrationResult::kRetry)
                                         continue;
                                     // Keep completed entries at the front so
                                     // resume and timeout cleanup can use the
-                                    // remaining suffix of this batch.
+                                    // remaining suffix of this batch. This
+                                    // leaves the unvisited snapshot entries in
+                                    // their original order.
                                     if (i != start + completed) {
                                         std::swap(
                                             candidates[i],
@@ -1877,7 +1895,7 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                 std::min(kBatchSize, candidates.size() - start);
             const size_t done = recovery.completed_in_batch[batch];
             if (done < count) {
-                recovery.allocator->DiscardUnregisteredRecoveredReplicas(
+                allocator.DiscardUnregisteredRecoveredReplicas(
                     pending.subspan(start + done, count - done));
             }
         }

@@ -314,6 +314,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     enum class RecoveredReplicaState { kMissing, kFrozen, kCommitted };
     RecoveredReplicaState GetRecoveredReplicaState(
         const RecoveredReplica& replica);
+    // Fill one state per replica and return the version of this snapshot.
+    uint64_t GetRecoveredReplicaStates(
+        std::span<const RecoveredReplica> replicas,
+        std::span<RecoveredReplicaState> states);
+    bool IsRecoveredReplicaStateVersionCurrent(uint64_t version) const {
+        return recovered_replica_state_version_.load(
+                   std::memory_order_acquire) == version;
+    }
     void DiscardUnregisteredRecoveredReplicas(
         std::span<const RecoveredReplica> replicas);
     bool HasPendingRecoveryDiscards() const {
@@ -701,6 +709,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                                          const DistributedFSDescriptor& desc,
                                          BucketPtr* out_bucket,
                                          bool log_mismatch = true);
+    RecoveredReplicaState GetRecoveredReplicaStateLocked(
+        const RecoveredReplica& replica);
+    void InvalidateRecoveredReplicaStatesLocked();
 
     struct RecoveryFiles {
         std::vector<int64_t> meta_ids;
@@ -801,6 +812,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     int64_t active_bucket_id_ = -1;
     uint64_t next_generation_ = 1;
     uint64_t total_used_bytes_ = 0;
+    // Writers hold mutex_ and advance the version before changing a replica
+    // state. Registration checks the version again while holding the key.
+    std::atomic<uint64_t> recovered_replica_state_version_{0};
     std::atomic<size_t> pending_recovery_discards_{0};
     size_t evicting_bucket_count_ = 0;
     size_t failed_delete_bucket_count_ = 0;

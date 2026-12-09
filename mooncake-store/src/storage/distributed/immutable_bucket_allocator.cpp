@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -362,6 +363,7 @@ void ImmutableBucketAllocator::DiscardUnpublishedRecovery() {
         fs_adapter_.reset();
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    InvalidateRecoveredReplicaStatesLocked();
     decltype(recovered_replicas_){}.swap(recovered_replicas_);
     recovery_merged_at_.reset();
     recovery_isolated_bucket_ids_.clear();
@@ -571,6 +573,7 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         std::unique_lock<std::shared_mutex> metadata_lock(
             metadata_io_root_mutex_);
         std::lock_guard<std::mutex> lock(mutex_);
+        InvalidateRecoveredReplicaStatesLocked();
         replacement->next_bucket_id_ = next_bucket_id_;
         replacement->next_generation_ = next_generation_;
         for (const auto& [id, state] : buckets_) {
@@ -2077,6 +2080,7 @@ bool ImmutableBucketAllocator::MarkCommitted(
                    << ", state=" << static_cast<int32_t>(entry->state);
         return false;
     }
+    InvalidateRecoveredReplicaStatesLocked();
     if (entry->state == BucketEntryState::PENDING &&
         bucket->pending_entries > 0) {
         --bucket->pending_entries;
@@ -2104,6 +2108,9 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     }
     if (!IsLive(entry->state)) return;
 
+    if (entry->state == BucketEntryState::COMMITTED) {
+        InvalidateRecoveredReplicaStatesLocked();
+    }
     // Buckets are append-only, so freeing leaves a tombstone rather than
     // reclaiming the middle of the file. Space comes back only when the
     // whole bucket is evicted.
@@ -2587,6 +2594,7 @@ bool ImmutableBucketAllocator::DiscardMissingBucketIfEmpty(int64_t bucket_id) {
             return false;
         }
 
+        InvalidateRecoveredReplicaStatesLocked();
         auto ready_it = std::find(ready_bucket_ids_.begin(),
                                   ready_bucket_ids_.end(), bucket_id);
         if (ready_it != ready_bucket_ids_.end()) {
@@ -2651,6 +2659,31 @@ ImmutableBucketAllocator::RecoveredReplicaState
 ImmutableBucketAllocator::GetRecoveredReplicaState(
     const RecoveredReplica& replica) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return GetRecoveredReplicaStateLocked(replica);
+}
+
+uint64_t ImmutableBucketAllocator::GetRecoveredReplicaStates(
+    std::span<const RecoveredReplica> replicas,
+    std::span<RecoveredReplicaState> states) {
+    assert(replicas.size() == states.size());
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::transform(replicas.begin(), replicas.end(), states.begin(),
+                   [this](const RecoveredReplica& replica) {
+                       return GetRecoveredReplicaStateLocked(replica);
+                   });
+    return recovered_replica_state_version_.load(std::memory_order_relaxed);
+}
+
+void ImmutableBucketAllocator::InvalidateRecoveredReplicaStatesLocked() {
+    const auto version =
+        recovered_replica_state_version_.load(std::memory_order_relaxed);
+    recovered_replica_state_version_.store(version + 1,
+                                           std::memory_order_release);
+}
+
+ImmutableBucketAllocator::RecoveredReplicaState
+ImmutableBucketAllocator::GetRecoveredReplicaStateLocked(
+    const RecoveredReplica& replica) {
     BucketPtr bucket;
     const auto* entry =
         FindMatchingEntryLocked(replica.key, replica.descriptor, &bucket,
@@ -2676,6 +2709,7 @@ void ImmutableBucketAllocator::DiscardUnregisteredRecoveredReplicas(
             bucket->evicting) {
             continue;
         }
+        if (discarded == 0) InvalidateRecoveredReplicaStatesLocked();
         entry->state = BucketEntryState::TOMBSTONE;
         entry->recovery_discard_pending = true;
         ++bucket->tombstones;
@@ -2839,6 +2873,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
             candidates.push_back(std::move(candidate));
         }
 
+        InvalidateRecoveredReplicaStatesLocked();
         victim->frozen = true;
         RemoveFromLruLocked(bucket_id);
         RemoveFromLowUtilizationLocked(bucket_id);
@@ -3015,6 +3050,7 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             candidates.push_back(std::move(candidate));
         }
 
+        InvalidateRecoveredReplicaStatesLocked();
         victim->frozen = true;
         RemoveFromLruLocked(victim->bucket_id);
         RemoveFromLowUtilizationLocked(victim->bucket_id);
@@ -3057,6 +3093,7 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
         AbortEviction(std::move(pending), /*demote=*/false);
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    InvalidateRecoveredReplicaStatesLocked();
     for (const auto& candidate : pending.candidates_) {
         auto indexed = key_index_.find(candidate.key);
         if (indexed != key_index_.end() &&
@@ -3281,6 +3318,7 @@ void ImmutableBucketAllocator::AbortEviction(PendingEviction&& pending,
     if (it == buckets_.end() || it->second.get() != bucket_identity.get()) {
         return;
     }
+    InvalidateRecoveredReplicaStatesLocked();
     it->second->frozen = false;
     TrackLowUtilizationLocked(*it->second, /*front=*/!demote);
     if (lru_index_.find(bucket_id) != lru_index_.end()) return;
