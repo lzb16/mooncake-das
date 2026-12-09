@@ -85,6 +85,8 @@ class ObjectStorageAdapter {
     virtual tl::expected<bool, ErrorCode> Exists(
         const std::string& logical_key) = 0;
 
+    virtual bool SupportsDelete() const { return true; }
+
     virtual tl::expected<void, ErrorCode> Delete(
         const std::string& logical_key) = 0;
 
