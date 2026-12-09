@@ -118,7 +118,7 @@ class MasterServiceTestPeer {
         return service.HasWaitingMasterStateWriter();
     }
 
-    static bool TryDfsRegistrationReadLock(MasterService& service) {
+    static bool TryMasterStateReadLock(MasterService& service) {
         return service.TryLockMasterStateForRead().owns_lock();
     }
 

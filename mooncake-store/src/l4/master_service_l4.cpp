@@ -1780,18 +1780,21 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                             std::min(end, i + kKeysPerSharedLock);
                         const size_t completed_before_group = completed;
                         {
-                            auto state_lock = TryLockMasterStateForRead();
+                            std::shared_lock state_lock(master_state_mutex_,
+                                                        std::defer_lock);
                             // This check admits one group. Its publications
                             // may finish after the deadline, with no retry of
                             // contended keys once admission closes.
-                            if (state_lock.owns_lock() &&
+                            if (!ShouldYieldDfsRegistration() &&
+                                state_lock.try_lock() &&
+                                !ShouldYieldDfsRegistration() &&
                                 can_start_registration()) {
                                 if (group_hook) {
                                     group_hook(recovery.deadline,
                                                candidates[i].key);
                                 }
                                 for (; i < limit && can_register() &&
-                                       !HasWaitingMasterStateWriter();
+                                       !ShouldYieldDfsRegistration();
                                      ++i) {
                                     const auto result =
                                         register_entry(candidates[i]);

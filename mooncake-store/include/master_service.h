@@ -2501,13 +2501,15 @@ class MasterService {
     std::shared_lock<std::shared_mutex> LockMasterStateForObjectRequest() const;
     std::shared_lock<std::shared_mutex> TryLockMasterStateForRead() const;
     bool HasWaitingMasterStateWriter() const;
+    bool ShouldYieldDfsRegistration() const;
 
     mutable std::shared_mutex master_state_mutex_;
     std::atomic<size_t> master_state_waiting_writers_{0};
     std::atomic<size_t> master_state_waiting_remounts_{0};
     mutable std::mutex remount_priority_mutex_;
     mutable std::condition_variable remount_priority_cv_;
-    std::chrono::steady_clock::time_point remount_priority_until_{};
+    std::atomic<std::chrono::steady_clock::time_point>
+        remount_priority_until_{};
 
     // Unmount and offboarding take this shared before master_state_mutex_
     // and hold it through UNMOUNT submission. Offboarding also holds it

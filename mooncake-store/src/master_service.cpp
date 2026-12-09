@@ -1421,10 +1421,13 @@ MasterService::RemountStateWait::RemountStateWait(MasterService& service)
     : service_(service) {
     std::lock_guard lock(service_.remount_priority_mutex_);
     // Give overlapping remounts one window, even if new clients keep joining.
-    if (service_.master_state_waiting_remounts_.fetch_add(1) == 0) {
-        service_.remount_priority_until_ =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    if (service_.master_state_waiting_remounts_.load() == 0) {
+        service_.remount_priority_until_.store(
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(50),
+            std::memory_order_relaxed);
     }
+    // Publish the deadline before new readers observe the first waiter.
+    service_.master_state_waiting_remounts_.fetch_add(1);
 }
 
 MasterService::RemountStateWait::~RemountStateWait() {
@@ -1444,7 +1447,8 @@ MasterService::LockMasterStateForObjectRequest() const {
     }
     {
         std::unique_lock lock(remount_priority_mutex_);
-        const auto until = remount_priority_until_;
+        const auto until =
+            remount_priority_until_.load(std::memory_order_relaxed);
         remount_priority_cv_.wait_until(lock, until, [this] {
             return master_state_waiting_remounts_.load() == 0;
         });
@@ -1455,6 +1459,15 @@ MasterService::LockMasterStateForObjectRequest() const {
 bool MasterService::HasWaitingMasterStateWriter() const {
     return master_state_waiting_remounts_.load() != 0 ||
            master_state_waiting_writers_.load() != 0;
+}
+
+bool MasterService::ShouldYieldDfsRegistration() const {
+    // Only ReMount's priority is time-limited. Other writers block in the
+    // mutex's exclusive acquisition path.
+    return master_state_waiting_writers_.load() != 0 ||
+           (master_state_waiting_remounts_.load() != 0 &&
+            std::chrono::steady_clock::now() <
+                remount_priority_until_.load(std::memory_order_relaxed));
 }
 
 std::shared_lock<std::shared_mutex> MasterService::TryLockMasterStateForRead()

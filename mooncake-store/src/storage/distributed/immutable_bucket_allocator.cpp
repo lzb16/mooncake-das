@@ -3604,6 +3604,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     auto first_read_started = Clock::time_point::max();
     auto last_read_finished = Clock::time_point::min();
     Clock::duration read_wait{};
+    Clock::duration dedup_time{};
     const auto merge_started = Clock::now();
     for (size_t i = 0; i < meta_ids.size(); ++i) {
         const int64_t bucket_id = meta_ids[i];
@@ -3779,6 +3780,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             bucket->meta_dirty = true;
         }
 
+        const auto dedup_started = Clock::now();
         for (const auto& [key, entry] : bucket->entries) {
             if (entry.state != BucketEntryState::COMMITTED) continue;
             auto winner_it = winners.find(key);
@@ -3804,6 +3806,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             }
         }
 
+        dedup_time += Clock::now() - dedup_started;
+
         if (!data_stat_failed) {
             total_used_bytes_ += bucket->append_offset;
             buckets_.emplace(bucket_id, std::move(bucket));
@@ -3811,7 +3815,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     }
     // Reading and merging overlap. Measure the consumer's work independently
     // of the time it spent waiting for the next read result.
-    auto merge_time = Clock::now() - merge_started - read_wait;
+    const auto bucket_merge_time = Clock::now() - merge_started - read_wait;
+    const auto bucket_rebuild_time = bucket_merge_time - dedup_time;
 
     if (!newly_retired.empty()) {
         char root_marker[sizeof(kDfsRootMarkerPayload)] = {};
@@ -3878,7 +3883,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         }
     }
     const auto read_merge_finished = Clock::now();
-    merge_time += read_merge_finished - index_started;
+    const auto index_build_time = read_merge_finished - index_started;
 
     // A data file with no `.meta` at all is the signature of a crash while the
     // bucket was still active: its metadata only lived in memory, so nothing
@@ -3989,10 +3994,14 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
               << ", replicas=" << recovered_replicas_.size()
               << ", retired_buckets=" << newly_retired.size()
               << ", read_parse_ms=" << duration_ms(read_parse_time)
-              << ", merge_parse_ms=" << duration_ms(merge_time)
+              << ", merge_parse_ms="
+              << duration_ms(bucket_merge_time + index_build_time)
               << ", read_merge_ms="
               << duration_ms(read_merge_finished - read_merge_started)
-              << ", elapsed_ms=" << duration_ms(merged_at - started);
+              << ", elapsed_ms=" << duration_ms(merged_at - started)
+              << ", bucket_rebuild_ms=" << duration_ms(bucket_rebuild_time)
+              << ", dedup_ms=" << duration_ms(dedup_time)
+              << ", index_build_ms=" << duration_ms(index_build_time);
     return {};
 }
 
