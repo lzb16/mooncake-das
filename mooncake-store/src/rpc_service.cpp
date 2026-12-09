@@ -898,6 +898,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::PutEndV2(
         LOG(WARNING) << "Rejecting stale DFS allocation in PutEndV2";
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
+    master_service_.DebugSleepPerDfsCompletionRpc("PutEndV2");
     return execute_rpc(
         "PutEndV2",
         [&] {
@@ -934,6 +935,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::PutRevokeV2(
         LOG(WARNING) << "Rejecting stale DFS allocation in PutRevokeV2";
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
+    master_service_.DebugSleepPerDfsCompletionRpc("PutRevokeV2");
     return execute_rpc(
         "PutRevokeV2",
         [&] {
@@ -981,6 +983,10 @@ WrappedMasterService::BatchPutEndV2(
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
 
+    // One sleep per RPC, before its batch loop: a batched RPC pays it once,
+    // exactly like the single-key RPC for the same key. This keeps the added
+    // cost per request identical across both client shapes.
+    master_service_.DebugSleepPerDfsCompletionRpc("BatchPutEndV2");
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
@@ -1045,6 +1051,7 @@ WrappedMasterService::BatchPutRevokeV2(
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
 
+    master_service_.DebugSleepPerDfsCompletionRpc("BatchPutRevokeV2");
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
@@ -2137,6 +2144,15 @@ WrappedMasterService::SetDfsHeartbeatInterval(uint32_t new_interval_seconds) {
 uint64_t WrappedMasterService::SetDfsBatchTimeoutFixedMs(
     uint64_t new_timeout_ms) {
     return master_service_.SetDfsBatchTimeoutFixedMs(new_timeout_ms);
+}
+
+uint64_t WrappedMasterService::SetDfsCompletionSleepMs(
+    uint64_t new_sleep_ms) {
+    return master_service_.SetDfsCompletionSleepMs(new_sleep_ms);
+}
+
+uint64_t WrappedMasterService::GetDfsCompletionSleepMs() const {
+    return master_service_.GetDfsCompletionSleepMs();
 }
 
 tl::expected<uint8_t, ErrorCode> WrappedMasterService::SetDfsFilterMode(

@@ -11,7 +11,10 @@
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/shard_allocator.h"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <fcntl.h>
@@ -823,6 +826,29 @@ uint64_t MasterService::SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms) {
     LOG(INFO) << "Updated DFS batch timeout fixed budget from "
               << old_timeout_ms << "ms to " << new_timeout_ms << "ms";
     return old_timeout_ms;
+}
+
+uint64_t MasterService::SetDfsCompletionSleepMs(uint64_t new_sleep_ms) {
+    const uint64_t old_sleep_ms = dfs_completion_sleep_ms_.exchange(
+        new_sleep_ms, std::memory_order_acq_rel);
+    LOG(WARNING) << "action=set_dfs_completion_sleep, old_ms=" << old_sleep_ms
+                 << ", new_ms=" << new_sleep_ms
+                 << ", note=debug-only completion slowdown";
+    return old_sleep_ms;
+}
+
+void MasterService::DebugSleepPerDfsCompletionRpc(const char* action) const {
+    const uint64_t sleep_ms =
+        dfs_completion_sleep_ms_.load(std::memory_order_acquire);
+    if (sleep_ms == 0) return;
+    // Log every 1000th RPC so a long debug run does not flood the log.
+    static std::atomic<uint64_t> s_rpcs{0};
+    const uint64_t rpcs = s_rpcs.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (rpcs % 1000 == 1) {
+        LOG(WARNING) << "action=debug_dfs_completion_sleep, op=" << action
+                     << ", sleep_ms=" << sleep_ms << ", rpcs=" << rpcs;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
 }
 
 tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
