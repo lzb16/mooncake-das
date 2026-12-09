@@ -118,6 +118,13 @@ class DistributedStorageBackend
     bool UsesKvcs() const {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
+    bool UsesCmx() const {
+        return UsesObjectStorage() && distributed_config_.UsesCmx();
+    }
+    bool UsesObjectDfsReplica() const {
+        return UsesObjectStorage() &&
+               distributed_config_.UsesObjectDfsReplica();
+    }
 
     tl::expected<void, ErrorCode> Init() override;
 
@@ -173,6 +180,10 @@ class DistributedStorageBackend
 
     std::vector<tl::expected<void, ErrorCode>> BatchRead(
         const std::vector<DfsReadRequest>& requests);
+
+    bool SupportsObjectDelete() const {
+        return object_storage_adapter_ && object_storage_adapter_->SupportsDelete();
+    }
 
     ObjectStorageIoResults BatchDeleteObjects(
         std::span<const std::string> logical_keys);
