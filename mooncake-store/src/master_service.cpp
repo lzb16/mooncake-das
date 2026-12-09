@@ -1417,19 +1417,39 @@ MasterService::LockMasterStateExclusively() {
     return std::unique_lock(master_state_mutex_);
 }
 
+MasterService::RemountStateWait::RemountStateWait(MasterService& service)
+    : service_(service) {
+    std::lock_guard lock(service_.remount_priority_mutex_);
+    // Give overlapping remounts one window, even if new clients keep joining.
+    if (service_.master_state_waiting_remounts_.fetch_add(1) == 0) {
+        service_.remount_priority_until_ =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    }
+}
+
+MasterService::RemountStateWait::~RemountStateWait() {
+    std::lock_guard lock(service_.remount_priority_mutex_);
+    if (service_.master_state_waiting_remounts_.fetch_sub(1) == 1) {
+        service_.remount_priority_cv_.notify_all();
+    }
+}
+
 std::shared_lock<std::shared_mutex>
 MasterService::LockMasterStateForObjectRequest() const {
     // The caller must not hold client_mutex_ or a client liveness guard:
     // ReMount needs both before it can acquire the state lock.
-    for (;;) {
-        const size_t waiting = master_state_waiting_remounts_.load();
-        if (waiting != 0) {
-            master_state_waiting_remounts_.wait(waiting);
-            continue;
-        }
+    if (master_state_waiting_remounts_.load() == 0) {
         std::shared_lock lock(master_state_mutex_);
         if (master_state_waiting_remounts_.load() == 0) return lock;
     }
+    {
+        std::unique_lock lock(remount_priority_mutex_);
+        const auto until = remount_priority_until_;
+        remount_priority_cv_.wait_until(lock, until, [this] {
+            return master_state_waiting_remounts_.load() == 0;
+        });
+    }
+    return std::shared_lock(master_state_mutex_);
 }
 
 bool MasterService::HasWaitingMasterStateWriter() const {
@@ -1457,7 +1477,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     // the existing post-lock logging, while duplicates remain idempotent.
     bool require_exclusive = false;
     bool retry_locks = false;
-    std::optional<MasterStateWriterWait> waiting_writer;
+    std::optional<RemountStateWait> waiting_writer;
     const auto attempt_remount = [&]() -> tl::expected<bool, ErrorCode> {
         std::unique_lock<std::shared_mutex> client_lock(client_mutex_);
         if (!require_exclusive && enable_oplog_ && ordered_oplog_writer_ &&
@@ -1494,7 +1514,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         if (require_exclusive) {
             if (!snapshot_write.try_lock()) {
                 if (!waiting_writer) {
-                    waiting_writer.emplace(master_state_waiting_remounts_);
+                    waiting_writer.emplace(*this);
                 }
                 retry_locks = true;
                 return false;
@@ -4860,6 +4880,9 @@ auto MasterService::BatchReplicaClear(
     const TenantId& normalized_tenant =
         ResolveRequestTenantId(requested_tenant);
 
+    if (normalized_tenant.IsDefault() && DfsBucketMetadataRecoveryPending()) {
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
     for (const auto& key : object_keys) {
         if (key.empty()) {
             LOG(WARNING) << "BatchReplicaClear: tenant=" << normalized_tenant
@@ -4867,7 +4890,14 @@ auto MasterService::BatchReplicaClear(
             continue;
         }
         MetadataAccessorRW accessor(this,
-                                    MakeObjectIdentity(key, normalized_tenant));
+                                    MakeObjectIdentity(key, normalized_tenant),
+                                    MetadataAccessorRW::AsIs{});
+        if (normalized_tenant.IsDefault() &&
+            (DfsBucketMetadataRecoveryPending() ||
+             DfsRecoveryDiscardPending(key))) {
+            continue;
+        }
+        if (accessor.IsPublished()) CleanupInvalidMemoryReplicas(accessor);
         if (!accessor.Exists()) {
             LOG(WARNING) << "BatchReplicaClear: tenant=" << normalized_tenant
                          << " key=" << key << " not found, skipping";
@@ -6526,11 +6556,6 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     bool skip_dfs_replica = config.dfs_replica_num > 0 && !use_kvcs_ &&
                             (!DfsWriteAllowed() || !dfs_allocator_ ||
                              !dfs_allocator_->IsInitialized());
-    if (skip_dfs_replica && DfsBucketMetadataRecoveryPending()) {
-        // A client requesting DFS may revoke a memory-only Upsert. Refuse
-        // before replacing any existing object.
-        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-    }
     std::optional<ErrorCode> dfs_fallback_reason = skip_dfs_replica
         ? std::optional<ErrorCode>(ErrorCode::DFS_SERVICE_UNAVAILABLE) : std::nullopt;
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -6570,8 +6595,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             // whether or not the key holds an object, so a replacement is
             // published under the same lock that took the old object down
             // and no other writer of the key lands in between.
+            // An Upsert can replace a key whose old DFS replica is not yet
+            // visible, even when this request only asks for memory.
             if (object_id.tenant_id.IsDefault() &&
-                DfsRecoveryDiscardPending(key)) {
+                (DfsBucketMetadataRecoveryPending() ||
+                 DfsRecoveryDiscardPending(key))) {
                 return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
             }
             MetadataAccessorRW accessor(

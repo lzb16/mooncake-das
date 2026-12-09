@@ -2477,15 +2477,24 @@ class MasterService {
             : waiting_(waiting) {
             waiting_.fetch_add(1);
         }
-        ~MasterStateWriterWait() {
-            if (waiting_.fetch_sub(1) == 1) waiting_.notify_all();
-        }
+        ~MasterStateWriterWait() { waiting_.fetch_sub(1); }
 
         MasterStateWriterWait(const MasterStateWriterWait&) = delete;
         MasterStateWriterWait& operator=(const MasterStateWriterWait&) = delete;
 
        private:
         std::atomic<size_t>& waiting_;
+    };
+
+    class RemountStateWait {
+       public:
+        explicit RemountStateWait(MasterService& service);
+        ~RemountStateWait();
+        RemountStateWait(const RemountStateWait&) = delete;
+        RemountStateWait& operator=(const RemountStateWait&) = delete;
+
+       private:
+        MasterService& service_;
     };
 
     std::unique_lock<std::shared_mutex> LockMasterStateExclusively();
@@ -2496,6 +2505,9 @@ class MasterService {
     mutable std::shared_mutex master_state_mutex_;
     std::atomic<size_t> master_state_waiting_writers_{0};
     std::atomic<size_t> master_state_waiting_remounts_{0};
+    mutable std::mutex remount_priority_mutex_;
+    mutable std::condition_variable remount_priority_cv_;
+    std::chrono::steady_clock::time_point remount_priority_until_{};
 
     // Unmount and offboarding take this shared before master_state_mutex_
     // and hold it through UNMOUNT submission. Offboarding also holds it
@@ -2995,7 +3007,7 @@ class MasterService {
     std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};
     std::chrono::seconds dfs_recovery_retry_interval_{5};
     std::shared_ptr<DfsBucketRecovery> dfs_bucket_recovery_;
-    std::function<void(std::chrono::steady_clock::time_point)>
+    std::function<void(std::chrono::steady_clock::time_point, std::string_view)>
         dfs_registration_group_hook_for_testing_;
     std::jthread dfs_bucket_recovery_thread_;
 };

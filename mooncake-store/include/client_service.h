@@ -1499,7 +1499,8 @@ class Client {
         const std::vector<std::string>& object_keys,
         const std::vector<QueryResult>& query_results,
         std::vector<std::vector<Slice>>& batched_slices);
-    ReplicateConfig AttachConfig(const ReplicateConfig& config) const;
+    ReplicateConfig AttachConfig(const ReplicateConfig& config,
+                                 bool is_upsert = false) const;
     ReplicateConfig AttachHostId(const ReplicateConfig& config) const;
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,

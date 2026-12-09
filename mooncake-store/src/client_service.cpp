@@ -910,7 +910,8 @@ Client::~Client() {
     hot_cache_.reset();
 }
 
-ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
+ReplicateConfig Client::AttachConfig(const ReplicateConfig& config,
+                                     bool is_upsert) const {
     ReplicateConfig client_cfg = config;
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
         // KVCS is represented by one Mooncake DFS descriptor. The adapter
@@ -922,7 +923,12 @@ ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
     if (!host_id_.empty()) {
         client_cfg.host_id = host_id_;
     }
-    if (!DfsWriteAllowed()) {
+    // The Master must see the DFS placement requested for an Upsert and
+    // decide whether the replacement is safe during recovery.
+    const bool can_request_dfs =
+        is_upsert ? dfs_write_allowed_.load(std::memory_order_acquire)
+                  : DfsWriteAllowed();
+    if (!can_request_dfs) {
         client_cfg.dfs_replica_num = 0;
     } else if (dfs_options_.force_dfs_one_replica) {
         client_cfg.dfs_replica_num = 1;
@@ -3159,7 +3165,7 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
-    ReplicateConfig client_cfg = AttachConfig(config);
+    ReplicateConfig client_cfg = AttachConfig(config, /*is_upsert=*/true);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -5187,7 +5193,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    ReplicateConfig client_cfg = AttachConfig(config);
+    ReplicateConfig client_cfg = AttachConfig(config, /*is_upsert=*/true);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }

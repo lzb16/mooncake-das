@@ -1652,7 +1652,7 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
         log_summary(0, 0);
         return true;
     }
-    std::function<void(std::chrono::steady_clock::time_point)> group_hook;
+    decltype(dfs_registration_group_hook_for_testing_) group_hook;
     {
         std::lock_guard lock(dfs_recovery_publish_mutex_);
         group_hook = dfs_registration_group_hook_for_testing_;
@@ -1737,11 +1737,13 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                         std::chrono::system_clock::now()) {
                     return RegistrationResult::kRetry;
                 }
-                recovery.allocator->Free(entry.key, descriptor);
+                recovery.allocator->DiscardUnregisteredRecoveredReplicas(
+                    std::span(&entry, 1));
                 return RegistrationResult::kDiscarded;
             }
             if (!key.Grow(0)) {
-                recovery.allocator->Free(entry.key, entry.descriptor);
+                recovery.allocator->DiscardUnregisteredRecoveredReplicas(
+                    std::span(&entry, 1));
                 return RegistrationResult::kDiscarded;
             }
             std::vector<Replica> replicas;
@@ -1784,7 +1786,10 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                             // contended keys once admission closes.
                             if (state_lock.owns_lock() &&
                                 can_start_registration()) {
-                                if (group_hook) group_hook(recovery.deadline);
+                                if (group_hook) {
+                                    group_hook(recovery.deadline,
+                                               candidates[i].key);
+                                }
                                 for (; i < limit && can_register() &&
                                        !HasWaitingMasterStateWriter();
                                      ++i) {

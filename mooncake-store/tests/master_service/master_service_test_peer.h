@@ -102,7 +102,9 @@ class MasterServiceTestPeer {
 
     static void SetDfsRegistrationGroupHook(
         MasterService& service,
-        std::function<void(std::chrono::steady_clock::time_point)> hook) {
+        std::function<void(std::chrono::steady_clock::time_point,
+                           std::string_view)>
+            hook) {
         std::lock_guard lock(service.dfs_recovery_publish_mutex_);
         service.dfs_registration_group_hook_for_testing_ = std::move(hook);
     }

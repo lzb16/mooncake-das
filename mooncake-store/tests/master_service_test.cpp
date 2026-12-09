@@ -5368,7 +5368,7 @@ TEST_F(MasterServiceTest, ReMountDoesNotRecoverSuspectedClient) {
     EXPECT_EQ(liveness->state(), ClientLivenessState::ACTIVE);
 }
 
-TEST_F(MasterServiceTest, WaitingReMountLetsPingProceedAndObjectRequestsYield) {
+TEST_F(MasterServiceTest, WaitingReMountOnlyTemporarilyDelaysObjectRequests) {
     MasterService service;
     const UUID heartbeat_client = generate_uuid();
     ASSERT_TRUE(service.ReMountSegment({}, heartbeat_client));
@@ -5399,23 +5399,23 @@ TEST_F(MasterServiceTest, WaitingReMountLetsPingProceedAndObjectRequestsYield) {
         return service.PutStart(context.client_id, "put_behind_remount",
                                 TenantId::Default(), 1024, config);
     });
-    // Hold the shared lock past the former timeout before checking Ping.
-    const auto remount_status =
-        remount.wait_for(std::chrono::milliseconds(200));
     auto heartbeat = std::async(std::launch::async, [&] {
         const bool recovery_reader =
             MasterServiceTestPeer::TryDfsRegistrationReadLock(service);
         return std::make_pair(recovery_reader, service.Ping(heartbeat_client));
     });
     const auto ping_status = heartbeat.wait_for(std::chrono::seconds(2));
-    const auto read_status = read.wait_for(std::chrono::milliseconds(0));
-    const auto write_status = write.wait_for(std::chrono::milliseconds(0));
+    // An existing reader can continue to hold the state lock after the
+    // priority window has expired. Get and Put must then make progress.
+    const auto read_status = read.wait_for(std::chrono::seconds(2));
+    const auto write_status = write.wait_for(std::chrono::seconds(2));
+    const auto remount_status = remount.wait_for(std::chrono::milliseconds(0));
     // Release the test-owned lock even if one of the assertions fails.
     state_lock.unlock();
 
     EXPECT_EQ(remount_status, std::future_status::timeout);
-    EXPECT_EQ(read_status, std::future_status::timeout);
-    EXPECT_EQ(write_status, std::future_status::timeout);
+    EXPECT_EQ(read_status, std::future_status::ready);
+    EXPECT_EQ(write_status, std::future_status::ready);
     ASSERT_EQ(ping_status, std::future_status::ready);
     auto [recovery_reader, ping] = heartbeat.get();
     EXPECT_FALSE(recovery_reader);
@@ -7646,11 +7646,22 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
                   toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
         EXPECT_EQ(service.RemoveAll(TenantId::Default(), true),
                   toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        const auto clear = service.BatchReplicaClear({"retry_conflict"},
+                                                     context.client_id, "");
+        ASSERT_FALSE(clear);
+        EXPECT_EQ(clear.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
         const auto upsert =
             service.UpsertStart(context.client_id, "retry_conflict",
                                 TenantId::Default(), 4096, config);
         ASSERT_FALSE(upsert);
         EXPECT_EQ(upsert.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        auto memory_config = config;
+        memory_config.dfs_replica_num = 0;
+        const auto memory_upsert =
+            service.UpsertStart(context.client_id, "retry_conflict",
+                                TenantId::Default(), 4096, memory_config);
+        ASSERT_FALSE(memory_upsert);
+        EXPECT_EQ(memory_upsert.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
         EXPECT_TRUE(
             service.GetReplicaList("retry_conflict", TenantId::Default()));
         auto while_unavailable =
@@ -7709,13 +7720,10 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
                   original_allocator);
         EXPECT_EQ(MasterServiceTestPeer::GetRetiredDfsAllocatorCount(service),
                   0u);
-        // The locked key in this batch must not prevent a healthy DFS replica
-        // from being registered before the deadline.
-        auto existing =
-            service.GetReplicaList("retry_existing", TenantId::Default());
-        ASSERT_TRUE(existing);
-        ASSERT_EQ(existing->replicas.size(), 1u);
-        EXPECT_TRUE(existing->replicas.front().is_dfs_replica());
+        // The retry delay has exhausted the original deadline. The same
+        // allocator reopens writes without registering the old candidates.
+        EXPECT_FALSE(
+            service.GetReplicaList("retry_existing", TenantId::Default()));
 
         MasterServiceTestPeer::SetDfsRootStatErrorForTesting(service, ENOENT);
         const auto guard_deadline =
@@ -7844,15 +7852,16 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
     }
     {
         std::atomic<size_t> admitted_groups{0};
-        std::promise<void> admitted;
+        std::promise<std::string> admitted;
         std::promise<void> finish_group;
         auto admitted_future = admitted.get_future();
         auto finish_group_future = finish_group.get_future();
         MasterService service;
         MasterServiceTestPeer::SetDfsRegistrationGroupHook(
-            service, [&](std::chrono::steady_clock::time_point deadline) {
+            service, [&](std::chrono::steady_clock::time_point deadline,
+                         std::string_view first_key) {
                 if (++admitted_groups == 1) {
-                    admitted.set_value();
+                    admitted.set_value(std::string(first_key));
                     finish_group_future.wait_for(std::chrono::seconds(5));
                 }
                 std::this_thread::sleep_until(deadline +
@@ -7862,11 +7871,21 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
         std::filesystem::rename(saved_root, root);
         const auto admitted_status =
             admitted_future.wait_for(std::chrono::seconds(15));
+        std::string busy_key;
+        std::optional<route::WriteGuard> busy_key_lock;
         if (admitted_status == std::future_status::ready) {
             MasterServiceTestPeer::StopEviction(service);
+            busy_key = admitted_future.get();
+            const auto context = PrepareSimpleSegment(service, "busy_segment");
+            ReplicateConfig memory;
+            memory.replica_num = 1;
+            PutCompletedObject(service, context.client_id, busy_key, memory);
+            busy_key_lock = MasterServiceTestPeer::WriteObject(
+                service, {TenantId::Default(), busy_key});
         }
         finish_group.set_value();
         ASSERT_EQ(admitted_status, std::future_status::ready);
+        ASSERT_TRUE(busy_key_lock);
         const auto wait_until =
             std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (!MasterServiceTestPeer::IsDfsWriteAllowed(service) &&
@@ -7875,6 +7894,7 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
         }
         ASSERT_TRUE(MasterServiceTestPeer::IsDfsWriteAllowed(service));
         EXPECT_EQ(admitted_groups.load(), 1u);
+        busy_key_lock.reset();
 
         size_t registered = 0;
         std::string skipped_key;
@@ -7884,6 +7904,12 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
         for (size_t i = 0; i < kKeys; ++i) {
             const auto replicas =
                 service.GetReplicaList(key(i), TenantId::Default());
+            if (key(i) == busy_key) {
+                ASSERT_TRUE(replicas);
+                ASSERT_EQ(replicas->replicas.size(), 1u);
+                EXPECT_TRUE(replicas->replicas.front().is_memory_replica());
+                continue;
+            }
             if (replicas) {
                 ++registered;
                 ASSERT_EQ(replicas->replicas.size(), 1u);
@@ -7899,7 +7925,7 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
                 skipped_key = key(i);
             }
         }
-        EXPECT_EQ(registered, 32u);
+        EXPECT_EQ(registered, 31u);
         ASSERT_FALSE(skipped_key.empty());
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
