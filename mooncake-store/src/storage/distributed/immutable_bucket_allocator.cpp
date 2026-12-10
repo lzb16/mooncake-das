@@ -3734,6 +3734,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     struct ReadResult {
         PersistedBucketMetadata snapshot;
         std::optional<size_t> data_size;
+        size_t meta_size = 0;
         ErrorCode data_stat_error = ErrorCode::OK;
         bool valid = false;
     };
@@ -3764,6 +3765,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             return tl::make_unexpected(
                 ReadFailure{ErrorCode::FILE_READ_FAIL, "meta_short_read"});
         }
+        result.meta_size = payload.size();
         try {
             struct_pb::from_pb(result.snapshot, payload);
         } catch (const std::bad_alloc&) {
@@ -3813,11 +3815,13 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         BucketPtr bucket;
         uint64_t next_generation = 0;
         size_t committed_entries = 0;
+        size_t meta_size = 0;
         ErrorCode data_stat_error = ErrorCode::OK;
         bool discard_files = true;
     };
     const auto rebuild_bucket = [this](int64_t bucket_id, ReadResult& read) {
         RebuiltBucket rebuilt;
+        rebuilt.meta_size = read.meta_size;
         rebuilt.data_stat_error = read.data_stat_error;
         const bool data_stat_failed = read.data_stat_error != ErrorCode::OK;
         auto& snapshot = read.snapshot;
@@ -4038,6 +4042,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     std::vector<TimedRecoveryRead> samples;
     samples.reserve(sample_count);
     double sampled_entries = 0;
+    double sampled_meta_bytes = 0;
     bool sample_has_io_errors = false;
     // Sample the first scheduled buckets, rather than the fastest completions.
     // Refill their worker slots only as the coordinator processes the sample.
@@ -4051,6 +4056,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             sample_has_io_errors = true;
         } else {
             sampled_entries += static_cast<double>(result->committed_entries);
+            sampled_meta_bytes += static_cast<double>(result->meta_size);
         }
         samples.push_back(std::move(sample));
     }
@@ -4059,9 +4065,27 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     size_t index_reserved_buckets = 0;
     Clock::duration index_reserve_time{};
     if (!sample_has_io_errors && sampled_entries > 0) {
+        // Reuse the lengths of the sampled payloads. The remaining lengths
+        // are capacity hints; readers still stat each file before reading it.
+        std::optional<double> total_meta_bytes = sampled_meta_bytes;
+        for (size_t i = sample_count; i < meta_ids.size(); ++i) {
+            if (cancelled.load(std::memory_order_acquire)) {
+                return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+            const auto size =
+                fs_adapter_->GetFileSize(BucketMetaPath(meta_ids[i]));
+            if (!size) {
+                total_meta_bytes.reset();
+                break;
+            }
+            *total_meta_bytes += static_cast<double>(*size);
+        }
+        const double estimated_entries =
+            total_meta_bytes && sampled_meta_bytes > 0
+                ? sampled_entries * (*total_meta_bytes / sampled_meta_bytes)
+                : sampled_entries / sample_count * meta_ids.size();
         const double estimate =
-            std::ceil(sampled_entries / sample_count * meta_ids.size() *
-                      kRecoveryIndexReserveHeadroom);
+            std::ceil(estimated_entries * kRecoveryIndexReserveHeadroom);
         const size_t limit =
             std::min(kMaxRecoveryIndexReserve, index.max_size());
         const size_t target =
