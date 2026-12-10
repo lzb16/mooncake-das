@@ -316,9 +316,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     RecoveredReplicaState GetRecoveredReplicaState(
         const RecoveredReplica& replica);
     // Fill one state per replica and return the version of this snapshot.
+    // A caller sampling the check can record when the lock was acquired.
     uint64_t GetRecoveredReplicaStates(
         std::span<const RecoveredReplica> replicas,
-        std::span<RecoveredReplicaState> states);
+        std::span<RecoveredReplicaState> states,
+        std::chrono::steady_clock::time_point* lock_acquired_at = nullptr);
     bool IsRecoveredReplicaStateVersionCurrent(uint64_t version) const {
         return recovered_replica_state_version_.load(
                    std::memory_order_acquire) == version;

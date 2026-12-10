@@ -2694,9 +2694,13 @@ ImmutableBucketAllocator::GetRecoveredReplicaState(
 
 uint64_t ImmutableBucketAllocator::GetRecoveredReplicaStates(
     std::span<const RecoveredReplica> replicas,
-    std::span<RecoveredReplicaState> states) {
+    std::span<RecoveredReplicaState> states,
+    std::chrono::steady_clock::time_point* lock_acquired_at) {
     assert(replicas.size() == states.size());
     std::lock_guard<std::mutex> lock(mutex_);
+    if (lock_acquired_at != nullptr) {
+        *lock_acquired_at = std::chrono::steady_clock::now();
+    }
     std::transform(replicas.begin(), replicas.end(), states.begin(),
                    [this](const RecoveredReplica& replica) {
                        return GetRecoveredReplicaStateLocked(replica);
