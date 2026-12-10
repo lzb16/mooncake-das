@@ -329,11 +329,15 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::InitImpl(
     const bool recover_metadata = bucket_recovery_enabled_ &&
                                   (!defer_recovery || !files->meta_ids.empty());
     const std::atomic<bool> cancelled{false};
+    std::chrono::steady_clock::duration winner_table_release_time{};
     tl::expected<void, ErrorCode> recovered;
     try {
-        recovered =
-            RecoverFromDisk(std::move(*files), recover_metadata, cancelled);
-        if (recovered) recovered = FinishInitialization(cancelled);
+        recovered = RecoverFromDisk(std::move(*files), recover_metadata,
+                                    cancelled, winner_table_release_time);
+        if (recovered) {
+            recovered =
+                FinishInitialization(cancelled, winner_table_release_time);
+        }
     } catch (...) {
         DiscardUnpublishedRecovery();
         throw;
@@ -346,10 +350,15 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::PrepareRecovery(
     const std::atomic<bool>& cancelled) {
     if (!recovery_files_) return {};
     auto files = std::exchange(recovery_files_, std::nullopt);
+    std::chrono::steady_clock::duration winner_table_release_time{};
     tl::expected<void, ErrorCode> recovered;
     try {
-        recovered = RecoverFromDisk(std::move(*files), true, cancelled);
-        if (recovered) recovered = FinishInitialization(cancelled);
+        recovered = RecoverFromDisk(std::move(*files), true, cancelled,
+                                    winner_table_release_time);
+        if (recovered) {
+            recovered =
+                FinishInitialization(cancelled, winner_table_release_time);
+        }
     } catch (...) {
         DiscardUnpublishedRecovery();
         throw;
@@ -392,7 +401,9 @@ void ImmutableBucketAllocator::DiscardUnpublishedRecovery() {
 }
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
-    const std::atomic<bool>& cancelled) {
+    const std::atomic<bool>& cancelled,
+    std::chrono::steady_clock::duration winner_table_release_time) {
+    using Clock = std::chrono::steady_clock;
     if (cancelled.load(std::memory_order_acquire)) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
@@ -403,6 +414,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
     }
     size_t initial_ready_target = 0;
     ErrorCode initial_creation_error = ErrorCode::OK;
+    const auto ready_started = Clock::now();
     if (ready_bucket_target_ > 0) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -481,6 +493,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
         UpdateBucketPoolMetricsLocked();
     }
 
+    const auto ready_time = Clock::now() - ready_started;
     if (cancelled.load(std::memory_order_acquire)) {
         StopBucketWorkers();
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -533,7 +546,9 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
     // Recovery may have rewritten in-memory state (legacy format upgrade,
     // PENDING entries demoted to tombstones). Persist that immediately so the
     // next start reads exactly what this process believes.
+    const auto flush_started = Clock::now();
     const size_t rewritten = FlushDirtyMetadata();
+    const auto flush_time = Clock::now() - flush_started;
     if (cancelled.load(std::memory_order_acquire)) {
         StopBucketWorkers();
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -545,6 +560,10 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
         if (!GetBucketIdSnapshot()) PublishBucketIdSnapshotLocked();
         ready_bucket_count = ready_bucket_ids_.size();
     }
+    const auto duration_ms = [](Clock::duration duration) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(duration)
+            .count();
+    };
     LOG(INFO) << "DFS bucket allocator initialized, fsdir=" << fsdir_
               << ", bucket_capacity=" << bucket_capacity_
               << ", alignment=" << alignment_
@@ -555,7 +574,11 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
               << ", recovered_buckets=" << recovered_bucket_count
               << ", ready_buckets=" << ready_bucket_count
               << ", recovered_replicas=" << recovered_replicas_.size()
-              << ", rewritten_buckets=" << rewritten;
+              << ", rewritten_buckets=" << rewritten
+              << ", winner_table_release_ms="
+              << duration_ms(winner_table_release_time)
+              << ", ready_buckets_init_ms=" << duration_ms(ready_time)
+              << ", metadata_flush_ms=" << duration_ms(flush_time);
     initialized_.store(true, std::memory_order_release);
     return {};
 }
@@ -3549,7 +3572,8 @@ ImmutableBucketAllocator::PersistRecoveryRetirements(
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     RecoveryFiles files, bool recover_metadata,
-    const std::atomic<bool>& cancelled) {
+    const std::atomic<bool>& cancelled,
+    std::chrono::steady_clock::duration& winner_table_release_time) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     auto& meta_ids = files.meta_ids;
@@ -3712,24 +3736,188 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         return read;
     };
 
+    struct RebuiltBucket {
+        BucketPtr bucket;
+        uint64_t next_generation = 0;
+        ErrorCode data_stat_error = ErrorCode::OK;
+        bool discard_files = true;
+    };
+    const auto rebuild_bucket = [this](int64_t bucket_id, ReadResult& read) {
+        RebuiltBucket rebuilt;
+        rebuilt.data_stat_error = read.data_stat_error;
+        const bool data_stat_failed = read.data_stat_error != ErrorCode::OK;
+        auto& snapshot = read.snapshot;
+        if (!read.valid) {
+            LOG(ERROR)
+                << "Discarding DFS bucket " << bucket_id
+                << ": no valid metadata snapshot, so none of its data can"
+                   " be proven correct";
+            return rebuilt;
+        }
+
+        if (snapshot.alignment != alignment_) {
+            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
+                       << ": metadata alignment " << snapshot.alignment
+                       << " does not match configured " << alignment_
+                       << ", so entry offsets cannot be recomputed";
+            return rebuilt;
+        }
+        if (snapshot.capacity == 0 || snapshot.capacity > bucket_capacity_) {
+            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
+                       << ": metadata capacity " << snapshot.capacity
+                       << " is incompatible with configured "
+                       << bucket_capacity_;
+            return rebuilt;
+        }
+        if (snapshot.append_offset > snapshot.capacity) {
+            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
+                       << ": append_offset " << snapshot.append_offset
+                       << " exceeds capacity " << snapshot.capacity;
+            return rebuilt;
+        }
+        if (snapshot.evicting) {
+            // The marker says the data file was being deleted; finish the job
+            // rather than exposing entries whose data may already be gone.
+            LOG(INFO) << "Completing interrupted eviction of DFS bucket "
+                      << bucket_id;
+            return rebuilt;
+        }
+
+        if (!read.data_size && !data_stat_failed) {
+            LOG(WARNING) << "Discarding DFS bucket " << bucket_id
+                         << ": data file is missing";
+            return rebuilt;
+        }
+        // A stat error is handled through the coordinator's retirement path.
+        rebuilt.discard_files = !data_stat_failed;
+        auto bucket = std::make_shared<BucketState>();
+        bucket->bucket_id = bucket_id;
+        bucket->capacity = snapshot.capacity;
+        bucket->sealed = true;
+
+        for (auto& persisted : snapshot.entries) {
+            rebuilt.next_generation =
+                std::max(rebuilt.next_generation, persisted.generation + 1);
+            if (!IsKnownEntryState(persisted.state)) {
+                LOG(ERROR) << "Discarding DFS bucket " << bucket_id
+                           << ": entry for key " << persisted.key
+                           << " has unknown state " << persisted.state;
+                return rebuilt;
+            }
+            if (persisted.key.empty() ||
+                persisted.key_size != persisted.key.size()) {
+                LOG(ERROR) << "Discarding DFS bucket " << bucket_id
+                           << ": entry key size mismatch";
+                return rebuilt;
+            }
+            auto layout = RebuildBucketEntryLayout(
+                persisted.entry_offset, persisted.value_size, alignment_);
+            if (!layout || layout->aligned_size != persisted.reserved_size ||
+                layout->end() > snapshot.capacity) {
+                LOG(ERROR) << "Discarding DFS bucket " << bucket_id
+                           << ": entry for key " << persisted.key
+                           << " has an out-of-range or inconsistent layout";
+                return rebuilt;
+            }
+
+            BucketEntry entry;
+            entry.entry_offset = persisted.entry_offset;
+            entry.key_size = persisted.key_size;
+            entry.value_size = persisted.value_size;
+            entry.reserved_size = persisted.reserved_size;
+            entry.generation = persisted.generation;
+            entry.state = static_cast<BucketEntryState>(persisted.state);
+
+            // Keep the space reserved even for dead entries: the offsets of
+            // later entries depend on it.
+            bucket->append_offset =
+                std::max(bucket->append_offset, layout->end());
+            bucket->entries.insert_or_assign(std::move(persisted.key), entry);
+            if (entry.state == BucketEntryState::PENDING) {
+                ++bucket->pending_entries;
+            }
+        }
+        // The persisted append_offset is authoritative when it is at least as
+        // large as what the entries imply (it also covers rolled-back space).
+        bucket->append_offset =
+            std::max(bucket->append_offset, snapshot.append_offset);
+
+        if (bucket->append_offset > bucket->capacity) {
+            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
+                       << ": persisted append_offset " << bucket->append_offset
+                       << " exceeds capacity " << bucket->capacity;
+            return rebuilt;
+        }
+
+        // Settle the final state of every entry. A PENDING entry's data was
+        // never confirmed durable, so it must not come back as readable; only
+        // COMMITTED entries survive.
+        // An unreadable data file cannot supply a replica, but its validated
+        // metadata still prevents an older committed copy from being revived.
+        for (auto& [key, entry] : bucket->entries) {
+            if (entry.state == BucketEntryState::COMMITTED) {
+                if (data_stat_failed) continue;
+                auto layout = RebuildBucketEntryLayout(
+                    entry.entry_offset, entry.value_size, alignment_);
+                if (!layout || layout->end() > *read.data_size) {
+                    LOG(ERROR) << "Dropping committed DFS entry for key " << key
+                               << " in bucket " << bucket_id
+                               << ": it extends past the data file end";
+                    entry.state = BucketEntryState::TOMBSTONE;
+                    ++bucket->tombstones;
+                    bucket->meta_dirty = true;
+                    continue;
+                }
+                bucket->live_bytes += entry.reserved_size;
+                continue;
+            }
+            ++bucket->tombstones;
+            if (entry.state == BucketEntryState::PENDING) {
+                --bucket->pending_entries;
+                entry.state = BucketEntryState::TOMBSTONE;
+                bucket->meta_dirty = true;
+            }
+        }
+
+        rebuilt.bucket = std::move(bucket);
+        rebuilt.discard_files = false;
+        return rebuilt;
+    };
+
     struct TimedRecoveryRead {
-        RecoveryRead read;
-        Clock::time_point started;
-        Clock::time_point finished;
+        tl::expected<RebuiltBucket, ReadFailure> rebuilt;
+        Clock::time_point read_started;
+        Clock::time_point read_finished;
+        Clock::duration rebuild_time{};
     };
     std::deque<std::future<TimedRecoveryRead>> pending;
     const size_t worker_count =
         std::min(bucket_recovery_read_threads_, meta_ids.size());
-    // The queue holds at most one snapshot per worker. The consumer merges
-    // snapshots in ID order even when filesystem reads finish out of order.
+    // Bound outstanding buckets by the worker count. Consume rebuilt buckets
+    // in ID order even when workers finish out of order.
     ThreadPool workers(worker_count);
     const auto enqueue = [&](size_t index) {
         auto task = std::make_shared<std::packaged_task<TimedRecoveryRead()>>(
-            [&, id = meta_ids[index]] {
+            [&, id = meta_ids[index]]() -> TimedRecoveryRead {
                 const auto read_started = Clock::now();
-                auto result = read_bucket(id);
-                return TimedRecoveryRead{std::move(result), read_started,
-                                         Clock::now()};
+                auto read = read_bucket(id);
+                const auto read_finished = Clock::now();
+                if (!read) {
+                    return {tl::make_unexpected(read.error()),
+                            read_started,
+                            read_finished,
+                            {}};
+                }
+                if (cancelled.load(std::memory_order_acquire)) {
+                    return {tl::make_unexpected(ReadFailure{
+                                ErrorCode::DFS_SERVICE_UNAVAILABLE, nullptr}),
+                            read_started,
+                            read_finished,
+                            {}};
+                }
+                auto rebuilt = rebuild_bucket(id, *read);
+                return {std::move(rebuilt), read_started, read_finished,
+                        Clock::now() - read_finished};
             });
         pending.push_back(task->get_future());
         workers.enqueue([task] { (*task)(); });
@@ -3755,13 +3943,17 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     auto first_read_started = Clock::time_point::max();
     auto last_read_finished = Clock::time_point::min();
     Clock::duration read_wait{};
+    // Sum per-bucket work across workers; individual rebuilds can overlap.
+    Clock::duration bucket_rebuild_worker_time{};
     Clock::duration dedup_time{};
     const auto merge_started = Clock::now();
     for (size_t i = 0; i < meta_ids.size(); ++i) {
         const int64_t bucket_id = meta_ids[i];
         const auto wait_started = Clock::now();
-        auto [read, read_started, read_finished] = pending.front().get();
+        auto [result, read_started, read_finished, rebuild_time] =
+            pending.front().get();
         read_wait += Clock::now() - wait_started;
+        bucket_rebuild_worker_time += rebuild_time;
         first_read_started = std::min(first_read_started, read_started);
         last_read_finished = std::max(last_read_finished, read_finished);
         pending.pop_front();
@@ -3769,167 +3961,21 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
         if (i + worker_count < meta_ids.size()) enqueue(i + worker_count);
-        if (!read) {
-            const auto& failure = read.error();
+        if (!result) {
+            const auto& failure = result.error();
             if (!failure.operation) return tl::make_unexpected(failure.error);
             isolate(bucket_id, failure.operation, failure.error);
             continue;
         }
-        const bool data_stat_failed = read->data_stat_error != ErrorCode::OK;
+        const bool data_stat_failed = result->data_stat_error != ErrorCode::OK;
         if (data_stat_failed) {
-            isolate(bucket_id, "data_stat", read->data_stat_error);
+            isolate(bucket_id, "data_stat", result->data_stat_error);
         }
-        const auto& snapshot = read->snapshot;
-        if (!read->valid) {
-            LOG(ERROR)
-                << "Discarding DFS bucket " << bucket_id
-                << ": no valid metadata snapshot, so none of its data can"
-                   " be proven correct";
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-
-        if (snapshot.alignment != alignment_) {
-            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
-                       << ": metadata alignment " << snapshot.alignment
-                       << " does not match configured " << alignment_
-                       << ", so entry offsets cannot be recomputed";
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-        if (snapshot.capacity == 0 || snapshot.capacity > bucket_capacity_) {
-            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
-                       << ": metadata capacity " << snapshot.capacity
-                       << " is incompatible with configured "
-                       << bucket_capacity_;
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-        if (snapshot.append_offset > snapshot.capacity) {
-            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
-                       << ": append_offset " << snapshot.append_offset
-                       << " exceeds capacity " << snapshot.capacity;
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-        if (snapshot.evicting) {
-            // The marker says the data file was being deleted; finish the job
-            // rather than exposing entries whose data may already be gone.
-            LOG(INFO) << "Completing interrupted eviction of DFS bucket "
-                      << bucket_id;
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-
-        if (!read->data_size && !data_stat_failed) {
-            LOG(WARNING) << "Discarding DFS bucket " << bucket_id
-                         << ": data file is missing";
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-        auto bucket = std::make_shared<BucketState>();
-        bucket->bucket_id = bucket_id;
-        bucket->capacity = snapshot.capacity;
-        bucket->append_offset = 0;
-        bucket->live_bytes = 0;
+        max_generation = std::max(max_generation, result->next_generation);
+        if (result->discard_files) discarded_ids.insert(bucket_id);
+        auto& bucket = result->bucket;
+        if (!bucket) continue;
         bucket->last_access_ns = CurrentTimeNs();
-        // Everything on disk was written at seal time, so a recovered bucket is
-        // sealed by definition and its `.meta` already matches this state.
-        bucket->sealed = true;
-        bucket->meta_dirty = false;
-
-        bool bucket_ok = true;
-        for (const auto& persisted : snapshot.entries) {
-            max_generation = std::max(max_generation, persisted.generation + 1);
-            if (!IsKnownEntryState(persisted.state)) {
-                LOG(ERROR) << "Discarding DFS bucket " << bucket_id
-                           << ": entry for key " << persisted.key
-                           << " has unknown state " << persisted.state;
-                bucket_ok = false;
-                break;
-            }
-            if (persisted.key.empty() ||
-                persisted.key_size != persisted.key.size()) {
-                LOG(ERROR) << "Discarding DFS bucket " << bucket_id
-                           << ": entry key size mismatch";
-                bucket_ok = false;
-                break;
-            }
-            auto layout = RebuildBucketEntryLayout(
-                persisted.entry_offset, persisted.value_size, alignment_);
-            if (!layout || layout->aligned_size != persisted.reserved_size ||
-                layout->end() > snapshot.capacity) {
-                LOG(ERROR) << "Discarding DFS bucket " << bucket_id
-                           << ": entry for key " << persisted.key
-                           << " has an out-of-range or inconsistent layout";
-                bucket_ok = false;
-                break;
-            }
-
-            BucketEntry entry;
-            entry.entry_offset = persisted.entry_offset;
-            entry.key_size = persisted.key_size;
-            entry.value_size = persisted.value_size;
-            entry.reserved_size = persisted.reserved_size;
-            entry.generation = persisted.generation;
-            entry.state = static_cast<BucketEntryState>(persisted.state);
-
-            // Keep the space reserved even for dead entries: the offsets of
-            // later entries depend on it.
-            bucket->append_offset =
-                std::max(bucket->append_offset, layout->end());
-            bucket->entries[persisted.key] = entry;
-            if (entry.state == BucketEntryState::PENDING) {
-                ++bucket->pending_entries;
-            }
-        }
-        if (!bucket_ok) {
-            if (!data_stat_failed) discarded_ids.insert(bucket_id);
-            continue;
-        }
-
-        // The persisted append_offset is authoritative when it is at least as
-        // large as what the entries imply (it also covers rolled-back space).
-        bucket->append_offset =
-            std::max(bucket->append_offset, snapshot.append_offset);
-
-        if (bucket->append_offset > bucket->capacity) {
-            LOG(ERROR) << "Discarding DFS bucket " << bucket_id
-                       << ": persisted append_offset " << bucket->append_offset
-                       << " exceeds capacity " << bucket->capacity;
-            if (!data_stat_failed) discarded_ids.insert(bucket_id);
-            continue;
-        }
-
-        // Settle the final state of every entry. A PENDING entry's data was
-        // never confirmed durable, so it must not come back as readable; only
-        // COMMITTED entries survive.
-        // An unreadable data file cannot supply a replica, but its validated
-        // metadata still prevents an older committed copy from being revived.
-        for (auto& [key, entry] : bucket->entries) {
-            if (entry.state == BucketEntryState::COMMITTED) {
-                if (data_stat_failed) continue;
-                auto layout = RebuildBucketEntryLayout(
-                    entry.entry_offset, entry.value_size, alignment_);
-                if (!layout || layout->end() > *read->data_size) {
-                    LOG(ERROR) << "Dropping committed DFS entry for key " << key
-                               << " in bucket " << bucket_id
-                               << ": it extends past the data file end";
-                    entry.state = BucketEntryState::TOMBSTONE;
-                    ++bucket->tombstones;
-                    bucket->meta_dirty = true;
-                    continue;
-                }
-                bucket->live_bytes += entry.reserved_size;
-                continue;
-            }
-            if (entry.state == BucketEntryState::PENDING) {
-                --bucket->pending_entries;
-            }
-            entry.state = BucketEntryState::TOMBSTONE;
-            ++bucket->tombstones;
-            bucket->meta_dirty = true;
-        }
 
         const auto dedup_started = Clock::now();
         for (auto& [key, entry] : bucket->entries) {
@@ -3982,10 +4028,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             }
         }
     }
-    // Reading and merging overlap. Measure the consumer's work independently
-    // of the time it spent waiting for the next read result.
+    // The coordinator's merge time excludes waiting for reads and rebuilds.
     const auto bucket_merge_time = Clock::now() - merge_started - read_wait;
-    const auto bucket_rebuild_time = bucket_merge_time - dedup_time;
 
     if (!newly_retired.empty()) {
         char root_marker[sizeof(kDfsRootMarkerPayload)] = {};
@@ -4170,9 +4214,13 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
               << ", read_merge_ms="
               << duration_ms(read_merge_finished - read_merge_started)
               << ", elapsed_ms=" << duration_ms(merged_at - started)
-              << ", bucket_rebuild_ms=" << duration_ms(bucket_rebuild_time)
+              << ", bucket_rebuild_worker_ms="
+              << duration_ms(bucket_rebuild_worker_time)
               << ", dedup_ms=" << duration_ms(dedup_time)
               << ", index_build_ms=" << duration_ms(index_build_time);
+    const auto release_started = Clock::now();
+    decltype(winners){}.swap(winners);
+    winner_table_release_time = Clock::now() - release_started;
     return {};
 }
 

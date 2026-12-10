@@ -1568,6 +1568,49 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDoesNotRevivedFreedKeys) {
     EXPECT_FALSE(recovered.GetBucketIdForKey("gone").has_value());
 }
 
+TEST(ImmutableBucketAllocatorTest, RecoveryOnlyRewritesNewTombstones) {
+    TempDir tmp("bucket_recovery_tombstone_rewrite");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    auto tombstone = MakeMetadataSnapshot(0, "already_gone", 0, 1);
+    tombstone.entries.front().state =
+        static_cast<int32_t>(BucketEntryState::TOMBSTONE);
+    ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(tombstone)));
+
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    auto pending = MakeMetadataSnapshot(1, "uncommitted", 0, 2);
+    pending.entries.front().state =
+        static_cast<int32_t>(BucketEntryState::PENDING);
+    ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(pending)));
+
+    const auto tombstone_path = BucketMetaFile(tmp, 0);
+    const auto pending_path = BucketMetaFile(tmp, 1);
+    const auto old_time =
+        std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    std::filesystem::last_write_time(tombstone_path, old_time);
+    const auto tombstone_time =
+        std::filesystem::last_write_time(tombstone_path);
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.bucket_recovery_read_threads = 2;
+    for (int restart = 0; restart < 2; ++restart) {
+        std::filesystem::last_write_time(pending_path, old_time);
+        const auto previous_time =
+            std::filesystem::last_write_time(pending_path);
+        ImmutableBucketAllocator recovered;
+        ASSERT_TRUE(recovered.Init(config));
+        EXPECT_EQ(recovered.GetBucketCount(), 2u);
+        EXPECT_TRUE(recovered.TakeRecoveredReplicas().empty());
+        EXPECT_EQ(std::filesystem::last_write_time(tombstone_path),
+                  tombstone_time);
+        const auto pending_time =
+            std::filesystem::last_write_time(pending_path);
+        if (restart == 0) {
+            EXPECT_GT(pending_time, previous_time);
+        } else {
+            EXPECT_EQ(pending_time, previous_time);
+        }
+    }
+}
+
 TEST(ImmutableBucketAllocatorTest, DestructorFlushesDeferredTombstones) {
     TempDir tmp("bucket_dtor_flush");
     {

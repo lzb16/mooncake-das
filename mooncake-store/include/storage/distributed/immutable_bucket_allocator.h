@@ -735,13 +735,15 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     tl::expected<void, ErrorCode> InitImpl(
         const DistributedStorageConfig& config, bool defer_recovery);
     tl::expected<void, ErrorCode> FinishInitialization(
-        const std::atomic<bool>& cancelled);
+        const std::atomic<bool>& cancelled,
+        std::chrono::steady_clock::duration winner_table_release_time);
     tl::expected<RecoveryFiles, ErrorCode> ScanRecoveryFiles();
     tl::expected<void, ErrorCode> PersistRecoveryRetirements(
         const std::unordered_set<int64_t>& retired_ids);
     tl::expected<void, ErrorCode> RecoverFromDisk(
         RecoveryFiles files, bool recover_metadata,
-        const std::atomic<bool>& cancelled);
+        const std::atomic<bool>& cancelled,
+        std::chrono::steady_clock::duration& winner_table_release_time);
     void DiscardUnpublishedRecovery();
     void QueueRecoveryCleanup(int64_t bucket_id);
     bool ReclaimRecoveryBucket(int64_t bucket_id);
