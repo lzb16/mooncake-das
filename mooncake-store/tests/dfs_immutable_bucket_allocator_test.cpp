@@ -1437,6 +1437,54 @@ TEST(ImmutableBucketAllocatorTest, RecoveryBreaksGenerationTiesByLocation) {
     EXPECT_EQ(replicas[0].descriptor.offset, 0u);
 }
 
+TEST(ImmutableBucketAllocatorTest, RecoveryBuildsIndexAcrossCandidateBatches) {
+    TempDir tmp("bucket_recovery_candidate_batches");
+    constexpr size_t kEntriesPerBucket = 4100;
+    constexpr uint64_t kCapacity = kEntriesPerBucket * kAlignment;
+    const auto key_for = [](int64_t bucket_id, size_t index) {
+        return "recovered_bucket_" + std::to_string(bucket_id) + "_entry_" +
+               std::to_string(index);
+    };
+    for (int64_t bucket_id = 0; bucket_id < 2; ++bucket_id) {
+        ASSERT_TRUE(CreateBucketDataFile(tmp, bucket_id, kCapacity));
+        auto snapshot = MakeMetadataSnapshot(bucket_id, "duplicate", 0, 10);
+        snapshot.capacity = kCapacity;
+        snapshot.append_offset = kCapacity;
+        snapshot.entries.reserve(kEntriesPerBucket);
+        for (size_t i = 1; i < kEntriesPerBucket; ++i) {
+            auto entry = snapshot.entries.front();
+            entry.key = key_for(bucket_id, i);
+            entry.key_size = entry.key.size();
+            entry.entry_offset = i * kAlignment;
+            snapshot.entries.push_back(std::move(entry));
+        }
+        ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(snapshot)));
+    }
+
+    auto config = MakeBucketConfig(tmp.path(), kCapacity, 8);
+    config.bucket_recovery_read_threads = 2;
+    ImmutableBucketAllocator recovered;
+    ASSERT_TRUE(recovered.Init(config));
+    {
+        const auto replicas = recovered.TakeRecoveredReplicas();
+        ASSERT_EQ(replicas.size(), 2 * kEntriesPerBucket - 1);
+        std::unordered_set<std::string_view> keys;
+        for (const auto& replica : replicas) {
+            EXPECT_TRUE(keys.insert(replica.key).second);
+            EXPECT_EQ(
+                recovered.GetRecoveredReplicaState(replica),
+                ImmutableBucketAllocator::RecoveredReplicaState::kCommitted);
+        }
+    }
+    EXPECT_EQ(recovered.GetBucketIdForKey("duplicate"), 1);
+    for (int64_t bucket_id = 0; bucket_id < 2; ++bucket_id) {
+        for (size_t i = 1; i < kEntriesPerBucket; ++i) {
+            EXPECT_EQ(recovered.GetBucketIdForKey(key_for(bucket_id, i)),
+                      bucket_id);
+        }
+    }
+}
+
 TEST(ImmutableBucketAllocatorTest, RecoveryRestoresOnlyCommittedEntries) {
     TempDir tmp("bucket_recover");
     DistributedFSDescriptor committed_desc;

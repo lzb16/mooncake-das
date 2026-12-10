@@ -31,6 +31,7 @@
 namespace mooncake {
 
 struct DistributedStorageConfig;
+class ThreadPool;
 namespace test {
 class ImmutableBucketAllocatorTestPeer;
 }
@@ -543,6 +544,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         uint64_t generation = 0;
         BucketEntryState state = BucketEntryState::PENDING;
         bool recovery_discard_pending = false;
+        bool recovery_winner = false;  // Used while rebuilding the index.
     };
 
     struct BucketState {
@@ -589,6 +591,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     };
 
     using BucketPtr = std::shared_ptr<BucketState>;
+
+    static void DiscardRecoveredDuplicate(BucketState& bucket,
+                                          BucketEntry& entry);
+    std::optional<RecoveredReplica> MakeRecoveredReplica(
+        const std::string& key, int64_t bucket_id,
+        const BucketEntry& entry) const;
+    tl::expected<void, ErrorCode> BuildRecoveredReplicaIndex(
+        ThreadPool& workers, const std::atomic<bool>& cancelled);
 
     struct BucketCreationReservation {
         int64_t bucket_id = -1;
