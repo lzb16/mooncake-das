@@ -33,10 +33,24 @@ struct MetadataCacheConfig {
     bool rocksdb_read_only = false;
     bool write_through = true;       // persist on every write release
 
+    // PoC: direct-rocksdb mode. When true, the route keeps NO resident cache:
+    // every read lifts from rocksdb into a transient slot and evicts it as
+    // soon as it is not pinned (the slot's handle count drops to 0). Writes
+    // still write-through to rocksdb (write_through is honored). The net
+    // effect is that rocksdb is the sole home of metadata and memory holds at
+    // most the keys currently being read or written (transiently).
+    //
+    // Implemented by auto-configuring a key-count budget of high=1/low=0 and
+    // treating low=0 as "evict to zero" in MaybeEvict (rather than "disabled").
+    // Auto-enabled when memory_budget_bytes==0 and enabled (i.e. setting the
+    // budget to 0 requests this mode).
+    bool direct_rocksdb_read = false;
+
     // --- MEMORY OCCUPANCY BUDGET ---
     // A single knob: the total resident memory budget. When set, the byte
     // watermarks default to high_ratio/low_ratio of it unless overridden.
     // 0 leaves the byte budget to the explicit watermarks below (or disabled).
+    // When 0 AND enabled, direct_rocksdb_read is auto-enabled (rocksdb-only).
     size_t memory_budget_bytes = 0;
 
     // Byte watermarks. 0 disables the byte budget. Crossing high triggers

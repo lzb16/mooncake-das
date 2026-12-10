@@ -73,6 +73,23 @@ bool MetadataCacheConfig::ResolveAndValidate() {
                 static_cast<size_t>(memory_budget_bytes * low_ratio_bytes);
     }
 
+    // PoC: direct-rocksdb mode. When enabled with no memory budget
+    // (memory_budget_bytes==0 and no explicit watermarks), auto-enable
+    // direct_rocksdb_read and configure a key-count budget of high=1/low=0 so
+    // MaybeEvict evicts every transient slot as soon as it is not pinned. This
+    // makes rocksdb the sole home of metadata (writes write-through, reads
+    // lift transiently and are evicted on the next sweep).
+    if (enabled && memory_budget_bytes == 0 && high_watermark_bytes == 0 &&
+        high_watermark_keys == 0) {
+        direct_rocksdb_read = true;
+        high_watermark_keys = 1;
+        low_watermark_keys = 0;  // 0 means "evict to zero" in direct mode
+        eviction_policy = MetadataEvictionPolicy::kLru;
+        LOG(INFO) << "MetadataCacheConfig: direct-rocksdb mode enabled "
+                     "(memory_budget_bytes=0); metadata lives in rocksdb, "
+                     "memory holds only transient read/write slots";
+    }
+
     // Validate: for any enabled budget, low < high.
     if (high_watermark_bytes != 0 && low_watermark_bytes != 0 &&
         low_watermark_bytes >= high_watermark_bytes) {
@@ -88,7 +105,8 @@ bool MetadataCacheConfig::ResolveAndValidate() {
                    << high_watermark_keys << ")";
         return false;
     }
-    if (high_watermark_bytes == 0 && high_watermark_keys == 0 && enabled) {
+    if (high_watermark_bytes == 0 && high_watermark_keys == 0 && enabled &&
+        !direct_rocksdb_read) {
         LOG(WARNING) << "MetadataCacheConfig: enabled but no memory budget set; "
                      << "cache will run with no eviction (kNone)";
         eviction_policy = MetadataEvictionPolicy::kNone;

@@ -569,6 +569,9 @@ class ObjectRoute {
     // (Namespace::OnWriteRelease) and the lift path, NOT under a stripe lock.
     void MaybeEvict() const;
 
+    // PoC: the cache config (for the owner to check direct-rocksdb mode, etc.).
+    const MetadataCacheConfig& cache_config() const { return cache_config_; }
+
    private:
     template <LockMode>
     friend class Guard;
@@ -1273,15 +1276,21 @@ inline void ObjectRoute::MaybeEvict() const {
 
     size_t evicted = 0;
     const size_t max_evict = cache_config_.max_evict_per_sweep;
+    const bool direct = cache_config_.direct_rocksdb_read;
     while (evicted < max_evict) {
         const size_t cur_bytes = resident_bytes_.load(std::memory_order_relaxed);
         const size_t cur_keys = resident_entries_.load(std::memory_order_relaxed);
         const bool over_bytes = hi_bytes != 0 && cur_bytes > hi_bytes;
         const bool over_keys = hi_keys != 0 && cur_keys > hi_keys;
         if (!over_bytes && !over_keys) break;          // below high
-        const bool bytes_done = hi_bytes == 0 || lo_bytes == 0 ||
+        // In direct-rocksdb mode, lo==0 means "evict to zero" (not "disabled"):
+        // a transient slot freed by a read is evicted on the next sweep. Outside
+        // direct mode, lo==0 disables that budget (the shipped convention).
+        const bool bytes_done = hi_bytes == 0 ||
+                                (!direct && lo_bytes == 0) ||
                                 cur_bytes <= lo_bytes;
-        const bool keys_done = hi_keys == 0 || lo_keys == 0 ||
+        const bool keys_done = hi_keys == 0 ||
+                               (!direct && lo_keys == 0) ||
                                cur_keys <= lo_keys;
         if (bytes_done && keys_done) break;            // drove down to low
 

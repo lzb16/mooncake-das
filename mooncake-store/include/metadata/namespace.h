@@ -192,6 +192,17 @@ class Namespace final : private route::RouteObserver {
 
     void OnReadRelease(const route::ReadGuard& guard) override {
         eviction_index_->OnRead(guard);
+        // PoC direct-rocksdb mode: a read lifts a transient slot into memory.
+        // Evict every other unpinned transient slot here so memory does not
+        // accumulate across reads. The releasing guard still pins its own slot
+        // (its SlotHandle is dropped after OnReadRelease returns), so it is
+        // skipped and survives until the next sweep — at which point its handle
+        // count is 0 and it is evicted too. Lease grants made on the read path
+        // are intentionally not persisted (transient runtime state; the
+        // authoritative metadata is the rocksdb copy).
+        if (backing_ != nullptr && objects.cache_config().direct_rocksdb_read) {
+            objects.MaybeEvict();
+        }
     }
 
     // Puts the held key on the in-flight list or takes it off, to match
