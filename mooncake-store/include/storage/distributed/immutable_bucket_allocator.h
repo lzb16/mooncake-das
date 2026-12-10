@@ -597,7 +597,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::optional<RecoveredReplica> MakeRecoveredReplica(
         const std::string& key, int64_t bucket_id,
         const BucketEntry& entry) const;
-    tl::expected<void, ErrorCode> BuildRecoveredReplicaIndex(
+    tl::expected<void, ErrorCode> BuildRecoveredReplicas(
         ThreadPool& workers, const std::atomic<bool>& cancelled);
 
     struct BucketCreationReservation {

@@ -1208,31 +1208,47 @@ TEST(ImmutableBucketAllocatorTest, DataStatErrorKeepsKnownNewestVersion) {
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
     ASSERT_TRUE(
         WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "duplicate", 0, 1)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
     ASSERT_TRUE(
         WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, "duplicate", 0, 2)));
-    ASSERT_TRUE(CreateBucketDataFile(tmp, 2, kBucketCapacity));
+
+    auto unreadable = MakeMetadataSnapshot(2, "duplicate", 0, 3);
+    auto older = MakeMetadataSnapshot(2, "healthy", kAlignment, 2);
+    unreadable.entries.push_back(older.entries.front());
+    unreadable.append_offset = older.append_offset;
+    ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(unreadable)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 3, kBucketCapacity));
     ASSERT_TRUE(
-        WriteBucketMetadata(tmp, MakeMetadataSnapshot(2, "healthy", 0, 3)));
-    const auto loop = std::filesystem::path(tmp.path()) / "bucket_000001.data";
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(3, "healthy", 0, 4)));
+    const auto loop = std::filesystem::path(BucketDataFile(tmp, 2));
     std::filesystem::create_symlink(loop.filename(), loop);
 
-    ImmutableBucketAllocator allocator;
-    ASSERT_TRUE(allocator.InitWithDeferredRecovery(
-        MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
-    auto adapter =
-        std::make_unique<FailLaterMetadataReadsAdapter>(BucketMetaFile(tmp, 1));
-    ASSERT_TRUE(adapter->Init(tmp.path()));
-    ImmutableBucketAllocatorTestPeer::SetAdapter(allocator, std::move(adapter));
-    const std::atomic<bool> cancelled{false};
-    ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
-    const auto recovered = allocator.TakeRecoveredReplicas();
-    ASSERT_EQ(recovered.size(), 1u);
-    EXPECT_EQ(recovered.front().key, "healthy");
-    EXPECT_TRUE(allocator.IsRecoveryIsolatedBucket(1));
-    EXPECT_FALSE(allocator.GetBucketIdForKey("duplicate"));
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.bucket_recovery_read_threads = 2;
+    {
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+        auto adapter = std::make_unique<FailLaterMetadataReadsAdapter>(
+            BucketMetaFile(tmp, 2));
+        ASSERT_TRUE(adapter->Init(tmp.path()));
+        ImmutableBucketAllocatorTestPeer::SetAdapter(allocator,
+                                                     std::move(adapter));
+        const std::atomic<bool> cancelled{false};
+        ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+        const auto recovered = allocator.TakeRecoveredReplicas();
+        ASSERT_EQ(recovered.size(), 1u);
+        EXPECT_EQ(recovered.front().key, "healthy");
+        EXPECT_EQ(allocator.GetBucketIdForKey("healthy"), 3);
+        EXPECT_TRUE(allocator.IsRecoveryIsolatedBucket(2));
+        EXPECT_FALSE(allocator.GetBucketIdForKey("duplicate"));
+    }
     EXPECT_FALSE(std::filesystem::is_symlink(loop));
-    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(tmp.path()) /
-                                         "bucket_000001.meta"));
+    EXPECT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, 2)));
+
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    EXPECT_FALSE(restarted.GetBucketIdForKey("duplicate"));
+    EXPECT_EQ(restarted.GetBucketIdForKey("healthy"), 3);
 }
 
 TEST(ImmutableBucketAllocatorTest, SkippedRecoveryKeyWaitsForDurableDiscard) {
@@ -1398,12 +1414,11 @@ TEST(ImmutableBucketAllocatorTest, RecoveryRejectsOldMetadataVersion) {
 
 TEST(ImmutableBucketAllocatorTest, RecoveryChoosesLargestEntryGeneration) {
     TempDir tmp("bucket_duplicate_generation");
+    const std::string key = "duplicate_key_with_heap_storage";
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
     ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
-    ASSERT_TRUE(
-        WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "duplicate", 0, 10)));
-    ASSERT_TRUE(
-        WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, "duplicate", 0, 11)));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, key, 0, 10)));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, key, 0, 11)));
 
     ImmutableBucketAllocator recovered;
     ASSERT_TRUE(recovered.InitWithDeferredRecovery(
@@ -1415,8 +1430,16 @@ TEST(ImmutableBucketAllocatorTest, RecoveryChoosesLargestEntryGeneration) {
     EXPECT_TRUE(recovered.IsInitialized());
     auto replicas = recovered.TakeRecoveredReplicas();
     ASSERT_EQ(replicas.size(), 1u);
-    EXPECT_EQ(replicas[0].key, "duplicate");
+    EXPECT_EQ(replicas[0].key, key);
     EXPECT_EQ(replicas[0].descriptor.shard_idx, 1);
+
+    auto old_bucket =
+        recovered.CommitEvictionLogical(recovered.PrepareInvalidation(0));
+    ASSERT_TRUE(old_bucket);
+    ASSERT_TRUE(recovered.DeleteEvictedBucket(std::move(*old_bucket)));
+    EXPECT_EQ(recovered.GetBucketIdForKey(key), 1);
+    EXPECT_EQ(recovered.GetRecoveredReplicaState(replicas.front()),
+              ImmutableBucketAllocator::RecoveredReplicaState::kCommitted);
 }
 
 TEST(ImmutableBucketAllocatorTest, RecoveryBreaksGenerationTiesByLocation) {
