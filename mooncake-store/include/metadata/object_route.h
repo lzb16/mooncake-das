@@ -477,6 +477,8 @@ class ObjectRoute {
     // The key held exclusively whether or not it holds an object, so the
     // caller can publish one.
     [[nodiscard]] WriteGuard WriteKey(std::string_view key);
+    // For recovery, where most slots are absent. Find or insert the slot
+    // under one stripe lock, then try to take the key lock.
     [[nodiscard]] std::optional<WriteGuard> TryWriteKey(std::string_view key);
 
     // Whether `key` holds an object right now. It takes the key's lock, so a
@@ -551,6 +553,7 @@ class ObjectRoute {
     // A handle on `key`'s slot; empty when the route has none.
     [[nodiscard]] SlotHandle FindSlot(std::string_view key) const;
     [[nodiscard]] SlotHandle FindOrCreateSlot(std::string_view key);
+    [[nodiscard]] SlotHandle EmplaceSlot(std::string_view key);
 
     template <typename... Args>
     Generation PublishLocked(KeySlot& slot, Args&&... metadata_args);
@@ -838,6 +841,11 @@ inline SlotHandle ObjectRoute::FindOrCreateSlot(std::string_view key) {
     if (SlotHandle slot = FindSlot(key)) {
         return slot;
     }
+    return EmplaceSlot(key);
+}
+
+inline SlotHandle ObjectRoute::EmplaceSlot(std::string_view key) {
+    AssertNotInCursor();
     Stripe& stripe = StripeOf(key);
     std::unique_lock<std::shared_mutex> lock(stripe.lock);
     const auto [it, created] = stripe.slots.try_emplace(std::string(key));
@@ -869,7 +877,7 @@ inline WriteGuard ObjectRoute::WriteKey(std::string_view key) {
 
 inline std::optional<WriteGuard> ObjectRoute::TryWriteKey(
     std::string_view key) {
-    WriteGuard guard(this, FindOrCreateSlot(key), std::try_to_lock);
+    WriteGuard guard(this, EmplaceSlot(key), std::try_to_lock);
     if (!guard.lock_.owns_lock()) return std::nullopt;
     return std::optional<WriteGuard>(std::move(guard).HandOut());
 }

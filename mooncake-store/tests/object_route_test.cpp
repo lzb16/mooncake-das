@@ -127,6 +127,31 @@ TEST(ObjectRouteTest, WriteKeyHoldsAnExistingObject) {
     EXPECT_EQ(route.Read("k1")->generation(), generation);
 }
 
+TEST(ObjectRouteTest, TryWriteKeyOwnsTheKeyAndSkipsABusySlot) {
+    ObjectRoute route;
+    const std::string key(64, 'k');
+    std::string candidate = key;
+    auto guard = route.TryWriteKey(candidate);
+    ASSERT_TRUE(guard);
+    EXPECT_FALSE(guard->has_object());
+    candidate.front() = 'x';
+    EXPECT_EQ(guard->key(), key);
+
+    auto contender = std::async(
+        std::launch::async, [&] { return route.TryWriteKey(key).has_value(); });
+    EXPECT_EQ(contender.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    const auto generation = test::PublishEnvelope(*guard);
+    guard.reset();
+    EXPECT_FALSE(contender.get());
+
+    auto existing = route.TryWriteKey(key);
+    ASSERT_TRUE(existing);
+    ASSERT_TRUE(existing->has_object());
+    EXPECT_EQ(existing->generation(), generation);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 1u);
+}
+
 TEST(ObjectRouteTest, GenerationsAreNeverReused) {
     ObjectRoute route;
     const Generation first = PublishObject(route, "k1");

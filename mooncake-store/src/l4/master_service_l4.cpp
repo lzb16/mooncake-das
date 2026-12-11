@@ -1746,7 +1746,7 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
     const auto register_entry =
         [&](const ImmutableBucketAllocator::RecoveredReplica& entry,
             ReplicaState state, uint64_t state_version) {
-            MetadataAccessorRW key(this, {tenant, entry.key},
+            MetadataAccessorRW key(this, tenant, entry.key,
                                    MetadataAccessorRW::TryCreateKey{});
             if (!key.HoldsKey()) return RegistrationResult::kRetry;
 

@@ -1998,11 +1998,11 @@ class MasterService {
                                     : ns_->objects.Write(ref)) {}
 
         struct TryCreateKey {};
-        MetadataAccessorRW(MasterService* service,
-                           const ObjectIdentity& object_id, TryCreateKey)
+        MetadataAccessorRW(MasterService* service, const TenantId& tenant_id,
+                           std::string_view key, TryCreateKey)
             : service_(service),
-              ns_(&service_->namespaces_.GetOrCreate(object_id.tenant_id)),
-              guard_(ns_->objects.TryWriteKey(object_id.user_key)) {}
+              ns_(&service_->namespaces_.GetOrCreate(tenant_id)),
+              guard_(ns_->objects.TryWriteKey(key)) {}
 
         bool HoldsKey() const { return guard_.has_value(); }
 
