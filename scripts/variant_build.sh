@@ -128,9 +128,28 @@ setup_shca_env() {
         return 0
     fi
 
+    # shca-tools 必须先于 dependencies.sh 安装：dependencies.sh 依据该头文件是否存在
+    # 来决定是否移除 libibverbs-dev / libboost-all-dev（二者与 shca-tools 冲突）。
+    # 因此本函数由 main 流程在 dependencies.sh 之前显式调用，而非在 build_variant 内。
     if [ "${DRY_RUN}" -eq 1 ]; then
-        echo "[dry-run] Would download and install SHCA driver."
+        if [ -z "${RESOURCE_SERVER_URL:-}" ]; then
+            echo "[dry-run] WARNING: RESOURCE_SERVER_URL is not set; a real run will fail." >&2
+            echo "[dry-run]          Set it or install shca-tools manually before running." >&2
+        else
+            echo "[dry-run] Would download and install SHCA driver from ${RESOURCE_SERVER_URL}."
+        fi
         return 0
+    fi
+
+    if [ -z "${RESOURCE_SERVER_URL:-}" ]; then
+        echo "ERROR: RESOURCE_SERVER_URL is not set." >&2
+        echo "       SHCA driver (shca-tools) must be downloaded from the resource server." >&2
+        echo "       Set it explicitly, e.g.:" >&2
+        echo "         export RESOURCE_SERVER_URL=https://your.resource.server" >&2
+        echo "       or install shca-tools manually so that" >&2
+        echo "         /usr/include/infiniband/shca_17b_types.h" >&2
+        echo "       exists before running this script." >&2
+        return 1
     fi
 
     local SETUP_DIR="/tmp/shca_setup"
@@ -138,13 +157,34 @@ setup_shca_env() {
     cd "${SETUP_DIR}"
 
     # 下载执行脚本
-    wget ${RESOURCE_SERVER_URL}/Jenkins/CompileDep/mooncake/mlxtoshca.sh
+    echo "Downloading mlxtoshca.sh..."
+    if ! wget --tries=3 --timeout=30 -O mlxtoshca.sh \
+            "${RESOURCE_SERVER_URL}/Jenkins/CompileDep/mooncake/mlxtoshca.sh"; then
+        echo "ERROR: failed to download mlxtoshca.sh from ${RESOURCE_SERVER_URL}" >&2
+        cd "${REPO_ROOT}"
+        return 1
+    fi
 
     # 下载驱动安装包
-    wget ${RESOURCE_SERVER_URL}/Jenkins/CompileDep/mooncake/shca-tools_2.500.4.B068-Ubuntu22.04_amd64.deb
+    echo "Downloading shca-tools deb..."
+    if ! wget --tries=3 --timeout=30 -O shca-tools.deb \
+            "${RESOURCE_SERVER_URL}/Jenkins/CompileDep/mooncake/shca-tools_2.500.4.B068-Ubuntu22.04_amd64.deb"; then
+        echo "ERROR: failed to download shca-tools from ${RESOURCE_SERVER_URL}" >&2
+        cd "${REPO_ROOT}"
+        return 1
+    fi
 
     # 安装驱动
     bash "${SETUP_DIR}/mlxtoshca.sh"
+
+    cd "${REPO_ROOT}"
+
+    # 验证安装：头文件必须出现，否则后续 dependencies.sh 会错误地装上冲突包
+    if [ ! -f /usr/include/infiniband/shca_17b_types.h ]; then
+        echo "ERROR: SHCA setup ran but /usr/include/infiniband/shca_17b_types.h is still missing." >&2
+        echo "       Install shca-tools manually before re-running this script." >&2
+        return 1
+    fi
 
     # 验证安装
     ibv_devinfo
@@ -182,7 +222,9 @@ build_variant() {
         shca)
             package_basename="mooncake_transfer_engine_shca"
             cmake_args+=(-DUSE_HYGON=ON -DUSE_SHCA=ON -DUSE_FAKE_HIP_RPC=ON -DUSE_HYLINK=OFF)
-            setup_shca_env
+            # NOTE: setup_shca_env is invoked from the main flow *before*
+            # dependencies.sh, because dependencies.sh decides whether to
+            # drop libibverbs-dev/libboost-all-dev based on the SHCA header.
             if [ "${DRY_RUN}" -eq 0 ]; then
                 patch_pyproject \
                     "mooncake-transfer-engine-shca" \
@@ -251,6 +293,14 @@ trap restore_pyproject EXIT
 
 run_cmd rm -rf "${FINAL_DIST_DIR}"
 run_cmd mkdir -p "${FINAL_DIST_DIR}"
+
+# SHCA driver must be installed *before* dependencies.sh: dependencies.sh uses
+# /usr/include/infiniband/shca_17b_types.h to decide whether to remove the
+# conflicting libibverbs-dev / libboost-all-dev (docs require "Install
+# shca-tools before dependencies.sh"). Run it only for the shca variant.
+if [ "${BUILD_VARIANT}" = "shca" ]; then
+    setup_shca_env
+fi
 
 if [ "${RUN_DEPS}" -eq 1 ]; then
     run_cmd bash "${REPO_ROOT}/dependencies.sh" -y

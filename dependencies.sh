@@ -200,6 +200,7 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
                      libjemalloc-dev \
                      libmsgpack-dev \
                      libzmq3-dev \
+                     liblz4-dev \
                      libzstd-dev \
                      libasio-dev \
                      libxxhash-dev \
@@ -252,6 +253,7 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
                      jemalloc-devel \
                      msgpack-devel \
                      zeromq-devel \
+                     lz4-devel \
                      libzstd-devel \
                      pkgconf-pkg-config \
                      elfutils-libelf-devel \
@@ -292,6 +294,7 @@ elif [ "$OS" = "kylin" ]; then
                      liburing-devel \
                      jemalloc-devel \
                      msgpack-devel \
+                     lz4-devel \
                      libzstd-devel \
                      pkgconf-pkg-config \
                      elfutils-libelf-devel \
