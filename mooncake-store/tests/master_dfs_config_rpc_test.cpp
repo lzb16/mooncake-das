@@ -145,6 +145,62 @@ TEST_F(DfsConfigRpcTest, ReturnsMasterEnvironmentThroughRpc) {
     EXPECT_TRUE(config.single_tenant);
 }
 
+TEST_F(DfsConfigRpcTest,
+       BatchV2KeepsPerKeyGenerationFencingAndImmediateRevoke) {
+    Set("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "false");
+    testing::InProcMaster server;
+    ASSERT_TRUE(server.Start(InProcMasterConfigBuilder().build()));
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect(server.master_address()), ErrorCode::OK);
+    ASSERT_TRUE(client.Ping());
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.dfs_replica_num = 1;
+    const std::vector<std::string> keys{"batch_good", "batch_stale",
+                                        "batch_revoke"};
+    auto starts = client.BatchPutStart(keys, {{64}, {64}, {64}}, config);
+    ASSERT_EQ(starts.size(), keys.size());
+    std::vector<DistributedFSDescriptor> descriptors;
+    for (const auto& start : starts) {
+        ASSERT_TRUE(start);
+        ASSERT_EQ(start->size(), 1u);
+        ASSERT_TRUE(start->front().is_dfs_replica());
+        descriptors.push_back(start->front().get_dfs_descriptor());
+    }
+    const auto epoch = descriptors.front().MasterEpoch();
+    auto ended = client.BatchPutEndV2(
+        {{keys[0], std::nullopt, descriptors[0].AllocationGeneration()},
+         {keys[1], std::nullopt, descriptors[1].AllocationGeneration() + 1}},
+        ReplicaType::DFS, epoch);
+    ASSERT_EQ(ended.size(), 2u);
+    EXPECT_TRUE(ended[0]);
+    ASSERT_FALSE(ended[1]);
+    EXPECT_EQ(ended[1].error(), ErrorCode::INVALID_WRITE);
+    auto revoked = client.BatchPutRevokeV2(
+        {{keys[2], descriptors[2].AllocationGeneration()},
+         {keys[2], descriptors[2].AllocationGeneration()},
+         {keys[1], descriptors[1].AllocationGeneration() + 1}},
+        ReplicaType::DFS, epoch);
+    ASSERT_EQ(revoked.size(), 3u);
+    EXPECT_TRUE(revoked[0]);
+    EXPECT_FALSE(revoked[1]);
+    EXPECT_FALSE(revoked[2]);
+    auto missing = client.ExistKey(keys[2]);
+    ASSERT_TRUE(missing);
+    EXPECT_FALSE(*missing);
+    auto retried = client.BatchPutEndV2(
+        {{keys[1], std::nullopt, descriptors[1].AllocationGeneration()},
+         {keys[0], std::nullopt, descriptors[0].AllocationGeneration()}},
+        ReplicaType::DFS, epoch);
+    ASSERT_EQ(retried.size(), 2u);
+    EXPECT_TRUE(retried[0]);
+    EXPECT_TRUE(retried[1]);
+    auto replicas = client.BatchGetReplicaList({keys[0], keys[1]});
+    ASSERT_EQ(replicas.size(), 2u);
+    EXPECT_TRUE(replicas[0]);
+    EXPECT_TRUE(replicas[1]);
+}
+
 TEST_F(DfsConfigRpcTest, DisabledAndUnreadyRemainDistinct) {
     Set("MOONCAKE_ENABLE_DFS", "false");
     testing::InProcMaster disabled;
