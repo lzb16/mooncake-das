@@ -1289,6 +1289,29 @@ TEST(ImmutableBucketAllocatorTest, SkippedRecoveryKeyWaitsForDurableDiscard) {
     EXPECT_EQ(recovered.front().key, "retained");
 }
 
+TEST(ImmutableBucketAllocatorTest, RecoveredReplicaVersionPredatesHandoff) {
+    TempDir tmp("bucket_recovery_version");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    ImmutableBucketAllocator allocator;
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+    ASSERT_TRUE(allocator.PrepareRecovery(std::atomic<bool>{false}));
+
+    auto pending = allocator.PrepareInvalidation(0);
+    ASSERT_EQ(pending.bucket_id(), 0);
+    std::optional<uint64_t> published_version;
+    const auto recovered = allocator.TakeRecoveredReplicas(&published_version);
+    ASSERT_EQ(recovered.size(), 1u);
+    ASSERT_TRUE(published_version);
+    EXPECT_FALSE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(*published_version));
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              ImmutableBucketAllocator::RecoveredReplicaState::kFrozen);
+    EXPECT_TRUE(allocator.TakeRecoveredReplicas(&published_version).empty());
+    EXPECT_FALSE(published_version);
+}
+
 TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
     TempDir tmp("bucket_freed_recovered_extent");
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
@@ -1296,7 +1319,8 @@ TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
     ImmutableBucketAllocator allocator;
     ASSERT_TRUE(
         allocator.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
-    auto recovered = allocator.TakeRecoveredReplicas();
+    std::optional<uint64_t> published_version;
+    auto recovered = allocator.TakeRecoveredReplicas(&published_version);
     ASSERT_EQ(recovered.size(), 1u);
     using State = ImmutableBucketAllocator::RecoveredReplicaState;
     ASSERT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
@@ -1306,6 +1330,7 @@ TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
     std::array<State, 2> states{};
     const auto committed_version =
         allocator.GetRecoveredReplicaStates(candidates, states);
+    ASSERT_EQ(published_version, committed_version);
     EXPECT_TRUE(
         allocator.IsRecoveredReplicaStateVersionCurrent(committed_version));
     EXPECT_EQ(states.front(), State::kCommitted);

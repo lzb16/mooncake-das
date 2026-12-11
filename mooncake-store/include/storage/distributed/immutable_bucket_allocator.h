@@ -308,7 +308,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::string key;
         DistributedFSDescriptor descriptor;
     };
-    std::vector<RecoveredReplica> TakeRecoveredReplicas();
+    // When available, return the version at which all candidates matched
+    // committed entries in the published index.
+    std::vector<RecoveredReplica> TakeRecoveredReplicas(
+        std::optional<uint64_t>* state_version = nullptr);
     std::optional<std::chrono::steady_clock::time_point> RecoveryMergedAt()
         const;
     // A frozen bucket must wait for its eviction decision before registration.
@@ -848,6 +851,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     std::optional<RecoveryFiles> recovery_files_;
     std::vector<RecoveredReplica> recovered_replicas_;
+    std::optional<uint64_t> recovered_replicas_state_version_;
     std::optional<std::chrono::steady_clock::time_point> recovery_merged_at_;
     // The on-disk retirement list keeps these IDs out of future recovery.
     // Only IDs whose physical files still need cleanup consume capacity.

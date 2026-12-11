@@ -1342,6 +1342,7 @@ struct MasterService::DfsBucketRecovery {
     const size_t registration_threads;
     std::optional<DistributedStorageConfig> retry_config;
     std::vector<ImmutableBucketAllocator::RecoveredReplica> candidates;
+    std::optional<uint64_t> candidate_state_version;
     std::vector<size_t> completed_in_batch;
     size_t processed = 0;
     size_t restored = 0;
@@ -1434,6 +1435,8 @@ void MasterService::StartDfsBucketRecovery(
             allocator, started_at, deadline, config, reinitialize);
         if (resuming) {
             next->candidates = std::move(dfs_bucket_recovery_->candidates);
+            next->candidate_state_version =
+                dfs_bucket_recovery_->candidate_state_version;
             next->completed_in_batch =
                 std::move(dfs_bucket_recovery_->completed_in_batch);
             next->processed = dfs_bucket_recovery_->processed;
@@ -1624,18 +1627,22 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
     auto& allocator = *recovery.allocator;
     auto& candidates = recovery.candidates;
     if (candidates.empty()) {
-        candidates = allocator.TakeRecoveredReplicas();
+        candidates =
+            allocator.TakeRecoveredReplicas(&recovery.candidate_state_version);
     }
+    const auto candidate_state_version = recovery.candidate_state_version;
     auto& metrics = MasterMetricManager::instance();
     metrics.set_dfs_bucket_recovery_progress(recovery.processed,
                                              candidates.size());
-    struct RegistrationSamples {
-        size_t groups = 0;
+    struct RegistrationStats {
+        size_t cached_state_groups = 0;
+        size_t locked_state_groups = 0;
+        size_t sampled_groups = 0;
         Clock::duration allocator_lock_wait{};
         Clock::duration allocator_check{};
         Clock::duration master_write{};
     };
-    RegistrationSamples registration_samples;
+    RegistrationStats registration_stats;
     const auto log_summary = [&](size_t workers, size_t skipped) {
         const auto merged_at = allocator.RecoveryMergedAt();
         const auto finished = Clock::now();
@@ -1650,20 +1657,25 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
             timing << ", merge_to_registration_ms=" << elapsed_ms(*merged_at);
         }
         timing << ", total_recovery_ms=" << elapsed_ms(recovery.started_at);
-        timing << ", registration_sampled_groups="
-               << registration_samples.groups;
-        if (registration_samples.groups != 0) {
+        timing << ", registration_cached_state_groups="
+               << registration_stats.cached_state_groups
+               << ", registration_locked_state_groups="
+               << registration_stats.locked_state_groups
+               << ", registration_sampled_groups="
+               << registration_stats.sampled_groups;
+        if (registration_stats.sampled_groups != 0) {
+            // Cached groups contribute zero to the allocator timings.
             const auto average_us = [&](Clock::duration duration) {
                 return std::chrono::duration<double, std::micro>(duration)
                            .count() /
-                       static_cast<double>(registration_samples.groups);
+                       static_cast<double>(registration_stats.sampled_groups);
             };
             timing << ", registration_avg_allocator_lock_wait_us="
-                   << average_us(registration_samples.allocator_lock_wait)
+                   << average_us(registration_stats.allocator_lock_wait)
                    << ", registration_avg_allocator_check_us="
-                   << average_us(registration_samples.allocator_check)
+                   << average_us(registration_stats.allocator_check)
                    << ", registration_avg_master_write_us="
-                   << average_us(registration_samples.master_write);
+                   << average_us(registration_stats.master_write);
         }
         LOG(INFO) << "DFS metadata recovery, candidates=" << candidates.size()
                   << ", workers=" << workers
@@ -1783,7 +1795,7 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
             return RegistrationResult::kRestored;
         };
 
-    std::vector<RegistrationSamples> worker_samples(workers);
+    std::vector<RegistrationStats> worker_stats(workers);
     ThreadPool pool(workers);
     for (size_t worker = 0; worker < workers; ++worker) {
         pool.enqueue([&, worker] {
@@ -1791,7 +1803,7 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
             size_t stale = 0;
             // Stagger samples across workers and across positions in a batch.
             size_t groups_seen = worker;
-            RegistrationSamples samples;
+            RegistrationStats stats;
             std::array<ReplicaState, kKeysPerSharedLock> group_states{};
             try {
                 while (can_start_registration()) {
@@ -1826,19 +1838,43 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                 const size_t group_size = limit - group_start;
                                 const bool sample =
                                     ++groups_seen % kSampleInterval == 0;
-                                Clock::time_point allocator_lock_acquired_at;
-                                const auto allocator_check_started =
-                                    sample ? Clock::now() : Clock::time_point{};
-                                const auto state_version =
-                                    allocator.GetRecoveredReplicaStates(
+                                // The allocator publishes this version with the
+                                // committed entries. register_entry checks it
+                                // again under the key lock.
+                                const bool use_cached_states =
+                                    candidate_state_version &&
+                                    allocator
+                                        .IsRecoveredReplicaStateVersionCurrent(
+                                            *candidate_state_version);
+                                uint64_t state_version;
+                                if (use_cached_states) {
+                                    state_version = *candidate_state_version;
+                                    ++stats.cached_state_groups;
+                                } else {
+                                    const auto group =
                                         std::span(candidates)
-                                            .subspan(group_start, group_size),
-                                        std::span(group_states)
-                                            .first(group_size),
-                                        sample ? &allocator_lock_acquired_at
-                                               : nullptr);
-                                const auto allocator_check_finished =
-                                    sample ? Clock::now() : Clock::time_point{};
+                                            .subspan(group_start, group_size);
+                                    const auto states = std::span(group_states)
+                                                            .first(group_size);
+                                    Clock::time_point lock_acquired_at;
+                                    const auto check_started =
+                                        sample ? Clock::now()
+                                               : Clock::time_point{};
+                                    state_version =
+                                        allocator.GetRecoveredReplicaStates(
+                                            group, states,
+                                            sample ? &lock_acquired_at
+                                                   : nullptr);
+                                    ++stats.locked_state_groups;
+                                    if (sample) {
+                                        const auto check_finished =
+                                            Clock::now();
+                                        stats.allocator_lock_wait +=
+                                            lock_acquired_at - check_started;
+                                        stats.allocator_check +=
+                                            check_finished - lock_acquired_at;
+                                    }
+                                }
                                 if (group_hook) {
                                     group_hook(recovery.deadline,
                                                candidates[i].key);
@@ -1848,10 +1884,12 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                 for (; i < limit && can_register() &&
                                        !ShouldYieldDfsRegistration();
                                      ++i) {
+                                    const auto state =
+                                        use_cached_states
+                                            ? ReplicaState::kCommitted
+                                            : group_states[i - group_start];
                                     const auto result = register_entry(
-                                        candidates[i],
-                                        group_states[i - group_start],
-                                        state_version);
+                                        candidates[i], state, state_version);
                                     if (result == RegistrationResult::kRetry)
                                         continue;
                                     // Keep completed entries at the front so
@@ -1871,14 +1909,8 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                                              RegistrationResult::kDiscarded;
                                 }
                                 if (sample) {
-                                    ++samples.groups;
-                                    samples.allocator_lock_wait +=
-                                        allocator_lock_acquired_at -
-                                        allocator_check_started;
-                                    samples.allocator_check +=
-                                        allocator_check_finished -
-                                        allocator_lock_acquired_at;
-                                    samples.master_write +=
+                                    ++stats.sampled_groups;
+                                    stats.master_write +=
                                         Clock::now() - master_write_started;
                                 }
                             }
@@ -1916,18 +1948,20 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
                 failed.store(true);
                 LOG(ERROR) << "DFS recovery registration worker failed";
             }
-            worker_samples[worker] = samples;
+            worker_stats[worker] = stats;
             restored.fetch_add(installed, std::memory_order_relaxed);
             discarded.fetch_add(stale, std::memory_order_relaxed);
         });
     }
     // No per-key publication can still be in flight when the gate opens.
     pool.stop();
-    for (const auto& samples : worker_samples) {
-        registration_samples.groups += samples.groups;
-        registration_samples.allocator_lock_wait += samples.allocator_lock_wait;
-        registration_samples.allocator_check += samples.allocator_check;
-        registration_samples.master_write += samples.master_write;
+    for (const auto& stats : worker_stats) {
+        registration_stats.cached_state_groups += stats.cached_state_groups;
+        registration_stats.locked_state_groups += stats.locked_state_groups;
+        registration_stats.sampled_groups += stats.sampled_groups;
+        registration_stats.allocator_lock_wait += stats.allocator_lock_wait;
+        registration_stats.allocator_check += stats.allocator_check;
+        registration_stats.master_write += stats.master_write;
     }
     recovery.processed =
         std::accumulate(recovery.completed_in_batch.begin(),
@@ -1962,6 +1996,7 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
     log_summary(workers, skipped);
     recovery.candidates =
         std::vector<ImmutableBucketAllocator::RecoveredReplica>{};
+    recovery.candidate_state_version.reset();
     recovery.completed_in_batch = std::vector<size_t>{};
     return true;
 }

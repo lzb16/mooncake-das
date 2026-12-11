@@ -381,6 +381,7 @@ void ImmutableBucketAllocator::DiscardUnpublishedRecovery() {
     std::lock_guard<std::mutex> lock(mutex_);
     InvalidateRecoveredReplicaStatesLocked();
     decltype(recovered_replicas_){}.swap(recovered_replicas_);
+    recovered_replicas_state_version_.reset();
     recovery_merged_at_.reset();
     recovery_isolated_bucket_ids_.clear();
     pending_retired_bucket_ids_.clear();
@@ -621,6 +622,7 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         low_utilization_buckets_.clear();
         decltype(low_utilization_index_){}.swap(low_utilization_index_);
         decltype(recovered_replicas_){}.swap(recovered_replicas_);
+        recovered_replicas_state_version_.reset();
         recovery_isolated_bucket_ids_.clear();
         pending_retired_bucket_ids_.clear();
         {
@@ -2672,8 +2674,12 @@ std::optional<int64_t> ImmutableBucketAllocator::GetBucketIdForKey(
 }
 
 std::vector<ImmutableBucketAllocator::RecoveredReplica>
-ImmutableBucketAllocator::TakeRecoveredReplicas() {
+ImmutableBucketAllocator::TakeRecoveredReplicas(
+    std::optional<uint64_t>* state_version) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto published_version =
+        std::exchange(recovered_replicas_state_version_, std::nullopt);
+    if (state_version) *state_version = published_version;
     return std::move(recovered_replicas_);
 }
 
@@ -4319,6 +4325,11 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     {
         std::lock_guard lock(mutex_);
         key_index_.swap(index);
+        if (!fallback && !recovered_replicas_.empty()) {
+            recovered_replicas_state_version_ =
+                recovered_replica_state_version_.load(
+                    std::memory_order_relaxed);
+        }
         PublishBucketIdSnapshotLocked();
         merged_at = Clock::now();
         recovery_merged_at_ = merged_at;
