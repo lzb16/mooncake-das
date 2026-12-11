@@ -1643,6 +1643,8 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
         Clock::duration master_write{};
     };
     RegistrationStats registration_stats;
+    Clock::duration reserve_time{};
+    size_t reserved_stripes = 0;
     const auto log_summary = [&](size_t workers, size_t skipped) {
         const auto merged_at = allocator.RecoveryMergedAt();
         const auto finished = Clock::now();
@@ -1657,6 +1659,11 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
             timing << ", merge_to_registration_ms=" << elapsed_ms(*merged_at);
         }
         timing << ", total_recovery_ms=" << elapsed_ms(recovery.started_at);
+        timing << ", registration_reserve_ms="
+               << std::chrono::duration_cast<std::chrono::milliseconds>(
+                      reserve_time)
+                      .count()
+               << ", registration_reserved_stripes=" << reserved_stripes;
         timing << ", registration_cached_state_groups="
                << registration_stats.cached_state_groups
                << ", registration_locked_state_groups="
@@ -1717,6 +1724,13 @@ bool MasterService::RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
         return can_register() &&
                std::chrono::steady_clock::now() < recovery.deadline;
     };
+    if (can_start_registration()) {
+        const auto reserve_started = Clock::now();
+        reserved_stripes =
+            namespaces_.GetOrCreate(tenant).objects.ReserveForRecovery(
+                candidates.size() - recovery.processed, can_start_registration);
+        reserve_time = Clock::now() - reserve_started;
+    }
     const auto open_read_only_after_deadline = [&] {
         if (dfs_recovery_phase_.load(std::memory_order_acquire) !=
                 DfsRecoveryPhase::kRegistering ||

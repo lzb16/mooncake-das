@@ -39,6 +39,7 @@
 // The owner keeps them in step with each write through the RouteObserver, so
 // they describe the key as of the last write guard released on it.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -47,6 +48,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -480,6 +482,41 @@ class ObjectRoute {
     // For recovery, where most slots are absent. Find or insert the slot
     // under one stripe lock, then try to take the key lock.
     [[nodiscard]] std::optional<WriteGuard> TryWriteKey(std::string_view key);
+
+    // Preallocate map buckets for the expected new objects. Busy stripes can
+    // grow normally, and existing capacity is kept on repeated attempts.
+    template <typename CanContinue>
+    [[nodiscard]] size_t ReserveForRecovery(size_t additional_objects,
+                                            const CanContinue& can_continue) {
+        AssertNotInCursor();
+        const size_t average = additional_objects / kStripeCount;
+        if (average == 0) return 0;
+        // Hashing spreads the keys across stripes. Allow 5% for uneven counts.
+        const size_t extra_per_stripe = average + average / 20;
+        size_t reserved_stripes = 0;
+        for (auto& stripe : stripes_) {
+            if (!can_continue()) break;
+            std::unique_lock lock(stripe.lock, std::try_to_lock);
+            if (!lock.owns_lock()) continue;
+
+            auto& slots = stripe.slots;
+            const size_t target =
+                slots.size() +
+                std::min(extra_per_stripe, slots.max_size() - slots.size());
+            const double capacity = static_cast<double>(slots.bucket_count()) *
+                                    slots.max_load_factor();
+            if (static_cast<double>(target) <= capacity) continue;
+            try {
+                slots.reserve(target);
+            } catch (const std::bad_alloc&) {
+                LOG(WARNING) << "DFS recovery object table reserve failed, "
+                             << "reserved_stripes=" << reserved_stripes;
+                break;
+            }
+            ++reserved_stripes;
+        }
+        return reserved_stripes;
+    }
 
     // Whether `key` holds an object right now. It takes the key's lock, so a
     // caller already holding that key must not ask.
