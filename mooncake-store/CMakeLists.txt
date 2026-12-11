@@ -45,54 +45,65 @@ if (STORE_USE_K8S_LEASE)
     set(K8S_LEASE_WRAPPER_LIB ${CMAKE_CURRENT_BINARY_DIR}/../mooncake-common/k8s-lease/libk8s_lease_wrapper.so)
 endif()
 
-# Optional rocksdb-backed metadata cache (PoC). When enabled, the prebuilt
-# rocksdb from the 3fs checkout is used as a plain imported static library
-# (its exported RocksDBConfig.cmake pulls in many optional dependencies that
-# are not all present here, so we import the lib + headers directly).
+# Optional rocksdb-backed metadata cache (PoC). When enabled, rocksdb is built
+# from the bundled source submodule at extern/rocksdb (mirroring how 3fs builds
+# it: add_subdirectory + ROCKSDB_NAMESPACE=rocksdb_internal + io_uring/compression
+# enabled), instead of importing a prebuilt archive from an external checkout.
+# This removes the hard dependency on a sibling 3fs directory and its build tree.
 option(STORE_USE_ROCKSDB "Enable rocksdb-backed metadata cache" OFF)
 if (STORE_USE_ROCKSDB)
-    set(_3FS_ROCKSDB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../3fs")
-    set(_3FS_ROCKSDB_INCLUDE "${_3FS_ROCKSDB_DIR}/third_party/rocksdb/include")
-    set(_3FS_ROCKSDB_LIB "${_3FS_ROCKSDB_DIR}/build/third_party/rocksdb/librocksdb.a")
-    if (EXISTS "${_3FS_ROCKSDB_INCLUDE}/rocksdb/db.h" AND EXISTS "${_3FS_ROCKSDB_LIB}")
-        if (NOT TARGET RocksDB::rocksdb)
-            add_library(RocksDB::rocksdb STATIC IMPORTED)
-            set_target_properties(RocksDB::rocksdb PROPERTIES
-                IMPORTED_LOCATION "${_3FS_ROCKSDB_LIB}"
-                INTERFACE_INCLUDE_DIRECTORIES "${_3FS_ROCKSDB_INCLUDE}"
-                # 3fs builds rocksdb with ROCKSDB_NAMESPACE=rocksdb_internal, so
-                # consumers must compile with the same define or the headers'
-                # `namespace ROCKSDB_NAMESPACE {` resolves to a different name
-                # than the symbols in the archive.
-                INTERFACE_COMPILE_DEFINITIONS "ROCKSDB_NAMESPACE=rocksdb_internal")
-            # rocksdb static link needs these system libs (present on the image).
-            find_library(GFLAGS_LIB gflags REQUIRED)
-            find_library(LZ4_LIB lz4 REQUIRED)
-            find_library(ZSTD_LIB zstd REQUIRED)
-            find_library(SNAPPY_LIB snappy REQUIRED)
-            find_library(Z_LIB z REQUIRED)
-            find_library(BZ2_LIB bz2 REQUIRED)
-            find_library(JEMALLOC_LIB jemalloc PIC)
-            # 3fs builds rocksdb with ROCKSDB_IOURING_PRESENT, so the archive
-            # references io_uring_* symbols from liburing; link it.
-            find_library(URING_LIB uring)
-            set(_ROCKSDB_LINK_LIBS
-                ${GFLAGS_LIB} ${LZ4_LIB} ${ZSTD_LIB} ${SNAPPY_LIB} ${Z_LIB} ${BZ2_LIB})
-            if (JEMALLOC_LIB)
-                list(APPEND _ROCKSDB_LINK_LIBS ${JEMALLOC_LIB})
-            endif()
-            if (URING_LIB)
-                list(APPEND _ROCKSDB_LINK_LIBS ${URING_LIB})
-            endif()
-            set_target_properties(RocksDB::rocksdb PROPERTIES
-                INTERFACE_LINK_LIBRARIES "${_ROCKSDB_LINK_LIBS}")
-        endif()
-        message(STATUS "rocksdb metadata cache: enabled (3fs prebuilt static lib)")
-        set(MOONCAKE_ROCKSDB_TARGET RocksDB::rocksdb)
+    set(MOONCAKE_ROCKSDB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../extern/rocksdb")
+    if (EXISTS "${MOONCAKE_ROCKSDB_SOURCE_DIR}/CMakeLists.txt")
+        # Make option() honor the normal variables set below (3fs does the same
+        # via CMAKE_POLICY_DEFAULT_CMP0077). Without this, rocksdb's option()
+        # calls clear our WITH_*=OFF normal variables and fall back to their ON
+        # defaults (WITH_TOOLS, WITH_BENCHMARK_TOOLS, WITH_ALL_TESTS,
+        # ROCKSDB_BUILD_SHARED), needlessly building tools/tests/shared lib.
+        set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+        # Build options mirror 3fs/CMakeLists.txt (add_subdirectory(third_party/rocksdb)):
+        #   WITH_LZ4 ON / WITH_ZSTD ON / USE_RTTI ON
+        #   WITH_TESTS OFF / WITH_BENCHMARK_TOOLS OFF / WITH_TOOLS OFF / WITH_ALL_TESTS OFF
+        # plus a few extra OFF switches (core tools / examples / benchmark / shared lib)
+        # to keep the build lean -- mooncake only needs the static library.
+        set(WITH_LZ4 ON)
+        set(WITH_ZSTD ON)
+        set(USE_RTTI ON)
+        set(WITH_TESTS OFF)
+        set(WITH_BENCHMARK_TOOLS OFF)
+        set(WITH_TOOLS OFF)
+        set(WITH_CORE_TOOLS OFF)
+        set(WITH_ALL_TESTS OFF)
+        set(WITH_EXAMPLES OFF)
+        set(WITH_BENCHMARK OFF)
+        set(ROCKSDB_BUILD_SHARED OFF)
+        # Don't let rocksdb's own FAIL_ON_WARNINGS add -Werror to its sources:
+        # this pinned v7.1 predates newer GCC warnings (e.g. -Wredundant-move)
+        # that would fail the build. 3fs avoids this via its compiler/flag set;
+        # here we just disable -Werror for the third-party subtree.
+        set(FAIL_ON_WARNINGS OFF)
+
+        add_subdirectory("${MOONCAKE_ROCKSDB_SOURCE_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/extern/rocksdb"
+                         EXCLUDE_FROM_ALL)
+
+        # 3fs injects ROCKSDB_NAMESPACE=rocksdb_internal globally at the top level.
+        # Here it is scoped to the rocksdb target (PUBLIC) so that both the rocksdb
+        # sources and every consumer that links it compile with the same namespace,
+        # without leaking the define to unrelated store targets.
+        target_compile_definitions(rocksdb PUBLIC ROCKSDB_NAMESPACE=rocksdb_internal)
+        # rocksdb's CMake doesn't expose its headers via target_include_directories
+        # (3fs adds them on each consumer instead). Surface them PUBLIC on the target
+        # so consumers like rocksdb_metadata_backing.cpp get them automatically.
+        target_include_directories(rocksdb PUBLIC
+            $<BUILD_INTERFACE:${MOONCAKE_ROCKSDB_SOURCE_DIR}/include>)
+
+        message(STATUS "rocksdb metadata cache: enabled (source build from extern/rocksdb)")
+        set(MOONCAKE_ROCKSDB_TARGET rocksdb)
     else()
-        message(WARNING "STORE_USE_ROCKSDB requested but 3fs prebuilt rocksdb "
-                        "not found at ${_3FS_ROCKSDB_DIR}; metadata cache will "
-                        "use NullMetadataBackingStore")
+        message(WARNING "STORE_USE_ROCKSDB requested but rocksdb source submodule "
+                        "not found at ${MOONCAKE_ROCKSDB_SOURCE_DIR}; run "
+                        "`git submodule update --init extern/rocksdb`. Metadata cache "
+                        "will use NullMetadataBackingStore.")
         set(STORE_USE_ROCKSDB OFF)
     endif()
 endif()
