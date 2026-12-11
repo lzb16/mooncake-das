@@ -63,8 +63,8 @@
 
 namespace mooncake {
 
-// Atomically publishes a borrowed allocator pointer. Its unique_ptr owner is
-// kept stable for the lifetime of MasterService.
+// Atomically publishes a borrowed allocator pointer. Active and retired
+// owners keep the pointer valid through the lifetime of MasterService.
 template <typename T>
 class AtomicBorrowedPtr {
    public:
@@ -816,7 +816,7 @@ class MasterService {
     /**
      * @brief Remove all objects and their replicas across all tenants.
      * @param force If true, skip lease and replication task checks.
-     * @return return the number of objects removed
+     * @return Number of objects removed, or a negative ErrorCode.
      */
     long RemoveAll(bool force = false);
 
@@ -824,7 +824,7 @@ class MasterService {
      * @brief Remove all objects and their replicas for a single tenant.
      * @param tenant_id The tenant whose objects should be removed.
      * @param force If true, skip lease and replication task checks.
-     * @return return the number of objects removed
+     * @return Number of objects removed, or a negative ErrorCode.
      */
     long RemoveAll(const TenantId& tenant_id, bool force = false);
 
@@ -1279,6 +1279,8 @@ class MasterService {
     // Tolerant legacy snapshot restore (#3760), one phase per method so each
     // stays single-purpose.
     struct LegacyRestoreContext;
+    bool ShouldDiscardStandbyDfsReplica(
+        const DistributedFSDescriptor& descriptor) const;
     void NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
                                     const StandbyObjectEntry& entry,
                                     const char* reason);
@@ -1749,12 +1751,35 @@ class MasterService {
         kRetryableFailure,
         kPermanentFailure,
     };
-    // Rebuilds allocator state from bucket metadata and, when
-    // `rebuild_metadata` is true, re-registers the recovered DFS replicas as
-    // COMPLETE so a restarted master can serve them. Recovery always runs,
-    // including retry initialization and snapshot mode, because allocator
-    // state is required before allocation, free, or eviction can proceed.
-    void RestoreRecoveredDfsReplicas(bool rebuild_metadata);
+    // DFS access depends on allocator preparation and, on non-HA startup,
+    // registration of recovered bucket replicas.
+    enum class DfsRecoveryPhase : uint8_t {
+        kInactive,
+        kPreparing,
+        kRegistering,
+        kComplete,
+        kReadOnly,
+        kUnavailable,
+    };
+    struct DfsBucketRecovery;
+    void SetDfsBucketRecoveryPhase(DfsRecoveryPhase phase);
+    void RecordDfsBucketRecoveryOutcome(ErrorCode error);
+    void StartDfsBucketRecovery(
+        std::shared_ptr<ImmutableBucketAllocator> allocator,
+        bool rebuild_metadata, const DistributedStorageConfig& config,
+        bool reinitialize = false);
+    bool StopDfsBucketRecovery();
+    void RunDfsBucketRecovery(
+        const std::shared_ptr<DfsBucketRecovery>& recovery,
+        std::stop_token stop, bool rebuild_metadata);
+    bool RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
+                                      std::stop_token stop);
+    bool DfsBucketMetadataRecoveryPending() const;
+    bool DfsRecoveryDiscardPending(const std::string& key) const;
+    bool DfsRecoveryDiscardsPending() const;
+    uint8_t DfsAccessMask() const;
+    bool DfsReadAllowed() const { return (DfsAccessMask() & 1) != 0; }
+    bool DfsWriteAllowed() const { return (DfsAccessMask() & 2) != 0; }
     bool PrepareDfsRootForInitialization(
         const DistributedStorageConfig& dfs_config);
     bool ValidateDfsRootFilesystem(const std::string& root,
@@ -1971,6 +1996,15 @@ class MasterService {
               ns_(service_->namespaces_.Lookup(tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
+
+        struct TryCreateKey {};
+        MetadataAccessorRW(MasterService* service, const TenantId& tenant_id,
+                           std::string_view key, TryCreateKey)
+            : service_(service),
+              ns_(&service_->namespaces_.GetOrCreate(tenant_id)),
+              guard_(ns_->objects.TryWriteKey(key)) {}
+
+        bool HoldsKey() const { return guard_.has_value(); }
 
         MetadataAccessorRW(const MetadataAccessorRW&) = delete;
         MetadataAccessorRW& operator=(const MetadataAccessorRW&) = delete;
@@ -2354,13 +2388,13 @@ class MasterService {
     // Chosen by configuration at startup: ShardAllocator (SHARD, the
     // default) or ImmutableBucketAllocator (BUCKET). The master only ever talks
     // to it through DfsAllocatorInterface.
-    std::unique_ptr<DfsAllocatorInterface> dfs_allocator_owner_;
+    std::shared_ptr<DfsAllocatorInterface> dfs_allocator_owner_;
     // Allocators replaced after a DFS root generation change remain alive
     // until service shutdown. Some maintenance paths borrow allocator pointers
     // without master_state_mutex_; retirement makes the old object inert, while
     // retaining ownership prevents those already-running paths from observing
     // a dangling pointer.
-    std::vector<std::unique_ptr<DfsAllocatorInterface>> retired_dfs_allocators_;
+    std::vector<std::shared_ptr<DfsAllocatorInterface>> retired_dfs_allocators_;
     AtomicBorrowedPtr<DfsAllocatorInterface> dfs_allocator_;
     // Non-owning downcast of dfs_allocator_, set only in BUCKET mode. Used for
     // the bucket-specific lifecycle calls (MarkCommitted, two-phase eviction,
@@ -2437,7 +2471,45 @@ class MasterService {
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
 
+    class MasterStateWriterWait {
+       public:
+        explicit MasterStateWriterWait(std::atomic<size_t>& waiting)
+            : waiting_(waiting) {
+            waiting_.fetch_add(1);
+        }
+        ~MasterStateWriterWait() { waiting_.fetch_sub(1); }
+
+        MasterStateWriterWait(const MasterStateWriterWait&) = delete;
+        MasterStateWriterWait& operator=(const MasterStateWriterWait&) = delete;
+
+       private:
+        std::atomic<size_t>& waiting_;
+    };
+
+    class RemountStateWait {
+       public:
+        explicit RemountStateWait(MasterService& service);
+        ~RemountStateWait();
+        RemountStateWait(const RemountStateWait&) = delete;
+        RemountStateWait& operator=(const RemountStateWait&) = delete;
+
+       private:
+        MasterService& service_;
+    };
+
+    std::unique_lock<std::shared_mutex> LockMasterStateExclusively();
+    std::shared_lock<std::shared_mutex> LockMasterStateForObjectRequest() const;
+    std::shared_lock<std::shared_mutex> TryLockMasterStateForRead() const;
+    bool HasWaitingMasterStateWriter() const;
+    bool ShouldYieldDfsRegistration() const;
+
     mutable std::shared_mutex master_state_mutex_;
+    std::atomic<size_t> master_state_waiting_writers_{0};
+    std::atomic<size_t> master_state_waiting_remounts_{0};
+    mutable std::mutex remount_priority_mutex_;
+    mutable std::condition_variable remount_priority_cv_;
+    std::atomic<std::chrono::steady_clock::time_point>
+        remount_priority_until_{};
 
     // Unmount and offboarding take this shared before master_state_mutex_
     // and hold it through UNMOUNT submission. Offboarding also holds it
@@ -2924,6 +2996,22 @@ class MasterService {
     };
 
     DfsEvictionWorkerPool dfs_eviction_worker_pool_;
+
+    // The preparation thread owns an allocator and its context. Only this
+    // coordinator and its joined registration workers can access the Master.
+    std::mutex dfs_recovery_lifecycle_mutex_;
+    std::mutex dfs_recovery_publish_mutex_;
+    std::atomic<DfsRecoveryPhase> dfs_recovery_phase_{
+        DfsRecoveryPhase::kInactive};
+    std::atomic<bool> dfs_recovery_rebuild_metadata_{false};
+    std::atomic<size_t> dfs_recovery_consecutive_failures_{0};
+    // Owned by the DFS root guard thread.
+    std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};
+    std::chrono::seconds dfs_recovery_retry_interval_{5};
+    std::shared_ptr<DfsBucketRecovery> dfs_bucket_recovery_;
+    std::function<void(std::chrono::steady_clock::time_point, std::string_view)>
+        dfs_registration_group_hook_for_testing_;
+    std::jthread dfs_bucket_recovery_thread_;
 };
 
 }  // namespace mooncake

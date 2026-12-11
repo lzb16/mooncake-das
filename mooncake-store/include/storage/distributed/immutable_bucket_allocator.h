@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -30,6 +31,7 @@
 namespace mooncake {
 
 struct DistributedStorageConfig;
+class ThreadPool;
 namespace test {
 class ImmutableBucketAllocatorTestPeer;
 }
@@ -156,6 +158,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     tl::expected<void, ErrorCode> Init(
         const DistributedStorageConfig& config) override;
+
+    // Master startup can defer bucket contents while direct allocator callers
+    // retain synchronous Init() semantics.
+    tl::expected<void, ErrorCode> InitWithDeferredRecovery(
+        const DistributedStorageConfig& config);
+    bool HasRecoveryData() const { return recovery_files_.has_value(); }
+    tl::expected<void, ErrorCode> PrepareRecovery(
+        const std::atomic<bool>& cancelled);
 
     // Stop this allocator after the configured DFS root was replaced and
     // return a fresh, uninitialized allocator whose bucket ids and entry
@@ -298,7 +308,33 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::string key;
         DistributedFSDescriptor descriptor;
     };
-    std::vector<RecoveredReplica> TakeRecoveredReplicas();
+    // When available, return the version at which all candidates matched
+    // committed entries in the published index.
+    std::vector<RecoveredReplica> TakeRecoveredReplicas(
+        std::optional<uint64_t>* state_version = nullptr);
+    std::optional<std::chrono::steady_clock::time_point> RecoveryMergedAt()
+        const;
+    // A frozen bucket must wait for its eviction decision before registration.
+    enum class RecoveredReplicaState { kMissing, kFrozen, kCommitted };
+    RecoveredReplicaState GetRecoveredReplicaState(
+        const RecoveredReplica& replica);
+    // Fill one state per replica and return the version of this snapshot.
+    // A caller sampling the check can record when the lock was acquired.
+    uint64_t GetRecoveredReplicaStates(
+        std::span<const RecoveredReplica> replicas,
+        std::span<RecoveredReplicaState> states,
+        std::chrono::steady_clock::time_point* lock_acquired_at = nullptr);
+    bool IsRecoveredReplicaStateVersionCurrent(uint64_t version) const {
+        return recovered_replica_state_version_.load(
+                   std::memory_order_acquire) == version;
+    }
+    void DiscardUnregisteredRecoveredReplicas(
+        std::span<const RecoveredReplica> replicas);
+    bool HasPendingRecoveryDiscards() const {
+        return pending_recovery_discards_.load(std::memory_order_acquire) != 0;
+    }
+    bool HasPendingRecoveryDiscard(const std::string& key) const;
+    void RetryRecoveryCleanup();
 
     /**
      * @brief Bucket-granular eviction transaction.
@@ -375,6 +411,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     PendingEviction PrepareInvalidation(int64_t bucket_id);
 
     bool HasBucket(int64_t bucket_id) const;
+    bool IsRecoveryIsolatedBucket(int64_t bucket_id) const;
     bool IsBucketEvicting(int64_t bucket_id) const;
 
     /**
@@ -511,6 +548,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         uint64_t reserved_size = 0;
         uint64_t generation = 0;
         BucketEntryState state = BucketEntryState::PENDING;
+        bool recovery_discard_pending = false;
+        bool recovery_winner = false;  // Used while rebuilding the index.
     };
 
     struct BucketState {
@@ -549,6 +588,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         bool mtime_dirty = false;
         // Tombstoned entries, kept for eviction bookkeeping.
         uint64_t tombstones = 0;
+        size_t pending_recovery_discards = 0;
         // Must remain a node-based std::unordered_map so rehashes never move
         // std::string keys (including <=15B SSO strings) referenced by
         // key_index_.
@@ -556,6 +596,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     };
 
     using BucketPtr = std::shared_ptr<BucketState>;
+
+    static void DiscardRecoveredDuplicate(BucketState& bucket,
+                                          BucketEntry& entry);
+    std::optional<RecoveredReplica> MakeRecoveredReplica(
+        const std::string& key, int64_t bucket_id,
+        const BucketEntry& entry) const;
+    tl::expected<void, ErrorCode> BuildRecoveredReplicas(
+        ThreadPool& workers, const std::atomic<bool>& cancelled);
 
     struct BucketCreationReservation {
         int64_t bucket_id = -1;
@@ -674,11 +722,38 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Returns nullptr when the descriptor is stale.
     BucketEntry* FindMatchingEntryLocked(const std::string& key,
                                          const DistributedFSDescriptor& desc,
-                                         BucketPtr* out_bucket);
+                                         BucketPtr* out_bucket,
+                                         bool log_mismatch = true);
+    RecoveredReplicaState GetRecoveredReplicaStateLocked(
+        const RecoveredReplica& replica);
+    void InvalidateRecoveredReplicaStatesLocked();
 
-    tl::expected<void, ErrorCode> RecoverFromDisk(bool recover_metadata);
+    struct RecoveryFiles {
+        std::vector<int64_t> meta_ids;
+        std::vector<int64_t> data_ids;
+        std::unordered_set<int64_t> retired_ids;
+        uint64_t root_device = 0;
+        uint64_t root_inode = 0;
+        int64_t max_id = -1;
+    };
 
-    void DeleteBucketFiles(int64_t bucket_id);
+    tl::expected<void, ErrorCode> InitImpl(
+        const DistributedStorageConfig& config, bool defer_recovery);
+    tl::expected<void, ErrorCode> FinishInitialization(
+        const std::atomic<bool>& cancelled,
+        std::chrono::steady_clock::duration winner_table_release_time);
+    tl::expected<RecoveryFiles, ErrorCode> ScanRecoveryFiles();
+    tl::expected<void, ErrorCode> PersistRecoveryRetirements(
+        const std::unordered_set<int64_t>& retired_ids);
+    tl::expected<void, ErrorCode> RecoverFromDisk(
+        RecoveryFiles files, bool recover_metadata,
+        const std::atomic<bool>& cancelled,
+        std::chrono::steady_clock::duration& winner_table_release_time);
+    void DiscardUnpublishedRecovery();
+    void QueueRecoveryCleanup(int64_t bucket_id);
+    bool ReclaimRecoveryBucket(int64_t bucket_id);
+
+    tl::expected<void, ErrorCode> DeleteBucketFiles(int64_t bucket_id);
 
     uint64_t UsedBytesLocked() const;
 
@@ -712,6 +787,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::atomic<size_t> bucket_create_worker_count_{0};
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
+    size_t bucket_recovery_read_threads_ = 0;
     mutable std::mutex mutex_;
     // Serializes `.meta` writes and eviction deletion per bucket stripe while
     // allowing retirement to take an exclusive root barrier. Flush and eviction
@@ -753,6 +829,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     int64_t active_bucket_id_ = -1;
     uint64_t next_generation_ = 1;
     uint64_t total_used_bytes_ = 0;
+    // Writers hold mutex_ and advance the version before changing a replica
+    // state. Registration checks the version again while holding the key.
+    std::atomic<uint64_t> recovered_replica_state_version_{0};
+    std::atomic<size_t> pending_recovery_discards_{0};
     size_t evicting_bucket_count_ = 0;
     size_t failed_delete_bucket_count_ = 0;
     // Once the high watermark is crossed, keep evicting until usage falls
@@ -769,7 +849,17 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::unordered_map<int64_t, std::list<int64_t>::iterator>
         low_utilization_index_;
 
+    std::optional<RecoveryFiles> recovery_files_;
     std::vector<RecoveredReplica> recovered_replicas_;
+    std::optional<uint64_t> recovered_replicas_state_version_;
+    std::optional<std::chrono::steady_clock::time_point> recovery_merged_at_;
+    // The on-disk retirement list keeps these IDs out of future recovery.
+    // Only IDs whose physical files still need cleanup consume capacity.
+    std::unordered_set<int64_t> recovery_isolated_bucket_ids_;
+    std::unordered_set<int64_t> pending_retired_bucket_ids_;
+    std::mutex recovery_cleanup_mutex_;
+    std::deque<int64_t> recovery_cleanup_ids_;
+    std::chrono::steady_clock::time_point recovery_cleanup_retry_at_{};
 
     std::shared_ptr<const BucketIdSnapshot> bucket_id_snapshot_;
     std::atomic<uint64_t> bucket_snapshot_version_{0};

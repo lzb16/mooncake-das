@@ -910,7 +910,8 @@ Client::~Client() {
     hot_cache_.reset();
 }
 
-ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
+ReplicateConfig Client::AttachConfig(const ReplicateConfig& config,
+                                     bool is_upsert) const {
     ReplicateConfig client_cfg = config;
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
         // KVCS is represented by one Mooncake DFS descriptor. The adapter
@@ -922,7 +923,12 @@ ReplicateConfig Client::AttachConfig(const ReplicateConfig& config) const {
     if (!host_id_.empty()) {
         client_cfg.host_id = host_id_;
     }
-    if (!DfsWriteAllowed()) {
+    // The Master must see the DFS placement requested for an Upsert and
+    // decide whether the replacement is safe during recovery.
+    const bool can_request_dfs =
+        is_upsert ? dfs_write_allowed_.load(std::memory_order_acquire)
+                  : DfsWriteAllowed();
+    if (!can_request_dfs) {
         client_cfg.dfs_replica_num = 0;
     } else if (dfs_options_.force_dfs_one_replica) {
         client_cfg.dfs_replica_num = 1;
@@ -3159,7 +3165,7 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
-    ReplicateConfig client_cfg = AttachConfig(config);
+    ReplicateConfig client_cfg = AttachConfig(config, /*is_upsert=*/true);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -5093,12 +5099,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    if (l4 && (!dfs_storage_backend_ || !DfsWriteAllowed())) {
+    const bool master_allows_dfs_write =
+        (master_dfs_recovery_access_.load(std::memory_order_acquire) & 2) != 0;
+    if (l4 && (!dfs_storage_backend_ ||
+               !dfs_write_allowed_.load(std::memory_order_acquire) ||
+               (!l3 && !master_allows_dfs_write))) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
     }
 
     ReplicateConfig client_cfg = config;
+    if (l4 && !master_allows_dfs_write) {
+        client_cfg.dfs_replica_num = 0;
+    }
     client_cfg.supports_dfs_only_fallback = true;
     client_cfg.backfill_missing_replicas = true;
     if (!host_id_.empty()) {
@@ -5144,7 +5157,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
-    if (l4) {
+    if (client_cfg.dfs_replica_num > 0) {
         SubmitDfsWrites(ops);
     }
     if (metrics_) {
@@ -5180,7 +5193,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    ReplicateConfig client_cfg = AttachConfig(config);
+    ReplicateConfig client_cfg = AttachConfig(config, /*is_upsert=*/true);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -7192,6 +7205,9 @@ void Client::StorageHeartbeatThreadMain() {
             ping_fail_count = 0;
             last_ping_success_.store(true);
             auto& ping_response = ping_result.value();
+            master_dfs_recovery_access_.store(
+                ping_response.dfs_recovery_access.value_or(3),
+                std::memory_order_release);
             if (ping_response.dfs_root_binding.has_value()) {
                 if (auto backend = std::atomic_load_explicit(
                         &heartbeat_dfs_backend_, std::memory_order_acquire)) {

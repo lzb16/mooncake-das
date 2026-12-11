@@ -1035,6 +1035,14 @@ TEST_F(DfsBucketEpochRecoveryClientTest,
     std::vector<Slice> rollover_slices{{rollover.data(), rollover.size()}};
     ASSERT_TRUE(writer_->Put("healthy_rollover", rollover_slices, DfsConfig()));
     ASSERT_TRUE(RestartMasterAndReconnect());
+    ASSERT_TRUE(WaitForDfsReplica(key));
+    const auto read_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!writer_->DfsReadAllowed() &&
+           std::chrono::steady_clock::now() < read_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(writer_->DfsReadAllowed());
     auto fresh = QueryDfsOnly(key);
     ASSERT_TRUE(fresh);
     ASSERT_NE(fresh->replicas[0].get_dfs_descriptor().MasterEpoch(),

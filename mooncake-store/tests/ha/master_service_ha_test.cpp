@@ -2248,8 +2248,8 @@ TEST_F(MasterServiceHATest,
         FAIL() << "PutStart did not reach the snapshot barrier";
     }
 
-    // ReMountSegment holds client_mutex_ exclusively while waiting for the
-    // snapshot barrier. PutStart must not reacquire it inside that barrier.
+    // PutStart must finish its snapshot work even while a client operation
+    // holds client_mutex_.
     auto client_lock = LockClientForTesting(service);
     key_lock.reset();
     const bool completed_while_client_locked =
@@ -3887,7 +3887,7 @@ TEST_F(MasterServiceHATest, MountedReadinessRechecksNameAfterUnmount) {
         return service.ReMountSegment({fresh}, owner);
     });
     const auto while_unmounting =
-        remount.wait_for(std::chrono::milliseconds(100));
+        remount.wait_for(std::chrono::milliseconds(200));
     key_lock.reset();
     EXPECT_EQ(while_unmounting, std::future_status::timeout);
     ASSERT_TRUE(unmount.get());

@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1083,6 +1084,285 @@ TEST(ImmutableBucketAllocatorTest, MarkCommittedValidatesDescriptorIdentity) {
 // ImmutableBucketAllocator: metadata persistence and recovery
 // ---------------------------------------------------------------------------
 
+TEST(ImmutableBucketAllocatorTest, EmptyDirectorySkipsDeferredRecovery) {
+    TempDir tmp("bucket_empty_recovery");
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(
+        MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    EXPECT_TRUE(allocator.IsInitialized());
+    EXPECT_FALSE(allocator.HasRecoveryData());
+    EXPECT_TRUE(allocator.TakeRecoveredReplicas().empty());
+}
+
+TEST(ImmutableBucketAllocatorTest, DeferredRecoverySkipsOrphanData) {
+    TempDir tmp("bucket_orphan_recovery");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 8, kBucketCapacity));
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(
+        MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    ASSERT_TRUE(allocator.IsInitialized());
+    EXPECT_FALSE(allocator.HasRecoveryData());
+    EXPECT_TRUE(allocator.TakeRecoveredReplicas().empty());
+    auto descriptor = allocator.Allocate("new", kAlignment);
+    ASSERT_TRUE(descriptor);
+    EXPECT_GT(descriptor->shard_idx, 8);
+}
+
+TEST(ImmutableBucketAllocatorTest, RetirementSurvivesRestartAndFileReturn) {
+    TempDir tmp("bucket_recovery_read_error");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "deleted", 0, 1)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    const auto loop = std::filesystem::path(tmp.path()) / "bucket_000001.meta";
+    std::filesystem::create_symlink(loop.filename(), loop);
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    int64_t rewritten_bucket = -1;
+    {
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+        const std::atomic<bool> cancelled{false};
+        ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+        const auto recovered = allocator.TakeRecoveredReplicas();
+        ASSERT_EQ(recovered.size(), 1u);
+        ASSERT_EQ(recovered.front().key, "deleted");
+        EXPECT_TRUE(allocator.IsRecoveryIsolatedBucket(1));
+        EXPECT_FALSE(std::filesystem::is_symlink(loop));
+        EXPECT_FALSE(std::filesystem::exists(BucketDataFile(tmp, 1)));
+        allocator.Free("deleted", recovered.front().descriptor);
+        EXPECT_FALSE(allocator.GetBucketIdForKey("deleted"));
+        auto descriptor = allocator.Allocate("rewritten", 100);
+        ASSERT_TRUE(descriptor);
+        rewritten_bucket = descriptor->shard_idx;
+        EXPECT_GT(rewritten_bucket, 1);
+        ASSERT_TRUE(allocator.MarkCommitted("rewritten", *descriptor));
+        ASSERT_TRUE(allocator.Allocate("rollover", kBucketCapacity));
+    }
+
+    // Simulate old files becoming readable again after writes and deletes.
+    auto stale = MakeMetadataSnapshot(1, "rewritten", 0, 9000);
+    auto deleted = MakeMetadataSnapshot(1, "deleted", kAlignment, 9001);
+    stale.entries.push_back(deleted.entries.front());
+    stale.append_offset = deleted.append_offset;
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, stale));
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    const auto recovered = restarted.TakeRecoveredReplicas();
+    ASSERT_EQ(recovered.size(), 1u);
+    EXPECT_EQ(recovered.front().key, "rewritten");
+    EXPECT_EQ(recovered.front().descriptor.shard_idx, rewritten_bucket);
+    EXPECT_FALSE(restarted.GetBucketIdForKey("deleted"));
+    EXPECT_TRUE(restarted.IsRecoveryIsolatedBucket(1));
+    EXPECT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, 1)));
+}
+
+TEST(ImmutableBucketAllocatorTest, WidespreadReadFailureLeavesFilesForRetry) {
+    TempDir tmp("bucket_recovery_unavailable");
+    const auto root = std::filesystem::path(tmp.path());
+    for (const int64_t id : {0, 1}) {
+        ASSERT_TRUE(CreateBucketDataFile(tmp, id, kBucketCapacity));
+        const auto meta = std::filesystem::path(BucketMetaFile(tmp, id));
+        std::filesystem::create_symlink(meta.filename(), meta);
+    }
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+    const std::atomic<bool> cancelled{false};
+    EXPECT_FALSE(allocator.PrepareRecovery(cancelled));
+    EXPECT_FALSE(allocator.IsInitialized());
+    EXPECT_FALSE(
+        std::filesystem::exists(root / ".mooncake_dfs_retired_buckets"));
+    for (const int64_t id : {0, 1}) {
+        EXPECT_TRUE(std::filesystem::exists(BucketDataFile(tmp, id)));
+        ASSERT_TRUE(std::filesystem::remove(BucketMetaFile(tmp, id)));
+        ASSERT_TRUE(WriteBucketMetadata(
+            tmp, MakeMetadataSnapshot(id, std::to_string(id), 0, 1)));
+    }
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    EXPECT_EQ(restarted.TakeRecoveredReplicas().size(), 2u);
+}
+
+TEST(ImmutableBucketAllocatorTest, DataStatErrorKeepsKnownNewestVersion) {
+    class FailLaterMetadataReadsAdapter : public PosixFsAdapter {
+       public:
+        explicit FailLaterMetadataReadsAdapter(std::string meta)
+            : meta_(std::move(meta)) {}
+
+        tl::expected<size_t, ErrorCode> ReadFile(const std::string& path,
+                                                 void* buf,
+                                                 size_t len) override {
+            if (path == meta_ && first_read_done_.exchange(true)) {
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            return PosixFsAdapter::ReadFile(path, buf, len);
+        }
+
+       private:
+        const std::string meta_;
+        std::atomic<bool> first_read_done_{false};
+    };
+
+    TempDir tmp("bucket_recovery_data_stat_error");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "duplicate", 0, 1)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    ASSERT_TRUE(
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, "duplicate", 0, 2)));
+
+    auto unreadable = MakeMetadataSnapshot(2, "duplicate", 0, 3);
+    auto older = MakeMetadataSnapshot(2, "healthy", kAlignment, 2);
+    unreadable.entries.push_back(older.entries.front());
+    unreadable.append_offset = older.append_offset;
+    ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(unreadable)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 3, kBucketCapacity));
+    ASSERT_TRUE(
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(3, "healthy", 0, 4)));
+    const auto loop = std::filesystem::path(BucketDataFile(tmp, 2));
+    std::filesystem::create_symlink(loop.filename(), loop);
+
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.bucket_recovery_read_threads = 2;
+    {
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+        auto adapter = std::make_unique<FailLaterMetadataReadsAdapter>(
+            BucketMetaFile(tmp, 2));
+        ASSERT_TRUE(adapter->Init(tmp.path()));
+        ImmutableBucketAllocatorTestPeer::SetAdapter(allocator,
+                                                     std::move(adapter));
+        const std::atomic<bool> cancelled{false};
+        ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+        const auto recovered = allocator.TakeRecoveredReplicas();
+        ASSERT_EQ(recovered.size(), 1u);
+        EXPECT_EQ(recovered.front().key, "healthy");
+        EXPECT_EQ(allocator.GetBucketIdForKey("healthy"), 3);
+        EXPECT_TRUE(allocator.IsRecoveryIsolatedBucket(2));
+        EXPECT_FALSE(allocator.GetBucketIdForKey("duplicate"));
+    }
+    EXPECT_FALSE(std::filesystem::is_symlink(loop));
+    EXPECT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, 2)));
+
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    EXPECT_FALSE(restarted.GetBucketIdForKey("duplicate"));
+    EXPECT_EQ(restarted.GetBucketIdForKey("healthy"), 3);
+}
+
+TEST(ImmutableBucketAllocatorTest, SkippedRecoveryKeyWaitsForDurableDiscard) {
+    TempDir tmp("bucket_recovery_skipped_key");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    auto snapshot = MakeMetadataSnapshot(0, "skipped", 0, 1);
+    auto retained = MakeMetadataSnapshot(0, "retained", kAlignment, 2);
+    snapshot.entries.push_back(retained.entries.front());
+    snapshot.append_offset = retained.append_offset;
+    ASSERT_TRUE(WriteBucketMetadata(tmp, snapshot));
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    {
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.Init(config));
+        const auto candidates = allocator.TakeRecoveredReplicas();
+        const auto selected = std::find_if(
+            candidates.begin(), candidates.end(),
+            [](const auto& replica) { return replica.key == "skipped"; });
+        ASSERT_NE(selected, candidates.end());
+        allocator.DiscardUnregisteredRecoveredReplicas(
+            std::span<const ImmutableBucketAllocator::RecoveredReplica>(
+                &*selected, 1));
+        EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
+        EXPECT_FALSE(allocator.HasPendingRecoveryDiscard("retained"));
+        const auto duplicate = allocator.Allocate("skipped", 100);
+        ASSERT_FALSE(duplicate);
+        EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+        // Creating the next bucket flushes the sealed bucket's metadata.
+        ASSERT_TRUE(allocator.Allocate("fresh", 100));
+        EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
+        ASSERT_TRUE(allocator.Allocate("skipped", 100));
+    }
+
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    const auto recovered = restarted.TakeRecoveredReplicas();
+    ASSERT_EQ(recovered.size(), 1u);
+    EXPECT_EQ(recovered.front().key, "retained");
+}
+
+TEST(ImmutableBucketAllocatorTest, RecoveredReplicaVersionPredatesHandoff) {
+    TempDir tmp("bucket_recovery_version");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    ImmutableBucketAllocator allocator;
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+    ASSERT_TRUE(allocator.PrepareRecovery(std::atomic<bool>{false}));
+
+    auto pending = allocator.PrepareInvalidation(0);
+    ASSERT_EQ(pending.bucket_id(), 0);
+    std::optional<uint64_t> published_version;
+    const auto recovered = allocator.TakeRecoveredReplicas(&published_version);
+    ASSERT_EQ(recovered.size(), 1u);
+    ASSERT_TRUE(published_version);
+    EXPECT_FALSE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(*published_version));
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              ImmutableBucketAllocator::RecoveredReplicaState::kFrozen);
+    EXPECT_TRUE(allocator.TakeRecoveredReplicas(&published_version).empty());
+    EXPECT_FALSE(published_version);
+}
+
+TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
+    TempDir tmp("bucket_freed_recovered_extent");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(
+        allocator.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    std::optional<uint64_t> published_version;
+    auto recovered = allocator.TakeRecoveredReplicas(&published_version);
+    ASSERT_EQ(recovered.size(), 1u);
+    using State = ImmutableBucketAllocator::RecoveredReplicaState;
+    ASSERT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              State::kCommitted);
+    std::array candidates{recovered.front(), recovered.front()};
+    candidates.back().key = "missing";
+    std::array<State, 2> states{};
+    const auto committed_version =
+        allocator.GetRecoveredReplicaStates(candidates, states);
+    ASSERT_EQ(published_version, committed_version);
+    EXPECT_TRUE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(committed_version));
+    EXPECT_EQ(states.front(), State::kCommitted);
+    EXPECT_EQ(states.back(), State::kMissing);
+    uint64_t frozen_version = 0;
+    {
+        auto pending = allocator.PrepareInvalidation(0);
+        ASSERT_EQ(pending.bucket_id(), 0);
+        EXPECT_FALSE(
+            allocator.IsRecoveredReplicaStateVersionCurrent(committed_version));
+        frozen_version =
+            allocator.GetRecoveredReplicaStates(candidates, states);
+        EXPECT_EQ(states.front(), State::kFrozen);
+        EXPECT_EQ(states.back(), State::kMissing);
+        EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+                  State::kFrozen);
+    }
+    EXPECT_FALSE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(frozen_version));
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              State::kCommitted);
+    const auto thawed_version =
+        allocator.GetRecoveredReplicaStates(candidates, states);
+    allocator.Free(recovered.front().key, recovered.front().descriptor);
+    EXPECT_FALSE(
+        allocator.IsRecoveredReplicaStateVersionCurrent(thawed_version));
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(recovered.front()),
+              State::kMissing);
+    ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);
+    EXPECT_EQ(allocator.PrepareEvictionForAllocationFailure().bucket_id(), 0);
+}
+
 TEST(ImmutableBucketAllocatorTest, MetadataIsPersistedWhenBucketIsSealed) {
     TempDir tmp("bucket_persist");
     ImmutableBucketAllocator alloc;
@@ -1159,20 +1439,32 @@ TEST(ImmutableBucketAllocatorTest, RecoveryRejectsOldMetadataVersion) {
 
 TEST(ImmutableBucketAllocatorTest, RecoveryChoosesLargestEntryGeneration) {
     TempDir tmp("bucket_duplicate_generation");
+    const std::string key = "duplicate_key_with_heap_storage";
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
     ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
-    ASSERT_TRUE(
-        WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "duplicate", 0, 10)));
-    ASSERT_TRUE(
-        WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, "duplicate", 0, 11)));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, key, 0, 10)));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, key, 0, 11)));
 
     ImmutableBucketAllocator recovered;
-    ASSERT_TRUE(
-        recovered.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    ASSERT_TRUE(recovered.InitWithDeferredRecovery(
+        MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    EXPECT_FALSE(recovered.IsInitialized());
+    ASSERT_TRUE(recovered.HasRecoveryData());
+    const std::atomic<bool> cancelled{false};
+    ASSERT_TRUE(recovered.PrepareRecovery(cancelled));
+    EXPECT_TRUE(recovered.IsInitialized());
     auto replicas = recovered.TakeRecoveredReplicas();
     ASSERT_EQ(replicas.size(), 1u);
-    EXPECT_EQ(replicas[0].key, "duplicate");
+    EXPECT_EQ(replicas[0].key, key);
     EXPECT_EQ(replicas[0].descriptor.shard_idx, 1);
+
+    auto old_bucket =
+        recovered.CommitEvictionLogical(recovered.PrepareInvalidation(0));
+    ASSERT_TRUE(old_bucket);
+    ASSERT_TRUE(recovered.DeleteEvictedBucket(std::move(*old_bucket)));
+    EXPECT_EQ(recovered.GetBucketIdForKey(key), 1);
+    EXPECT_EQ(recovered.GetRecoveredReplicaState(replicas.front()),
+              ImmutableBucketAllocator::RecoveredReplicaState::kCommitted);
 }
 
 TEST(ImmutableBucketAllocatorTest, RecoveryBreaksGenerationTiesByLocation) {
@@ -1191,6 +1483,54 @@ TEST(ImmutableBucketAllocatorTest, RecoveryBreaksGenerationTiesByLocation) {
     ASSERT_EQ(replicas.size(), 1u);
     EXPECT_EQ(replicas[0].descriptor.shard_idx, 1);
     EXPECT_EQ(replicas[0].descriptor.offset, 0u);
+}
+
+TEST(ImmutableBucketAllocatorTest, RecoveryBuildsIndexAcrossCandidateBatches) {
+    TempDir tmp("bucket_recovery_candidate_batches");
+    constexpr size_t kEntriesPerBucket = 4100;
+    constexpr uint64_t kCapacity = kEntriesPerBucket * kAlignment;
+    const auto key_for = [](int64_t bucket_id, size_t index) {
+        return "recovered_bucket_" + std::to_string(bucket_id) + "_entry_" +
+               std::to_string(index);
+    };
+    for (int64_t bucket_id = 0; bucket_id < 2; ++bucket_id) {
+        ASSERT_TRUE(CreateBucketDataFile(tmp, bucket_id, kCapacity));
+        auto snapshot = MakeMetadataSnapshot(bucket_id, "duplicate", 0, 10);
+        snapshot.capacity = kCapacity;
+        snapshot.append_offset = kCapacity;
+        snapshot.entries.reserve(kEntriesPerBucket);
+        for (size_t i = 1; i < kEntriesPerBucket; ++i) {
+            auto entry = snapshot.entries.front();
+            entry.key = key_for(bucket_id, i);
+            entry.key_size = entry.key.size();
+            entry.entry_offset = i * kAlignment;
+            snapshot.entries.push_back(std::move(entry));
+        }
+        ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(snapshot)));
+    }
+
+    auto config = MakeBucketConfig(tmp.path(), kCapacity, 8);
+    config.bucket_recovery_read_threads = 2;
+    ImmutableBucketAllocator recovered;
+    ASSERT_TRUE(recovered.Init(config));
+    {
+        const auto replicas = recovered.TakeRecoveredReplicas();
+        ASSERT_EQ(replicas.size(), 2 * kEntriesPerBucket - 1);
+        std::unordered_set<std::string_view> keys;
+        for (const auto& replica : replicas) {
+            EXPECT_TRUE(keys.insert(replica.key).second);
+            EXPECT_EQ(
+                recovered.GetRecoveredReplicaState(replica),
+                ImmutableBucketAllocator::RecoveredReplicaState::kCommitted);
+        }
+    }
+    EXPECT_EQ(recovered.GetBucketIdForKey("duplicate"), 1);
+    for (int64_t bucket_id = 0; bucket_id < 2; ++bucket_id) {
+        for (size_t i = 1; i < kEntriesPerBucket; ++i) {
+            EXPECT_EQ(recovered.GetBucketIdForKey(key_for(bucket_id, i)),
+                      bucket_id);
+        }
+    }
 }
 
 TEST(ImmutableBucketAllocatorTest, RecoveryRestoresOnlyCommittedEntries) {
@@ -1274,6 +1614,49 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDoesNotRevivedFreedKeys) {
         recovered.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
     EXPECT_TRUE(recovered.TakeRecoveredReplicas().empty());
     EXPECT_FALSE(recovered.GetBucketIdForKey("gone").has_value());
+}
+
+TEST(ImmutableBucketAllocatorTest, RecoveryOnlyRewritesNewTombstones) {
+    TempDir tmp("bucket_recovery_tombstone_rewrite");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    auto tombstone = MakeMetadataSnapshot(0, "already_gone", 0, 1);
+    tombstone.entries.front().state =
+        static_cast<int32_t>(BucketEntryState::TOMBSTONE);
+    ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(tombstone)));
+
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    auto pending = MakeMetadataSnapshot(1, "uncommitted", 0, 2);
+    pending.entries.front().state =
+        static_cast<int32_t>(BucketEntryState::PENDING);
+    ASSERT_TRUE(WriteBucketMetadata(tmp, std::move(pending)));
+
+    const auto tombstone_path = BucketMetaFile(tmp, 0);
+    const auto pending_path = BucketMetaFile(tmp, 1);
+    const auto old_time =
+        std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    std::filesystem::last_write_time(tombstone_path, old_time);
+    const auto tombstone_time =
+        std::filesystem::last_write_time(tombstone_path);
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.bucket_recovery_read_threads = 2;
+    for (int restart = 0; restart < 2; ++restart) {
+        std::filesystem::last_write_time(pending_path, old_time);
+        const auto previous_time =
+            std::filesystem::last_write_time(pending_path);
+        ImmutableBucketAllocator recovered;
+        ASSERT_TRUE(recovered.Init(config));
+        EXPECT_EQ(recovered.GetBucketCount(), 2u);
+        EXPECT_TRUE(recovered.TakeRecoveredReplicas().empty());
+        EXPECT_EQ(std::filesystem::last_write_time(tombstone_path),
+                  tombstone_time);
+        const auto pending_time =
+            std::filesystem::last_write_time(pending_path);
+        if (restart == 0) {
+            EXPECT_GT(pending_time, previous_time);
+        } else {
+            EXPECT_EQ(pending_time, previous_time);
+        }
+    }
 }
 
 TEST(ImmutableBucketAllocatorTest, DestructorFlushesDeferredTombstones) {
@@ -2111,6 +2494,146 @@ class DeleteCountingAdapter : public PosixFsAdapter {
         return PosixFsAdapter::DeleteFile(path);
     }
 };
+
+class RejectBucketPreallocationAdapter : public PosixFsAdapter {
+   public:
+    tl::expected<void, ErrorCode> PreallocateFile(const std::string&,
+                                                  uint64_t) override {
+        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
+};
+
+class ShortMetadataReadOnceAdapter : public PosixFsAdapter {
+   public:
+    tl::expected<size_t, ErrorCode> ReadFile(const std::string& path, void* buf,
+                                             size_t len) override {
+        if (path.ends_with(".meta") && !short_read.exchange(true)) {
+            return size_t{0};
+        }
+        return PosixFsAdapter::ReadFile(path, buf, len);
+    }
+
+    std::atomic<bool> short_read{false};
+};
+
+TEST(ImmutableBucketAllocatorTest, TransientShortReadRecoversBeforeRetirement) {
+    TempDir tmp("bucket_recovery_transient_short_read");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(
+        MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    auto adapter = std::make_unique<ShortMetadataReadOnceAdapter>();
+    ASSERT_TRUE(adapter->Init(tmp.path()));
+    auto* io = adapter.get();
+    ImmutableBucketAllocatorTestPeer::SetAdapter(allocator, std::move(adapter));
+    const std::atomic<bool> cancelled{false};
+    ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+    EXPECT_TRUE(io->short_read.load());
+    EXPECT_EQ(allocator.TakeRecoveredReplicas().size(), 1u);
+    EXPECT_FALSE(allocator.IsRecoveryIsolatedBucket(0));
+}
+
+TEST(ImmutableBucketAllocatorTest, RetiredBucketAccountsCapacityUntilCleanup) {
+    TempDir tmp("bucket_recovery_retired_cleanup");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    const auto bad_meta = std::filesystem::path(BucketMetaFile(tmp, 1));
+    std::filesystem::create_symlink(bad_meta.filename(), bad_meta);
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 4);
+    config.eviction_enabled = true;
+    config.eviction_low_watermark = 0.1;
+    config.eviction_high_watermark = 0.2;
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+    auto adapter = std::make_unique<DeleteCountingAdapter>();
+    ASSERT_TRUE(adapter->Init(tmp.path()));
+    adapter->blocked = BucketDataFile(tmp, 1);
+    auto* io = adapter.get();
+    ImmutableBucketAllocatorTestPeer::SetAdapter(allocator, std::move(adapter));
+    const std::atomic<bool> cancelled{false};
+    ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+    EXPECT_EQ(allocator.GetUsedBytes(), kBucketCapacity + kAlignment);
+    EXPECT_TRUE(std::filesystem::exists(io->blocked));
+    EXPECT_FALSE(allocator.PrepareEviction().Empty());
+    io->blocked.clear();
+    allocator.RetryRecoveryCleanup();
+    EXPECT_EQ(allocator.GetUsedBytes(), kAlignment);
+    EXPECT_FALSE(std::filesystem::exists(BucketDataFile(tmp, 1)));
+    EXPECT_TRUE(allocator.IsRecoveryIsolatedBucket(1));
+}
+
+class RejectRetirementManifestAdapter : public PosixFsAdapter {
+   public:
+    tl::expected<void, ErrorCode> RenameFile(const std::string&,
+                                             const std::string&) override {
+        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
+};
+
+TEST(ImmutableBucketAllocatorTest, RetirementCommitFailureKeepsOriginalFiles) {
+    TempDir tmp("bucket_retirement_write_error");
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    const auto bad_data = std::filesystem::path(BucketDataFile(tmp, 0));
+    std::filesystem::create_symlink(bad_data.filename(), bad_data);
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(
+        MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    auto adapter = std::make_unique<RejectRetirementManifestAdapter>();
+    ASSERT_TRUE(adapter->Init(tmp.path()));
+    ImmutableBucketAllocatorTestPeer::SetAdapter(allocator, std::move(adapter));
+    const std::atomic<bool> cancelled{false};
+    const auto result = allocator.PrepareRecovery(cancelled);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::FILE_WRITE_FAIL);
+    EXPECT_FALSE(allocator.IsInitialized());
+    EXPECT_TRUE(std::filesystem::is_symlink(bad_data));
+    EXPECT_TRUE(std::filesystem::exists(BucketMetaFile(tmp, 0)));
+}
+
+TEST(ImmutableBucketAllocatorTest, FailedReadyPoolDoesNotPublishRecovery) {
+    TempDir tmp("bucket_recovery_ready_pool_error");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 1;
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+    auto adapter = std::make_unique<RejectBucketPreallocationAdapter>();
+    ASSERT_TRUE(adapter->Init(tmp.path()));
+    ImmutableBucketAllocatorTestPeer::SetAdapter(allocator, std::move(adapter));
+    const std::atomic<bool> cancelled{false};
+    EXPECT_FALSE(allocator.PrepareRecovery(cancelled));
+    EXPECT_FALSE(allocator.IsInitialized());
+    EXPECT_FALSE(allocator.GetBucketIdSnapshot());
+    EXPECT_TRUE(allocator.TakeRecoveredReplicas().empty());
+    EXPECT_FALSE(allocator.IsBucketDataFilePresent(0));
+    EXPECT_TRUE(std::filesystem::exists(BucketMetaFile(tmp, 0)));
+}
+
+TEST(ImmutableBucketAllocatorTest, RecoveryRetriesFailedOrphanDeletion) {
+    TempDir tmp("bucket_recovery_cleanup");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 1)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(
+        MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    auto adapter = std::make_unique<DeleteCountingAdapter>();
+    ASSERT_TRUE(adapter->Init(tmp.path()));
+    const auto orphan = BucketDataFile(tmp, 1);
+    adapter->blocked = orphan;
+    auto* io = adapter.get();
+    ImmutableBucketAllocatorTestPeer::SetAdapter(allocator, std::move(adapter));
+    const std::atomic<bool> cancelled{false};
+    ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+    EXPECT_EQ(allocator.TakeRecoveredReplicas().size(), 1u);
+    EXPECT_TRUE(std::filesystem::exists(orphan));
+    io->blocked.clear();
+    allocator.RetryRecoveryCleanup();
+    EXPECT_FALSE(std::filesystem::exists(orphan));
+}
 
 int64_t DeleteMetric(const std::string& name) {
     const auto text = MasterMetricManager::instance().serialize_metrics();
