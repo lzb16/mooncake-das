@@ -1695,28 +1695,39 @@ TransferMetadata::getSegmentDescByName(const std::string &segment_name,
     }
 
     // Fetch segment descriptor without holding lock (may involve network I/O)
-    auto segment_desc = this->getSegmentDesc(segment_name);
+    auto segment_desc = getSegmentDescInternal(segment_name, true);
     if (!segment_desc) return nullptr;
 
     // Update cache with write lock
-    RWSpinlock::WriteGuard guard(segment_lock_);
-    auto iter = segment_name_to_id_map_.find(segment_name);
-    SegmentID segment_id;
-    if (iter != segment_name_to_id_map_.end()) {
-        segment_id = iter->second;
-        auto old_iter = segment_id_to_desc_map_.find(segment_id);
-        auto old_desc = old_iter == segment_id_to_desc_map_.end()
-                            ? nullptr
-                            : old_iter->second;
-        if (!shouldInstallFetchedSegmentDesc(segment_name, segment_id, old_desc,
-                                             segment_desc)) {
-            return old_desc;
+    bool invalidate_rpc = false;
+    {
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        auto iter = segment_name_to_id_map_.find(segment_name);
+        SegmentID segment_id;
+        if (iter != segment_name_to_id_map_.end()) {
+            segment_id = iter->second;
+            auto old_iter = segment_id_to_desc_map_.find(segment_id);
+            auto old_desc = old_iter == segment_id_to_desc_map_.end()
+                                ? nullptr
+                                : old_iter->second;
+            if (!shouldInstallFetchedSegmentDesc(segment_name, segment_id,
+                                                 old_desc, segment_desc)) {
+                return old_desc;
+            }
+            invalidate_rpc = old_desc && (segment_desc->metadata_version >
+                                              old_desc->metadata_version ||
+                                          *old_desc != *segment_desc);
+        } else {
+            segment_id = next_segment_id_.fetch_add(1);
         }
-    } else {
-        segment_id = next_segment_id_.fetch_add(1);
+        segment_id_to_desc_map_[segment_id] = segment_desc;
+        segment_name_to_id_map_[segment_name] = segment_id;
+        segment_failure_counts_.erase(segment_name);
     }
-    segment_id_to_desc_map_[segment_id] = segment_desc;
-    segment_name_to_id_map_[segment_name] = segment_id;
+    if (invalidate_rpc) {
+        RWSpinlock::WriteGuard guard(rpc_meta_lock_);
+        rpc_meta_map_.erase(segment_name);
+    }
     return segment_desc;
 }
 
@@ -1734,7 +1745,7 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
 
         // Fetch segment descriptor without holding lock (may involve network
         // I/O)
-        auto segment_desc = getSegmentDesc(segment_name);
+        auto segment_desc = getSegmentDescInternal(segment_name, true);
         if (!segment_desc) return nullptr;
 
         bool invalidate_rpc = false;
@@ -2048,7 +2059,9 @@ int TransferMetadata::getRpcMetaEntryInternal(const std::string &server_name,
         desc = *old_desc;
         return 0;
     }
-    rpc_meta_map_[server_name] = desc;
+    // A legacy host lookup is speculative until the segment version passes
+    // validation. Never publish it over a cached RPC entry on rejection.
+    if (!force_update) rpc_meta_map_[server_name] = desc;
     return 0;
 }
 

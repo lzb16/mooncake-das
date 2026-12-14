@@ -880,9 +880,30 @@ Transport* MultiTransport::installTransport(const std::string& proto,
     return transport;
 }
 
+#ifdef ENABLE_MULTI_PROTOCOL
+std::shared_ptr<MultiTransport::RouteRefresh> MultiTransport::routeRefreshFor(
+    Transport::SegmentID id) {
+    std::lock_guard<std::mutex> guard(refresh_map_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_refresh_cleanup_) {
+        // Never discard a state with an active refresher or waiter.
+        std::erase_if(route_refreshes_, [now](const auto& item) {
+            if (item.second.use_count() != 1) return false;
+            std::lock_guard<std::mutex> lock(item.second->mutex);
+            return item.second->retry_after <= now;
+        });
+        next_refresh_cleanup_ = now + std::chrono::seconds(1);
+    }
+    auto& state = route_refreshes_[id];
+    if (!state) state = std::make_shared<RouteRefresh>();
+    return state;
+}
+#endif
+
 Status MultiTransport::selectTransports(
     const std::vector<TransferRequest>& entries,
-    std::vector<Transport*>& transports) {
+    std::vector<Transport*>& transports, bool allow_refresh) {
+    bool refreshed = false;
     transports.clear();
     transports.reserve(entries.size());
     Transport* reused_transport = nullptr;
@@ -901,7 +922,8 @@ Status MultiTransport::selectTransports(
             request.target_id == reused_target) {
             transport = reused_transport;
         } else {
-            auto status = selectTransport(request, transport, &reuse_allowed);
+            auto status = selectTransport(request, transport, &reuse_allowed,
+                                          allow_refresh ? &refreshed : nullptr);
             if (!status.ok()) return status;
             assert(transport);
             reused_transport = transport;
@@ -909,13 +931,15 @@ Status MultiTransport::selectTransports(
         }
         transports.push_back(transport);
     }
+    // A later miss may have invalidated an earlier route in this batch.
+    if (refreshed) return selectTransports(entries, transports, false);
     return Status::OK();
 }
 
 Status MultiTransport::selectTransport(const TransferRequest& entry,
                                        Transport*& transport,
                                        bool* allows_reuse,
-                                       [[maybe_unused]] bool allow_refresh) {
+                                       [[maybe_unused]] bool* refreshed) {
     auto target_segment_desc = metadata_->getSegmentDescByID(entry.target_id);
     if (!target_segment_desc) {
         if (allows_reuse) *allows_reuse = false;
@@ -991,19 +1015,41 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
         if (chosen.empty()) {
             // A restarted peer may reuse the name with a new address range.
             // Recheck after locking so concurrent misses share the refresh.
-            if (allow_refresh && globalConfig().metacache &&
+            if (refreshed && globalConfig().metacache &&
                 entry.target_id != LOCAL_SEGMENT_ID) {
-                auto& lock = route_refresh_locks_[entry.target_id %
-                                                  route_refresh_locks_.size()];
-                std::lock_guard<std::mutex> guard(lock);
+                using Clock = std::chrono::steady_clock;
+                auto state = routeRefreshFor(entry.target_id);
+                std::lock_guard<std::mutex> guard(state->mutex);
                 auto current = metadata_->getSegmentDescByID(entry.target_id);
-                if (current == target_segment_desc) {
+                if (current && current != target_segment_desc) {
+                    *refreshed = true;
+                    return selectTransport(entry, transport, allows_reuse);
+                }
+                if (current && Clock::now() >= state->retry_after) {
                     current =
                         metadata_->getSegmentDescByID(entry.target_id, true);
-                }
-                if (current && current != target_segment_desc) {
-                    return selectTransport(entry, transport, allows_reuse,
-                                           false);
+                    // Start the cooldown after I/O, including failed fetches.
+                    state->retry_after =
+                        Clock::now() + std::chrono::milliseconds(100);
+                    const bool changed =
+                        current && current != target_segment_desc;
+                    *refreshed |= changed;
+                    auto status =
+                        changed
+                            ? selectTransport(entry, transport, allows_reuse)
+                            : Status::InvalidArgument(
+                                  "Failed to refresh route for segment " +
+                                  std::to_string(entry.target_id));
+                    LOG_EVERY_N(INFO, 100)
+                        << "Route refresh target_id=" << entry.target_id
+                        << " segment=" << target_segment_desc->name
+                        << " target_offset=" << entry.target_offset
+                        << " old_version="
+                        << target_segment_desc->metadata_version
+                        << " new_version="
+                        << (current ? current->metadata_version : 0)
+                        << " matched=" << status.ok();
+                    return status;
                 }
             }
             return Status::InvalidArgument(
