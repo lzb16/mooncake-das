@@ -14,10 +14,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <barrier>
+
 #include "common.h"
 #include "config.h"
 #include "multi_transport.h"
 #include "transfer_metadata.h"
+#include "transfer_metadata_plugin.h"
 
 namespace mooncake {
 class MultiTransportBatchTestPeer {
@@ -64,10 +68,15 @@ class RecordingTransport : public Transport {
 };
 struct ScopedMetacache {
     bool old;
+    uint64_t interval = globalConfig().te_metadata_refresh_interval_seconds;
     explicit ScopedMetacache(bool enabled) : old(globalConfig().metacache) {
         globalConfig().metacache = enabled;
+        globalConfig().te_metadata_refresh_interval_seconds = 0;
     }
-    ~ScopedMetacache() { globalConfig().metacache = old; }
+    ~ScopedMetacache() {
+        globalConfig().metacache = old;
+        globalConfig().te_metadata_refresh_interval_seconds = interval;
+    }
 };
 class BatchRouting : public ::testing::Test {
    protected:
@@ -155,6 +164,210 @@ TEST_F(BatchRouting, DisabledMetacacheStillRoutesLocalSegment) {
     EXPECT_EQ(rdma->addresses, (std::vector<uint64_t>{100, 200}));
 }
 #ifdef ENABLE_MULTI_PROTOCOL
+class RoutingBackend : public MetadataStoragePlugin {
+   public:
+    std::atomic<int> fetches{0};
+    bool fail = false;
+    int version = 2;
+    int data_port = 0;
+    std::string host = "127.0.0.1";
+    int port = 15059;
+    bool get(const std::string &key, Json::Value &value) override {
+        if (key == "mooncake/rpc_meta/peer") {
+            value["ip_or_host_name"] = host;
+            value["rpc_port"] = port;
+            return true;
+        }
+        if (key != "mooncake/ram/peer") return false;
+        ++fetches;
+        if (fail) return false;
+        value["metadata_version"] = version;
+        value["tcp_data_port"] = data_port;
+        value["name"] = "peer";
+        value["protocol"].append("tcp");
+        value["protocol"].append("hip");
+        auto &buffer = value["buffers"][0];
+        buffer["name"] = "cpu:0";
+        buffer["protocol"] = "tcp";
+        buffer["addr"] = 300;
+        buffer["length"] = 100;
+        return true;
+    }
+    bool set(const std::string &, const Json::Value &) override {
+        return false;
+    }
+    bool remove(const std::string &) override { return false; }
+};
+
+class RoutingMetadata : public TransferMetadata {
+   public:
+    explicit RoutingMetadata(std::shared_ptr<RoutingBackend> backend)
+        : TransferMetadata(std::move(backend)) {}
+};
+
+class RestartRouting : public BatchRouting {
+   protected:
+    ScopedMetacache cache{true};
+    std::shared_ptr<RoutingBackend> backend =
+        std::make_shared<RoutingBackend>();
+    std::shared_ptr<RoutingMetadata> metadata =
+        std::make_shared<RoutingMetadata>(backend);
+    MultiTransport router{metadata, local};
+    std::shared_ptr<TransferMetadata::SegmentDesc> old =
+        std::make_shared<TransferMetadata::SegmentDesc>();
+    TransferMetadata::RpcMetaDesc rpc{};
+    Transport::TransferRequest request{};
+
+    void SetUp() override {
+        MultiTransportBatchTestPeer::install(router, "tcp", tcp);
+        old->name = "peer";
+        old->protocol = "tcp,hip";
+        old->metadata_version = 1;
+        auto &buffer = old->buffers.emplace_back();
+        buffer.addr = 100;
+        buffer.length = 100;
+        buffer.protocol = "tcp";
+        auto held = old;
+        metadata->addLocalSegment(1, "peer", std::move(held));
+        ASSERT_EQ(metadata->getRpcMetaEntry("peer", rpc), 0);
+        backend->port = 15798;
+        backend->host = "127.0.0.2";
+        request.target_id = 1;
+        request.target_offset = 300;
+        request.length = 16;
+    }
+
+    void expectMiss(std::vector<Transport::TransferRequest> entries) {
+        auto batch = router.allocateBatchID(entries.size());
+        EXPECT_TRUE(router.submitTransfer(batch, entries).IsInvalidArgument());
+        EXPECT_TRUE(router.freeBatchID(batch).ok());
+    }
+
+    void expectUnchanged() {
+        EXPECT_EQ(metadata->getSegmentDescByID(1), old);
+        ASSERT_EQ(metadata->getRpcMetaEntry("peer", rpc), 0);
+        EXPECT_EQ(rpc.rpc_port, 15059);
+    }
+};
+
+TEST_F(RestartRouting, ConcurrentFailedFetchBacksOffAndRecovers) {
+    backend->fail = true;
+    constexpr int count = 8;
+    std::barrier start(count);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < count; ++i) {
+        threads.emplace_back([&] {
+            start.arrive_and_wait();
+            expectMiss({request});
+        });
+    }
+    for (auto &thread : threads) thread.join();
+    EXPECT_EQ(backend->fetches.load(), 1);
+    expectUnchanged();
+    backend->fail = false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    auto batch = router.allocateBatchID(1);
+    EXPECT_TRUE(router.submitTransfer(batch, {request}).ok());
+    EXPECT_TRUE(router.freeBatchID(batch).ok());
+    EXPECT_EQ(backend->fetches.load(), 2);
+}
+
+TEST_F(RestartRouting, PersistentMissAfterRefreshBacksOff) {
+    request.target_offset = 500;
+    expectMiss({request});
+    expectMiss({request});
+    EXPECT_EQ(backend->fetches.load(), 1);
+    EXPECT_TRUE(tcp->addresses.empty());
+}
+
+TEST_F(RestartRouting, OlderVersionKeepsRpcAndBacksOff) {
+    old->metadata_version = 3;
+    expectMiss({request});
+    expectMiss({request});
+    EXPECT_EQ(backend->fetches.load(), 1);
+    expectUnchanged();
+}
+
+TEST_F(RestartRouting, ConflictingLegacyVersionKeepsRpcAndBacksOff) {
+    backend->version = 1;
+    backend->data_port = 1234;
+    expectMiss({request});
+    expectMiss({request});
+    EXPECT_EQ(backend->fetches.load(), 1);
+    expectUnchanged();
+}
+
+TEST_F(RestartRouting, ForcedLegacyRefreshUsesFreshHostByIdAndName) {
+    backend->data_port = 1234;
+    auto desc = metadata->getSegmentDescByID(1, true);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(desc->tcp_data_host, backend->host);
+    ASSERT_EQ(metadata->getRpcMetaEntry("peer", rpc), 0);
+    EXPECT_EQ(rpc.rpc_port, 15798);
+    backend->host = "127.0.0.3";
+    backend->port = 15799;
+    ++backend->version;
+    desc = metadata->getSegmentDescByName("peer", true);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(desc->tcp_data_host, backend->host);
+    ASSERT_EQ(metadata->getRpcMetaEntry("peer", rpc), 0);
+    EXPECT_EQ(rpc.rpc_port, 15799);
+}
+
+TEST_F(RestartRouting, OldThenNewCannotSubmitStalePrefix) {
+    auto stale = request;
+    stale.target_offset = 100;
+    expectMiss({stale, request});
+    EXPECT_EQ(backend->fetches.load(), 1);
+    EXPECT_TRUE(tcp->addresses.empty());
+}
+
+TEST_F(RestartRouting, NewThenOldCannotSubmitValidPrefix) {
+    auto stale = request;
+    stale.target_offset = 100;
+    expectMiss({request, stale});
+    EXPECT_EQ(backend->fetches.load(), 1);
+    EXPECT_TRUE(tcp->addresses.empty());
+}
+
+TEST_F(BatchRouting, RemoteMissRefreshesRouteAndRpcOnceBeforeSubmission) {
+    ScopedMetacache enable(true);
+    auto backend = std::make_shared<RoutingBackend>();
+    auto metadata = std::make_shared<RoutingMetadata>(backend);
+    MultiTransport router(metadata, local);
+    MultiTransportBatchTestPeer::install(router, "tcp", tcp);
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = "peer";
+    desc->protocol = "tcp,hip";
+    metadata->addLocalSegment(1, "peer", std::move(desc));
+    TransferMetadata::RpcMetaDesc rpc{};
+    ASSERT_EQ(metadata->getRpcMetaEntry("peer", rpc), 0);
+    ASSERT_EQ(rpc.rpc_port, 15059);
+    backend->port = 15798;
+
+    Transport::TransferRequest request{};
+    request.target_id = 1;
+    request.target_offset = 300;
+    request.length = 16;
+    auto batch = router.allocateBatchID(2);
+    ASSERT_TRUE(router.submitTransfer(batch, {request, request}).ok());
+    EXPECT_TRUE(router.freeBatchID(batch).ok());
+    EXPECT_EQ(backend->fetches.load(), 1);
+    EXPECT_EQ(tcp->addresses, (std::vector<uint64_t>{300, 300}));
+    ASSERT_EQ(metadata->getRpcMetaEntry("peer", rpc), 0);
+    EXPECT_EQ(rpc.rpc_port, 15798);
+
+    // A persistent miss must not loop or submit the valid prefix.
+    auto invalid = request;
+    invalid.target_offset = 500;
+    batch = router.allocateBatchID(2);
+    EXPECT_TRUE(
+        router.submitTransfer(batch, {request, invalid}).IsInvalidArgument());
+    EXPECT_TRUE(router.freeBatchID(batch).ok());
+    EXPECT_EQ(backend->fetches.load(), 1);
+    EXPECT_EQ(tcp->addresses.size(), 2u);
+}
+
 TEST_F(BatchRouting, MixedProtocolSameTargetStillRoutesByAddress) {
     auto desc = add(1, "rdma,tcp");
     TransferMetadata::BufferDesc a;

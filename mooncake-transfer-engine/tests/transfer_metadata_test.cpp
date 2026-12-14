@@ -1303,6 +1303,36 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
     EXPECT_EQ(client.getSegmentDescByName(name), nullptr);
 }
 
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       ReusedNameFetchesNewRpcPortAfterEviction) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    const std::string name = "restarted";
+    ASSERT_TRUE(seedRemoteSegment(client, name));
+    const auto old_id = client.getSegmentID(name);
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = "127.0.0.1";
+    rpc.rpc_port = 15059;
+    ASSERT_EQ(client.addRpcMetaEntry(name, rpc), 0);
+    ASSERT_EQ(client.getRpcMetaEntry(name, rpc), 0);
+
+    plugin->drop("mooncake/ram/" + name);
+    plugin->drop("mooncake/rpc_meta/" + name);
+    ASSERT_EQ(client.syncSegmentCache(""), 0);
+    ASSERT_EQ(client.getRpcMetaEntry(name, rpc), 0);
+    EXPECT_EQ(rpc.rpc_port, 15059);
+    ASSERT_EQ(client.syncSegmentCache(""), 0);
+    EXPECT_EQ(client.getSegmentDescByID(old_id), nullptr);
+
+    rpc.rpc_port = 15798;
+    ASSERT_EQ(client.addRpcMetaEntry(name, rpc), 0);
+    ASSERT_TRUE(seedRemoteSegment(client, name));
+    EXPECT_NE(client.getSegmentID(name), old_id);
+    ASSERT_EQ(client.getRpcMetaEntry(name, rpc), 0);
+    EXPECT_EQ(rpc.rpc_port, 15798);
+}
+
 // Transient-failure guard: a segment that fails once and then succeeds on the
 // next cycle must NOT be invalidated -- the successful fetch resets its
 // streak. Guards against an erase-on-first-failure regression.
