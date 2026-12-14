@@ -1638,6 +1638,7 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
                 name_it->second != LOCAL_SEGMENT_ID) {
                 segment_id_to_desc_map_.erase(name_it->second);
                 segment_name_to_id_map_.erase(name_it);
+                updated_names.push_back(name);
                 ++invalidated_count;
                 LOG(WARNING)
                     << "Invalidated stale segment cache entry, name=" << name;
@@ -1648,7 +1649,7 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
 
     // RPC locations are cached independently from segment descriptors under
     // the same logical segment name. Invalidate them only after a descriptor
-    // update passes version checks.
+    // update passes version checks or a stale segment is removed.
     {
         RWSpinlock::WriteGuard guard(rpc_meta_lock_);
         for (const auto &name : updated_names) {
@@ -1736,18 +1737,28 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
         auto segment_desc = getSegmentDesc(segment_name);
         if (!segment_desc) return nullptr;
 
-        // Update cache with write lock
-        RWSpinlock::WriteGuard guard(segment_lock_);
-        auto old_iter = segment_id_to_desc_map_.find(segment_id);
-        auto old_desc = old_iter == segment_id_to_desc_map_.end()
-                            ? nullptr
-                            : old_iter->second;
-        if (!shouldInstallFetchedSegmentDesc(segment_name, segment_id, old_desc,
-                                             segment_desc)) {
-            return old_desc;
+        bool invalidate_rpc = false;
+        {
+            RWSpinlock::WriteGuard guard(segment_lock_);
+            auto it = segment_id_to_desc_map_.find(segment_id);
+            // Polling may have retired this ID while the fetch was in flight.
+            if (it == segment_id_to_desc_map_.end()) return nullptr;
+            const auto &old_desc = it->second;
+            if (!shouldInstallFetchedSegmentDesc(segment_name, segment_id,
+                                                 old_desc, segment_desc)) {
+                return old_desc;
+            }
+            invalidate_rpc =
+                segment_desc->metadata_version > old_desc->metadata_version ||
+                *old_desc != *segment_desc;
+            it->second = segment_desc;
+            segment_failure_counts_.erase(segment_name);
         }
-        segment_id_to_desc_map_[segment_id] = segment_desc;
-        return segment_id_to_desc_map_[segment_id];
+        if (invalidate_rpc) {
+            RWSpinlock::WriteGuard guard(rpc_meta_lock_);
+            rpc_meta_map_.erase(segment_name);
+        }
+        return segment_desc;
     } else {
         RWSpinlock::ReadGuard guard(segment_lock_);
         if (!segment_id_to_desc_map_.count(segment_id)) return nullptr;

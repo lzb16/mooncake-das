@@ -914,7 +914,8 @@ Status MultiTransport::selectTransports(
 
 Status MultiTransport::selectTransport(const TransferRequest& entry,
                                        Transport*& transport,
-                                       bool* allows_reuse) {
+                                       bool* allows_reuse,
+                                       [[maybe_unused]] bool allow_refresh) {
     auto target_segment_desc = metadata_->getSegmentDescByID(entry.target_id);
     if (!target_segment_desc) {
         if (allows_reuse) *allows_reuse = false;
@@ -988,6 +989,23 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
             }
         }
         if (chosen.empty()) {
+            // A restarted peer may reuse the name with a new address range.
+            // Recheck after locking so concurrent misses share the refresh.
+            if (allow_refresh && globalConfig().metacache &&
+                entry.target_id != LOCAL_SEGMENT_ID) {
+                auto& lock = route_refresh_locks_[entry.target_id %
+                                                  route_refresh_locks_.size()];
+                std::lock_guard<std::mutex> guard(lock);
+                auto current = metadata_->getSegmentDescByID(entry.target_id);
+                if (current == target_segment_desc) {
+                    current =
+                        metadata_->getSegmentDescByID(entry.target_id, true);
+                }
+                if (current && current != target_segment_desc) {
+                    return selectTransport(entry, transport, allows_reuse,
+                                           false);
+                }
+            }
             return Status::InvalidArgument(
                 "No matching buffer for target offset in multi-protocol "
                 "segment " +

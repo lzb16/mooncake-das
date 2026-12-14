@@ -15,6 +15,7 @@
 #ifndef MULTI_TRANSPORT_H_
 #define MULTI_TRANSPORT_H_
 
+#include <array>
 #include <condition_variable>
 #include <functional>
 #include <map>
@@ -132,7 +133,8 @@ class MultiTransport {
     // `target_id`. False for mixed-protocol segments (comma in `protocol`) and
     // invalid IDs. Passing nullptr skips the flag.
     Status selectTransport(const TransferRequest &entry, Transport *&transport,
-                           bool *allows_reuse = nullptr);
+                           bool *allows_reuse = nullptr,
+                           bool allow_refresh = true);
 
     Status tryFreeBatchID(BatchID batch_id,
                           const std::function<void()> &before_delete);
@@ -149,6 +151,10 @@ class MultiTransport {
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
+#ifdef ENABLE_MULTI_PROTOCOL
+    // Only taken on a remote routing miss, never on a cache hit.
+    std::array<std::mutex, 64> route_refresh_locks_;
+#endif
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
 
