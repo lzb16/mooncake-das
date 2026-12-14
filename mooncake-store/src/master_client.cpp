@@ -1172,6 +1172,9 @@ tl::expected<long, ErrorCode> MasterClient::RemoveAll(bool force) {
 
     auto result = invoke_rpc<&WrappedMasterService::RemoveAll, long>(
         force, tenant_id_.value());
+    if (result && *result < 0) {
+        result = tl::make_unexpected(fromInt(static_cast<int32_t>(*result)));
+    }
     timer.LogResponseExpected(result);
     return result;
 }
