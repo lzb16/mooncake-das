@@ -3802,7 +3802,7 @@ TEST_F(MasterServiceHATest, EmptyRemountRebindsOmittedStorageToNewRecord) {
     // A fresh record alone is insufficient: old segments can still belong to
     // this UUID and need rebinding by the exclusive recovery path.
     const auto replacement = std::make_shared<ClientLivenessRecord>(
-        ClientLivenessRecord::Clock::now());
+        owner, ClientLivenessRecord::Clock::now());
     {
         std::unique_lock lock(MasterServiceTestPeer::ClientMutex(service));
         MasterServiceTestPeer::ClientLivenessRecords(service).at(owner) =

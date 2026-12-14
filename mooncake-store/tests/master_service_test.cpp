@@ -5419,7 +5419,7 @@ TEST_F(MasterServiceTest, WaitingReMountOnlyTemporarilyDelaysObjectRequests) {
     EXPECT_EQ(write_status, std::future_status::ready);
     ASSERT_EQ(ping_status, std::future_status::ready);
     auto [state_read_available, ping] = heartbeat.get();
-    EXPECT_FALSE(state_read_available);
+    EXPECT_TRUE(state_read_available);
     ASSERT_TRUE(ping);
     EXPECT_EQ(ping->client_status, ClientStatus::OK);
     EXPECT_EQ(remount.wait_for(std::chrono::seconds(2)),
@@ -7521,6 +7521,38 @@ TEST_F(MasterServiceTest, DfsRootGuardDoesNotOverwriteMismatchedIdentity) {
     std::filesystem::remove_all(root);
 }
 
+TEST_F(MasterServiceTest, QueuedStateWriterAllowsEmptyReMountAndDfsPing) {
+    const auto root = MakeDfsTestRoot("dfs_ping_while_writer_queued");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "false");
+    ScopedEnvVar guard_interval("MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS",
+                                "3600");
+    {
+        MasterService service;
+        const auto epoch = service.GetDfsMasterEpoch();
+        ASSERT_NE(epoch, UUID{});
+        const auto client = generate_uuid();
+        // Publish a waiting writer without taking the mutex exclusively.
+        const auto writer =
+            MasterServiceTestPeer::MarkMasterStateWriterWaiting(service);
+        auto reader = MasterServiceTestPeer::LockMasterStateForRead(service);
+        auto remount_and_ping = std::async(std::launch::async, [&] {
+            auto remount = service.ReMountSegment({}, client);
+            return std::make_pair(std::move(remount), service.Ping(client));
+        });
+        const auto status = remount_and_ping.wait_for(std::chrono::seconds(3));
+        reader.unlock();
+        ASSERT_EQ(status, std::future_status::ready);
+        auto [remount, ping] = remount_and_ping.get();
+        ASSERT_TRUE(remount);
+        ASSERT_TRUE(ping);
+        EXPECT_EQ(ping->client_status, ClientStatus::OK);
+        ASSERT_TRUE(ping->dfs_root_binding.has_value());
+        EXPECT_EQ(ping->dfs_root_binding->epoch, epoch);
+    }
+    std::filesystem::remove_all(root);
+}
+
 TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
     const auto root = MakeDfsTestRoot("retry_after_recovery");
     const auto saved_root = root + "_saved";
@@ -7598,7 +7630,10 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
     }
 
     {
-        MasterService service;
+        // The retry waits for several DFS recovery transitions without Ping.
+        const auto service_config =
+            MasterServiceConfig::builder().set_client_live_ttl_sec(180).build();
+        MasterService service(service_config);
         EXPECT_FALSE(service.UsesDfsBucketAllocator());
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;

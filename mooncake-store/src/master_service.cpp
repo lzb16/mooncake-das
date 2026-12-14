@@ -1482,10 +1482,8 @@ bool MasterService::ShouldYieldDfsRegistration() const {
 
 std::shared_lock<std::shared_mutex> MasterService::TryLockMasterStateForRead()
     const {
-    if (HasWaitingMasterStateWriter()) return {};
-    std::shared_lock lock(master_state_mutex_, std::try_to_lock);
-    if (HasWaitingMasterStateWriter()) return {};
-    return lock;
+    // Ping and shared ReMount only depend on the mutex being available now.
+    return std::shared_lock(master_state_mutex_, std::try_to_lock);
 }
 
 auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
