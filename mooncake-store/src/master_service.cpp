@@ -13077,25 +13077,32 @@ void MasterService::DfsEvictionThreadFunc() {
             const bool tuning_changed =
                 dfs_eviction_tuning_changed_.exchange(
                     false, std::memory_order_acq_rel);
-            if (tuning_changed || steady_now >= next_dfs_eviction_time) {
+            const bool maintenance_due =
+                tuning_changed || steady_now >= next_dfs_eviction_time;
+            const bool recovery_flush_requested =
+                bucket && dfs_recovery_flush_requested_.exchange(
+                              false, std::memory_order_acq_rel);
+            if (maintenance_due) {
                 if (DfsWriteAllowed() && allocator->IsEvictionEnabled()) {
                     RunDfsEviction();
                 } else if (bucket && DfsReadAllowed()) {
                     bucket->RetryFailedEvictions();
                 }
-                // Free() defers its metadata write so it never fsyncs under a
-                // key lock. Flush once per tick after eviction frees space,
-                // including when eviction is disabled so deferred tombstones
-                // still become durable.
-                if (bucket) {
-                    bool root_needs_recovery;
-                    {
-                        std::lock_guard lock(dfs_root_guard_mutex_);
-                        root_needs_recovery = dfs_root_recovery_needed_;
-                    }
-                    if (!root_needs_recovery) bucket->FlushDirtyMetadata();
-                    if (DfsReadAllowed()) bucket->RetryRecoveryCleanup();
+            }
+            // Free() defers its metadata write to keep fsync out of key locks.
+            // Recovery discards can request a flush before the next tick.
+            if (bucket && (maintenance_due || recovery_flush_requested)) {
+                bool root_needs_recovery;
+                {
+                    std::lock_guard lock(dfs_root_guard_mutex_);
+                    root_needs_recovery = dfs_root_recovery_needed_;
                 }
+                if (!root_needs_recovery) bucket->FlushDirtyMetadata();
+                if (maintenance_due && DfsReadAllowed()) {
+                    bucket->RetryRecoveryCleanup();
+                }
+            }
+            if (maintenance_due) {
                 // A runtime interval update wakes the next maintenance
                 // decision promptly; the new value is used for its deadline.
                 next_dfs_eviction_time = std::chrono::steady_clock::now() +

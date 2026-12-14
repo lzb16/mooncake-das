@@ -8078,11 +8078,15 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
         ASSERT_FALSE(skipped_remove);
         EXPECT_EQ(skipped_remove.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
-        // The first allocation can sync the tombstones as it creates a bucket.
+        // An unrelated key can write while the skipped key is still fenced.
         auto fresh = service.PutStart(context.client_id, "deadline_fresh",
                                       TenantId::Default(), 4096, config);
         ASSERT_TRUE(fresh) << toString(fresh.error());
         EXPECT_NE(FindDfsDescriptor(*fresh), nullptr);
+        auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
+        EXPECT_TRUE(allocator.HasPendingRecoveryDiscard(skipped_key));
+        // The maintenance thread is stopped for this test; run its flush here.
+        ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);
         auto replacement = service.PutStart(context.client_id, skipped_key,
                                             TenantId::Default(), 4096, config);
         ASSERT_TRUE(replacement) << toString(replacement.error());

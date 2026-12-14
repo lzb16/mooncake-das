@@ -1251,42 +1251,68 @@ TEST(ImmutableBucketAllocatorTest, DataStatErrorKeepsKnownNewestVersion) {
     EXPECT_EQ(restarted.GetBucketIdForKey("healthy"), 3);
 }
 
-TEST(ImmutableBucketAllocatorTest, SkippedRecoveryKeyWaitsForDurableDiscard) {
-    TempDir tmp("bucket_recovery_skipped_key");
-    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
-    auto snapshot = MakeMetadataSnapshot(0, "skipped", 0, 1);
-    auto retained = MakeMetadataSnapshot(0, "retained", kAlignment, 2);
-    snapshot.entries.push_back(retained.entries.front());
-    snapshot.append_offset = retained.append_offset;
-    ASSERT_TRUE(WriteBucketMetadata(tmp, snapshot));
-    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
-    {
-        ImmutableBucketAllocator allocator;
-        ASSERT_TRUE(allocator.Init(config));
-        const auto candidates = allocator.TakeRecoveredReplicas();
-        const auto selected = std::find_if(
-            candidates.begin(), candidates.end(),
-            [](const auto& replica) { return replica.key == "skipped"; });
-        ASSERT_NE(selected, candidates.end());
-        allocator.DiscardUnregisteredRecoveredReplicas(
-            std::span<const ImmutableBucketAllocator::RecoveredReplica>(
-                &*selected, 1));
-        EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
-        EXPECT_FALSE(allocator.HasPendingRecoveryDiscard("retained"));
-        const auto duplicate = allocator.Allocate("skipped", 100);
-        ASSERT_FALSE(duplicate);
-        EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
-        // Creating the next bucket flushes the sealed bucket's metadata.
-        ASSERT_TRUE(allocator.Allocate("fresh", 100));
-        EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
-        ASSERT_TRUE(allocator.Allocate("skipped", 100));
-    }
+TEST(ImmutableBucketAllocatorTest,
+     RolloverLeavesRecoveryDiscardsForMaintenance) {
+    for (const size_t ready_target : {0u, 1u}) {
+        SCOPED_TRACE(ready_target);
+        TempDir tmp("bucket_recovery_skipped_keys");
+        ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+        ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+        auto snapshot = MakeMetadataSnapshot(0, "skipped", 0, 1);
+        auto retained = MakeMetadataSnapshot(0, "retained", kAlignment, 2);
+        snapshot.entries.push_back(retained.entries.front());
+        snapshot.append_offset = retained.append_offset;
+        ASSERT_TRUE(WriteBucketMetadata(tmp, snapshot));
+        ASSERT_TRUE(WriteBucketMetadata(
+            tmp, MakeMetadataSnapshot(1, "also_skipped", 0, 3)));
+        auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+        config.ready_bucket_target = ready_target;
+        {
+            ImmutableBucketAllocator allocator;
+            ASSERT_TRUE(allocator.Init(config));
+            auto candidates = allocator.TakeRecoveredReplicas();
+            std::erase_if(candidates, [](const auto& replica) {
+                return replica.key == "retained";
+            });
+            ASSERT_EQ(candidates.size(), 2u);
+            allocator.DiscardUnregisteredRecoveredReplicas(candidates);
+            EXPECT_FALSE(allocator.HasPendingRecoveryDiscard("retained"));
 
-    ImmutableBucketAllocator restarted;
-    ASSERT_TRUE(restarted.Init(config));
-    const auto recovered = restarted.TakeRecoveredReplicas();
-    ASSERT_EQ(recovered.size(), 1u);
-    EXPECT_EQ(recovered.front().key, "retained");
+            if (ready_target != 0) {
+                ASSERT_TRUE(
+                    ImmutableBucketAllocatorTestPeer::WaitForReadyBucket(
+                        allocator));
+            }
+            const auto full_bucket =
+                allocator.Allocate("full", kBucketCapacity);
+            ASSERT_TRUE(full_bucket);
+            if (ready_target != 0) {
+                ASSERT_TRUE(
+                    ImmutableBucketAllocatorTestPeer::WaitForReadyBucket(
+                        allocator));
+            }
+            const auto fresh = allocator.Allocate("fresh", 100);
+            ASSERT_TRUE(fresh);
+            ASSERT_NE(fresh->shard_idx, full_bucket->shard_idx);
+            EXPECT_TRUE(std::filesystem::exists(
+                BucketMetaFile(tmp, full_bucket->shard_idx)));
+            EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
+            EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("also_skipped"));
+            const auto duplicate = allocator.Allocate("skipped", 100);
+            ASSERT_FALSE(duplicate);
+            EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+
+            EXPECT_EQ(allocator.FlushDirtyMetadata(), 2u);
+            EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
+            ASSERT_TRUE(allocator.Allocate("skipped", 100));
+        }
+
+        ImmutableBucketAllocator restarted;
+        ASSERT_TRUE(restarted.Init(config));
+        const auto recovered = restarted.TakeRecoveredReplicas();
+        ASSERT_EQ(recovered.size(), 1u);
+        EXPECT_EQ(recovered.front().key, "retained");
+    }
 }
 
 TEST(ImmutableBucketAllocatorTest, RecoveredReplicaVersionPredatesHandoff) {

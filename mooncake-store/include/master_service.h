@@ -1930,6 +1930,7 @@ class MasterService {
     std::thread dfs_eviction_thread_;
     std::atomic<bool> eviction_running_{false};
     std::atomic<bool> dfs_eviction_tuning_changed_{false};
+    std::atomic<bool> dfs_recovery_flush_requested_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
 

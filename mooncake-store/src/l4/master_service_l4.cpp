@@ -1654,6 +1654,10 @@ void MasterService::RunDfsBucketRecovery(
                                        skipped_at_deadline);
         SetDfsBucketRecoveryPhase(registered ? DfsRecoveryPhase::kComplete
                                              : DfsRecoveryPhase::kUnavailable);
+        if (registered && recovery->allocator->HasPendingRecoveryDiscards()) {
+            dfs_recovery_flush_requested_.store(true,
+                                                std::memory_order_release);
+        }
     }
     if (!registered) {
         static DfsLogLimiter failure_log_limiter;
@@ -2036,8 +2040,8 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
     if (!can_register()) return std::nullopt;
     const size_t skipped = candidates.size() - recovery.processed;
     if (skipped != 0) {
-        // Fence unfinished keys before opening writes. The allocator's normal
-        // metadata flush durably removes them and releases each key fence.
+        // Fence unfinished keys before opening writes. The DFS maintenance
+        // thread durably removes them and releases each key fence.
         const auto pending =
             std::span<const ImmutableBucketAllocator::RecoveredReplica>(
                 candidates);

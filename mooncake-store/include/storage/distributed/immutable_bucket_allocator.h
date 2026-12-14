@@ -698,9 +698,12 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void MarkMetaDirty(BucketState& bucket) const;
 
     // Seals the currently active bucket - it stops accepting allocations - and
-    // marks it for persistence. Requires `pool_mutex_`, without `buckets_mutex_`
-    // or any `BucketState::mutex`.
-    void SealActiveBucketLocked();
+    // returns the bucket marked for persistence, if any. Requires
+    // `pool_mutex_`, without `buckets_mutex_` or any `BucketState::mutex`.
+    BucketPtr SealActiveBucketLocked();
+
+    // A null target selects the full maintenance sweep.
+    size_t FlushDirtyMetadata(const BucketPtr& only_bucket);
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
     // Reserves identity under `pool_mutex_`, preallocates outside it, then
@@ -714,7 +717,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void RollbackBucketPublicationLocked(int64_t bucket_id,
                                          const BucketPtr& bucket);
     size_t EffectiveReadyTargetLocked() const;
-    BucketPtr PromoteReadyBucketLocked();
+    bool PromoteReadyBucketLocked(BucketPtr& sealed_bucket);
     bool ActiveBucketHasSpaceLocked(uint64_t required,
                                     BucketPtr* bucket = nullptr,
                                     uint64_t allocation_alignment = 0) const;
