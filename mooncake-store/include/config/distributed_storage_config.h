@@ -51,7 +51,9 @@ struct DistributedStorageConfig {
     // When false, retain old bucket files without recovering their replicas.
     // max_bucket_count then budgets only buckets created by this process.
     bool bucket_recovery_enabled = false;
-    // Time budget before opening reads once the async allocator is ready.
+    // Budget from background recovery start, including allocator preparation.
+    // The deadline stops admission of new registration groups. Retries of the
+    // same allocator keep the original deadline.
     int bucket_recovery_timeout_ms = 30 * 60 * 1000;
     // Parallelism for reading, merging, and registering recovered replicas.
     int bucket_recovery_read_threads = 8;

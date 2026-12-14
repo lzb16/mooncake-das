@@ -826,8 +826,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     tl::expected<void, ErrorCode> DeleteBucketFiles(int64_t bucket_id);
 
-    uint64_t UsedBytesLocked() const;
-
     std::string fsdir_;
     std::string fs_adapter_type_;
     std::unique_ptr<FileSystemAdapter> fs_adapter_;

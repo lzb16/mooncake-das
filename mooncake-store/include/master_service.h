@@ -1772,7 +1772,8 @@ class MasterService {
     };
     struct DfsBucketRecovery;
     void SetDfsBucketRecoveryPhase(DfsRecoveryPhase phase);
-    void RecordDfsBucketRecoveryOutcome(ErrorCode error);
+    void RecordDfsBucketRecoveryOutcome(ErrorCode error,
+                                        size_t skipped_at_deadline = 0);
     void StartDfsBucketRecovery(
         std::shared_ptr<ImmutableBucketAllocator> allocator,
         bool rebuild_metadata, const DistributedStorageConfig& config,
@@ -1781,8 +1782,8 @@ class MasterService {
     void RunDfsBucketRecovery(
         const std::shared_ptr<DfsBucketRecovery>& recovery,
         std::stop_token stop, bool rebuild_metadata);
-    bool RegisterRecoveredDfsReplicas(DfsBucketRecovery& recovery,
-                                      std::stop_token stop);
+    std::optional<size_t> RegisterRecoveredDfsReplicas(
+        DfsBucketRecovery& recovery, std::stop_token stop);
     bool DfsBucketMetadataRecoveryPending() const;
     bool DfsRecoveryDiscardPending(const std::string& key) const;
     bool DfsRecoveryDiscardsPending() const;

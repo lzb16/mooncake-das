@@ -2819,17 +2819,13 @@ uint64_t ImmutableBucketAllocator::GetTotalCapacity() const {
     return static_cast<uint64_t>(CapacityBucketCount()) * bucket_capacity_;
 }
 
-uint64_t ImmutableBucketAllocator::UsedBytesLocked() const {
+uint64_t ImmutableBucketAllocator::GetUsedBytes() const {
     // Physical reservation, not live bytes: an append-only bucket keeps its
     // whole reserved prefix until the bucket itself is evicted.
-    return total_used_bytes_.load(std::memory_order_relaxed) +
+    return total_used_bytes_.load(std::memory_order_acquire) +
            static_cast<uint64_t>(
                pending_retired_bucket_count_.load(std::memory_order_acquire)) *
                bucket_capacity_;
-}
-
-uint64_t ImmutableBucketAllocator::GetUsedBytes() const {
-    return total_used_bytes_.load(std::memory_order_acquire);
 }
 
 tl::expected<ImmutableBucketAllocator::MaxBucketCountResult, ErrorCode>
@@ -3529,7 +3525,7 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
                       bucket_capacity_;
         if (capacity == 0) return pending;
 
-        const uint64_t total_used = UsedBytesLocked();
+        const uint64_t total_used = GetUsedBytes();
         const uint64_t deleting_bytes =
             async_delete_bytes_.load(std::memory_order_acquire);
         const uint64_t effective_used =

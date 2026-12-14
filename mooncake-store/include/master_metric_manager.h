@@ -157,7 +157,8 @@ class MasterMetricManager {
     void add_dfs_bucket_pending_deletion(int64_t count, int64_t bytes);
     void inc_dfs_bucket_delete_failures();
     void set_dfs_bucket_recovery_phase(uint8_t phase);
-    void set_dfs_bucket_recovery_outcome(size_t failures, ErrorCode error);
+    void set_dfs_bucket_recovery_outcome(size_t failures, ErrorCode error,
+                                         size_t skipped_at_deadline);
     void set_dfs_bucket_recovery_progress(size_t processed, size_t candidates);
     void add_dfs_bucket_recovery_processed(size_t count);
     void add_dfs_bucket_recovery_isolated(size_t count);
@@ -689,6 +690,7 @@ class MasterMetricManager {
     ylt::metric::gauge_t dfs_bucket_recovery_phase_;
     ylt::metric::gauge_t dfs_bucket_recovery_consecutive_failures_;
     ylt::metric::gauge_t dfs_bucket_recovery_last_error_;
+    ylt::metric::gauge_t dfs_bucket_recovery_skipped_at_deadline_;
     ylt::metric::gauge_t dfs_bucket_recovery_processed_;
     ylt::metric::gauge_t dfs_bucket_recovery_candidates_;
     ylt::metric::counter_t dfs_bucket_recovery_isolated_;

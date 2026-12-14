@@ -72,6 +72,10 @@ namespace mooncake {
 
 namespace {
 
+constexpr auto kRemountPriorityWindow = std::chrono::milliseconds(50);
+constexpr auto kRemountPriorityGap = std::chrono::milliseconds(150);
+constexpr auto kRemountLockWaitLimit = std::chrono::seconds(2);
+
 uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
     if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
         return std::numeric_limits<uint64_t>::max();
@@ -1427,10 +1431,9 @@ MasterService::LockMasterStateExclusively() {
 MasterService::RemountStateWait::RemountStateWait(MasterService& service)
     : service_(service) {
     std::lock_guard lock(service_.remount_priority_mutex_);
-    // Give overlapping remounts one window, even if new clients keep joining.
     if (service_.master_state_waiting_remounts_.load() == 0) {
         service_.remount_priority_until_.store(
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(50),
+            std::chrono::steady_clock::now() + kRemountPriorityWindow,
             std::memory_order_relaxed);
     }
     // Publish the deadline before new readers observe the first waiter.
@@ -1488,35 +1491,42 @@ std::shared_lock<std::shared_mutex> MasterService::TryLockMasterStateForRead()
 auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                                    const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
-    std::unique_lock readiness_lock(remount_readiness_mutex_, std::defer_lock);
-    if (http_metadata_server_ || !http_metadata_remote_url_.empty()) {
-        // Even a duplicate remount response can trigger HTTP republication.
-        readiness_lock.lock();
-    }
     // Return whether this request first published readiness. Both paths share
     // the existing post-lock logging, while duplicates remain idempotent.
     bool require_exclusive = false;
     bool retry_locks = false;
     std::optional<RemountStateWait> waiting_writer;
+    const auto retry = [&]() -> tl::expected<bool, ErrorCode> {
+        retry_locks = true;
+        return false;
+    };
     const auto attempt_remount = [&]() -> tl::expected<bool, ErrorCode> {
-        std::unique_lock<std::shared_mutex> client_lock(client_mutex_);
+        // Keep all the outer locks within one attempt so they are released
+        // before retrying, including on the shared readiness path.
+        std::unique_lock readiness_lock(remount_readiness_mutex_,
+                                        std::defer_lock);
+        if (!require_exclusive &&
+            (http_metadata_server_ || !http_metadata_remote_url_.empty()) &&
+            !readiness_lock.try_lock()) {
+            return retry();
+        }
+        std::unique_lock client_lock(client_mutex_, std::try_to_lock);
+        if (!client_lock) return retry();
         if (!require_exclusive && enable_oplog_ && ordered_oplog_writer_ &&
             !readiness_lock.owns_lock() && !ok_client_.contains(client_id)) {
-            // Only first readiness submits MOUNT. Wait for active UNMOUNT
-            // submission without holding client or state locks, then check
-            // the current liveness record and readiness under client_mutex_.
+            // Only first readiness submits MOUNT. Respect the readiness,
+            // client, state lock order when retrying alongside UNMOUNT.
             client_lock.unlock();
-            readiness_lock.lock();
-            client_lock.lock();
+            if (!readiness_lock.try_lock() || !client_lock.try_lock()) {
+                return retry();
+            }
         }
         const auto record_it = client_liveness_records_.find(client_id);
         const bool record_inserted =
             record_it == client_liveness_records_.end();
-        if (record_inserted && !require_exclusive) {
+        if (record_inserted && !segments.empty() && !require_exclusive) {
             require_exclusive = true;
-            retry_locks = true;
-            if (readiness_lock.owns_lock()) readiness_lock.unlock();
-            return false;
+            return retry();
         }
         const auto record =
             record_inserted ? std::make_shared<ClientLivenessRecord>(
@@ -1535,29 +1545,39 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
             if (!snapshot_write.try_lock()) {
                 if (!waiting_writer) {
                     waiting_writer.emplace(*this);
+                } else {
+                    // Give a long-lived waiter another chance to acquire
+                    // state, with a gap for object requests and registration.
+                    const auto now = std::chrono::steady_clock::now();
+                    auto until =
+                        remount_priority_until_.load(std::memory_order_relaxed);
+                    if (now - until >= kRemountPriorityGap) {
+                        remount_priority_until_.compare_exchange_strong(
+                            until, now + kRemountPriorityWindow,
+                            std::memory_order_relaxed);
+                    }
                 }
-                retry_locks = true;
-                return false;
+                return retry();
             }
             waiting_writer.reset();
         } else {
             snapshot_read = TryLockMasterStateForRead();
-            if (!snapshot_read.owns_lock()) {
-                retry_locks = true;
-                return false;
-            }
+            if (!snapshot_read.owns_lock()) return retry();
         }
         if (record_inserted) {
             client_liveness_records_.emplace(client_id, record);
             MasterMetricManager::instance().client_liveness_record_created();
         }
-        const auto reject = [&](ErrorCode error) {
+        const auto discard_new_record = [&] {
             if (record_inserted) {
                 client_liveness_records_.erase(client_id);
                 MasterMetricManager::instance()
                     .on_client_liveness_record_removed(
                         ClientLivenessState::ACTIVE);
             }
+        };
+        const auto reject = [&](ErrorCode error) {
+            discard_new_record();
             return tl::make_unexpected(error);
         };
         const auto validate_segments = [&](const ScopedSegmentAccess& access) {
@@ -1592,10 +1612,9 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 return true;
             }
             if (!require_exclusive) {
+                discard_new_record();
                 require_exclusive = true;
-                retry_locks = true;
-                if (readiness_lock.owns_lock()) readiness_lock.unlock();
-                return false;
+                return retry();
             }
         }
 
@@ -1865,9 +1884,10 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         ok_client_.insert(client_id);
         return true;
     };
-    auto remounted = attempt_remount();
     const auto retry_start = std::chrono::steady_clock::now();
+    const auto retry_deadline = retry_start + kRemountLockWaitLimit;
     constexpr auto kLongStateLockWait = std::chrono::seconds(1);
+    auto remounted = attempt_remount();
     bool long_wait_reported = false;
     while (retry_locks) {
         const auto now = std::chrono::steady_clock::now();
@@ -1884,11 +1904,15 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                     << ", suppressed=" << *suppressed;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_until(
+            std::min(now + std::chrono::milliseconds(1), retry_deadline));
+        if (std::chrono::steady_clock::now() >= retry_deadline) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
         retry_locks = false;
         remounted = attempt_remount();
     }
-    if (readiness_lock.owns_lock()) readiness_lock.unlock();
     if (!remounted) {
         return tl::make_unexpected(remounted.error());
     }
@@ -13316,14 +13340,7 @@ auto MasterService::PutStartInternal(
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
-            const bool recovering_dfs_only =
-                config.replica_num > 0 && DfsBucketMetadataRecoveryPending() &&
-                !DfsReadAllowed() && !HasReadableReplica(metadata) &&
-                metadata.HasReplica([](const Replica& replica) {
-                    return replica.is_dfs_replica() && replica.is_completed();
-                });
-            if (config.backfill_missing_replicas.value_or(false) ||
-                recovering_dfs_only) {
+            if (config.backfill_missing_replicas.value_or(false)) {
                 if (metadata.HasReplica(&Replica::fn_is_completed)) {
                     auto backfilled = BackfillExistingObject(
                         accessor, client_id, slice_length, config, *plan, now,

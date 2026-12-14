@@ -3775,6 +3775,25 @@ TEST_F(MasterServiceHATest,
     }
 }
 
+TEST_F(MasterServiceHATest, RemountReturnsRetryableErrorWhileStateIsBusy) {
+    MasterService service;
+    const auto client = generate_uuid();
+    const auto segment = MakeSegment("bounded_remount_wait");
+    std::future<tl::expected<void, ErrorCode>> remount;
+    std::shared_lock state_reader(
+        MasterServiceTestPeer::MasterStateMutex(service));
+    remount = std::async(std::launch::async, [&] {
+        return service.ReMountSegment({segment}, client);
+    });
+    const auto status = remount.wait_for(std::chrono::seconds(4));
+    state_reader.unlock();
+    ASSERT_EQ(status, std::future_status::ready);
+    const auto result = remount.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_TRUE(service.ReMountSegment({segment}, client));
+}
+
 TEST_F(MasterServiceHATest, EmptyRemountRebindsOmittedStorageToNewRecord) {
     MasterService service;
     const UUID owner = generate_uuid();

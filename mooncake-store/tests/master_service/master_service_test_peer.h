@@ -118,6 +118,11 @@ class MasterServiceTestPeer {
         return service.HasWaitingMasterStateWriter();
     }
 
+    static auto MarkMasterStateWriterWaiting(MasterService& service) {
+        return MasterService::MasterStateWriterWait(
+            service.master_state_waiting_writers_);
+    }
+
     static bool TryMasterStateReadLock(MasterService& service) {
         return service.TryLockMasterStateForRead().owns_lock();
     }
