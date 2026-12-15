@@ -712,7 +712,10 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                    << root;
         return false;
     }
-    UUID new_epoch = generate_uuid();
+    // Allocate before entering the commit barrier. Splice preserves the
+    // snapshot address and cannot fail after the allocator has changed.
+    std::list<UUID> pending_epoch{generate_uuid()};
+    const UUID* new_epoch = &pending_epoch.front();
     if (dfs_root_recovery_before_commit_hook_) {
         dfs_root_recovery_before_commit_hook_();
     }
@@ -734,8 +737,8 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             dfs_allocator_.store(replacement_ptr);
             retired_dfs_allocators_.push_back(std::move(old_allocator));
         }
-        std::lock_guard<std::mutex> epoch_lock(dfs_epoch_mutex_);
-        dfs_snapshot_epoch_ = new_epoch;
+        dfs_epoch_history_.splice(dfs_epoch_history_.end(), pending_epoch);
+        dfs_snapshot_epoch_.store(new_epoch, std::memory_order_release);
     }
     if (!root_lost_data && retry_recovery) {
         auto allocator = std::static_pointer_cast<ImmutableBucketAllocator>(
@@ -772,7 +775,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
     LOG(WARNING) << "Recovered replacement DFS root, root=" << root
                  << ", data_generation_lost=" << root_lost_data
                  << ", removed_dfs_replicas=" << removed_replicas
-                 << ", new_epoch=" << new_epoch;
+                 << ", new_epoch=" << *new_epoch;
     return true;
 }
 
@@ -1655,8 +1658,7 @@ void MasterService::RunDfsBucketRecovery(
         SetDfsBucketRecoveryPhase(registered ? DfsRecoveryPhase::kComplete
                                              : DfsRecoveryPhase::kUnavailable);
         if (registered && recovery->allocator->HasPendingRecoveryDiscards()) {
-            dfs_recovery_flush_requested_.store(true,
-                                                std::memory_order_release);
+            recovery->allocator->RequestMetadataFlush();
         }
     }
     if (!registered) {
@@ -2040,7 +2042,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
     if (!can_register()) return std::nullopt;
     const size_t skipped = candidates.size() - recovery.processed;
     if (skipped != 0) {
-        // Fence unfinished keys before opening writes. The DFS maintenance
+        // Fence unfinished keys before opening writes. The DFS metadata
         // thread durably removes them and releases each key fence.
         const auto pending =
             std::span<const ImmutableBucketAllocator::RecoveredReplica>(
@@ -2073,8 +2075,10 @@ UUID MasterService::GetDfsMasterEpoch() const {
     if (!DfsReadAllowed() || bucket_allocator_ == nullptr) {
         return {};
     }
-    std::lock_guard<std::mutex> lock(dfs_epoch_mutex_);
-    return dfs_snapshot_epoch_;
+    const auto* epoch = dfs_snapshot_epoch_.load(std::memory_order_acquire);
+    // Acquiring a new snapshot also observes the root replacement barrier.
+    // Check read access again so the recovery phase still gates this epoch.
+    return epoch && DfsReadAllowed() ? *epoch : UUID{};
 }
 
 auto MasterService::GetDfsBucketSnapshot(

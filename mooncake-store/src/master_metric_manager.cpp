@@ -133,6 +133,19 @@ MasterMetricManager::MasterMetricManager()
           "dfs_bucket_rollover_latency_us",
           "End-to-end DFS active bucket rollover latency in microseconds",
           {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
+      dfs_metadata_flush_bucket_id_("dfs_metadata_flush_bucket_id",
+                                    "Bucket handled by DFS writeback"),
+      dfs_metadata_flush_started_at_seconds_(
+          "dfs_metadata_flush_started_at_seconds",
+          "Unix start time of DFS writeback for a bucket, or zero if idle"),
+      dfs_metadata_flush_io_us_(
+          "dfs_metadata_flush_io_us",
+          "DFS bucket metadata persistence latency in microseconds",
+          {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
+      dfs_metadata_flush_lock_wait_us_(
+          "dfs_metadata_flush_lock_wait_us",
+          "DFS metadata writeback root and stripe lock wait in microseconds",
+          {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
       dfs_allocated_size_("master_dfs_allocated_bytes",
                           "Total bytes currently allocated by the DFS "
                           "allocator (shard/bucket mode)"),
@@ -1441,6 +1454,21 @@ void MasterMetricManager::observe_dfs_bucket_rollover_latency_us(
     dfs_bucket_rollover_latency_us_.observe(latency_us);
 }
 
+void MasterMetricManager::set_dfs_metadata_flush_inflight(
+    int64_t bucket_id, int64_t started_at_seconds) {
+    dfs_metadata_flush_bucket_id_.update(bucket_id);
+    dfs_metadata_flush_started_at_seconds_.update(started_at_seconds);
+}
+
+void MasterMetricManager::observe_dfs_metadata_flush_io_us(int64_t latency_us) {
+    dfs_metadata_flush_io_us_.observe(latency_us);
+}
+
+void MasterMetricManager::observe_dfs_metadata_flush_lock_wait_us(
+    int64_t latency_us) {
+    dfs_metadata_flush_lock_wait_us_.observe(latency_us);
+}
+
 int64_t MasterMetricManager::get_allocated_file_size() {
     return file_allocated_size_.value();
 }
@@ -2711,6 +2739,10 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(dfs_bucket_pool_wait_latency_us_);
     serialize_metric(dfs_bucket_ready_reserved_bytes_);
     serialize_metric(dfs_bucket_rollover_latency_us_);
+    serialize_metric(dfs_metadata_flush_bucket_id_);
+    serialize_metric(dfs_metadata_flush_started_at_seconds_);
+    serialize_metric(dfs_metadata_flush_io_us_);
+    serialize_metric(dfs_metadata_flush_lock_wait_us_);
     serialize_metric(dfs_allocated_size_);
     serialize_metric(dfs_total_capacity_);
     serialize_metric(dfs_file_count_);

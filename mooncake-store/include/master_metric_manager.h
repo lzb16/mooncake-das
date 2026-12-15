@@ -172,6 +172,10 @@ class MasterMetricManager {
     void inc_dfs_bucket_pool_exhausted_total();
     void observe_dfs_bucket_pool_wait_latency_us(int64_t latency_us);
     void observe_dfs_bucket_rollover_latency_us(int64_t latency_us);
+    void set_dfs_metadata_flush_inflight(int64_t bucket_id,
+                                         int64_t started_at_seconds);
+    void observe_dfs_metadata_flush_io_us(int64_t latency_us);
+    void observe_dfs_metadata_flush_lock_wait_us(int64_t latency_us);
 
     // DFS Allocator Metrics (projected from the DFS allocator snapshot). These
     // reflect the shard/bucket DFS allocator, distinct from the 3fs/nfs file
@@ -704,6 +708,10 @@ class MasterMetricManager {
     ylt::metric::histogram_t dfs_bucket_pool_wait_latency_us_;
     ylt::metric::gauge_t dfs_bucket_ready_reserved_bytes_;
     ylt::metric::histogram_t dfs_bucket_rollover_latency_us_;
+    ylt::metric::gauge_t dfs_metadata_flush_bucket_id_;
+    ylt::metric::gauge_t dfs_metadata_flush_started_at_seconds_;
+    ylt::metric::histogram_t dfs_metadata_flush_io_us_;
+    ylt::metric::histogram_t dfs_metadata_flush_lock_wait_us_;
     std::atomic<bool> dfs_capacity_unlimited_{false};
 
     // DFS Allocator Metrics

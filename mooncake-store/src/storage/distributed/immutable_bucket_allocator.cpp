@@ -28,6 +28,7 @@
 
 #include <ylt/struct_pb.hpp>
 
+#include "background_worker.h"
 #include "common/shrink_buckets.h"
 #include "crc32c.h"
 #include "bool_parser.h"
@@ -701,7 +702,8 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
     initialized_.store(false, std::memory_order_release);
     StopBucketWorkers();
 
-    auto replacement = std::make_unique<ImmutableBucketAllocator>();
+    auto replacement =
+        std::make_unique<ImmutableBucketAllocator>(metadata_flush_worker_);
 
     // Swap out heavy containers under locks and destroy them outside all locks.
     // Declare `retired_buckets` before `retired_key_shards` so the non-owning
@@ -724,18 +726,24 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         InvalidateRecoveredReplicaStates();
         FinishRecoveredReplicaRegistration();
 
+        // Drain writers before snapshotting generations or swapping out the
+        // non-owning index. Later holders of a pinned bucket see detached
+        // under the same lock. Hold only one bucket lock at a time.
+        for (const auto& [id, bucket] : buckets_) {
+            (void)id;
+            std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+            bucket->detached.store(true, std::memory_order_release);
+        }
+
         replacement->next_bucket_id_ = next_bucket_id_;
         replacement->next_generation_.store(
             next_generation_.load(std::memory_order_acquire),
             std::memory_order_relaxed);
 
         ready_bucket_ids_.clear();
+        sealed_bucket_ids_to_flush_.clear();
         retired_delete_queue.swap(delete_queue_);
         key_index_.SwapOut(retired_key_shards);
-        for (const auto& [id, bucket] : buckets_) {
-            (void)id;
-            bucket->detached.store(true, std::memory_order_release);
-        }
         retired_buckets.swap(buckets_);
         SyncBucketCountLocked();
         PublishBucketIdSnapshotLocked();
@@ -858,16 +866,15 @@ void ImmutableBucketAllocator::MarkMetaDirty(BucketState& bucket) const {
     }
 }
 
-ImmutableBucketAllocator::BucketPtr
-ImmutableBucketAllocator::SealActiveBucketLocked() {
+void ImmutableBucketAllocator::SealActiveBucketLocked() {
     const int64_t old_active_id =
         active_bucket_id_.exchange(-1, std::memory_order_acq_rel);
-    if (old_active_id < 0) return nullptr;
+    if (old_active_id < 0) return;
     BucketPtr old_active = FindBucket(old_active_id);
-    if (!old_active) return nullptr;
+    if (!old_active) return;
     {
         std::unique_lock<std::shared_mutex> bucket_lock(old_active->mutex);
-        if (old_active->sealed.load(std::memory_order_relaxed)) return nullptr;
+        if (old_active->sealed.load(std::memory_order_relaxed)) return;
         // Publish dirty flags before setting `sealed` so FlushDirtyMetadata
         // never observes `sealed == true` with `meta_dirty == false` for a
         // freshly sealed bucket.
@@ -880,7 +887,24 @@ ImmutableBucketAllocator::SealActiveBucketLocked() {
         old_active->sealed.store(true, std::memory_order_release);
     }
     TrackLowUtilization(*old_active);
-    return old_active;
+    if (bucket_recovery_enabled_) {
+        if (auto worker = metadata_flush_worker_.lock()) {
+            constexpr size_t kMaxQueuedSeals = 256;
+            if (sealed_bucket_ids_to_flush_.size() >= kMaxQueuedSeals) {
+                metadata_flush_all_requested_.store(true,
+                                                    std::memory_order_release);
+            } else {
+                try {
+                    sealed_bucket_ids_to_flush_.push_back(old_active_id);
+                } catch (const std::bad_alloc&) {
+                    // A full sweep can pick up the dirty bucket instead.
+                    metadata_flush_all_requested_.store(
+                        true, std::memory_order_release);
+                }
+            }
+            worker->Schedule();
+        }
+    }
 }
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::PersistMetadata(
@@ -1113,15 +1137,14 @@ void ImmutableBucketAllocator::RecordBucketCreationFailureLocked(ErrorCode error
         std::min(bucket_creation_retry_delay_ * 2, std::chrono::seconds(30));
 }
 
-bool ImmutableBucketAllocator::PromoteReadyBucketLocked(
-    BucketPtr& sealed_bucket) {
+bool ImmutableBucketAllocator::PromoteReadyBucketLocked() {
     while (!ready_bucket_ids_.empty()) {
         const int64_t bucket_id = ready_bucket_ids_.front();
         ready_bucket_ids_.pop_front();
         BucketPtr bucket = FindBucket(bucket_id);
         if (!bucket || !bucket->ready.load(std::memory_order_acquire)) continue;
 
-        sealed_bucket = SealActiveBucketLocked();
+        SealActiveBucketLocked();
         bucket->ready.store(false, std::memory_order_release);
         active_bucket_id_.store(bucket_id, std::memory_order_release);
         const int64_t now_ns = CurrentTimeNs();
@@ -1470,7 +1493,6 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
 
     ErrorCode error = ErrorCode::OK;
     BucketPtr bucket;
-    BucketPtr sealed_bucket;
     bool preallocated = false;
     bool publish = false;
     try {
@@ -1516,7 +1538,7 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
             }
         }
         if (publish) {
-            sealed_bucket = SealActiveBucketLocked();
+            SealActiveBucketLocked();
             active_bucket_id_.store(bucket->bucket_id,
                                     std::memory_order_release);
             TouchLru(bucket->bucket_id,
@@ -1550,7 +1572,6 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
     if (!publish && (preallocated || error != ErrorCode::FILE_OPEN_FAIL)) {
         DeleteBucketFiles(reservation->bucket_id);
     }
-    if (sealed_bucket) FlushDirtyMetadata(sealed_bucket);
     lock.lock();
 
     if (!publish) {
@@ -1642,18 +1663,8 @@ ImmutableBucketAllocator::EnsureActiveBucket(
             continue;
         }
 
-        if (!ready_bucket_ids_.empty()) {
-            BucketPtr sealed_bucket;
-            if (PromoteReadyBucketLocked(sealed_bucket)) {
-                if (sealed_bucket) {
-                    // Persist this seal before returning the allocation.
-                    // The maintenance thread flushes other dirty buckets.
-                    lock.unlock();
-                    FlushDirtyMetadata(sealed_bucket);
-                    lock.lock();
-                }
-                continue;
-            }
+        if (!ready_bucket_ids_.empty() && PromoteReadyBucketLocked()) {
+            continue;
         }
 
         if (!CanReserveBucketCreationLocked() &&
@@ -2060,6 +2071,9 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
 void ImmutableBucketAllocator::UnreserveInBucketLocked(
     BucketState& bucket, const std::string& key,
     const DistributedFSDescriptor& descriptor) {
+    // Retirement may have reset accounting between FindBucket and locking.
+    if (bucket.detached.load(std::memory_order_acquire)) return;
+
     auto entry_it = bucket.entries.find(key);
     if (entry_it == bucket.entries.end()) return;
     const auto& entry = entry_it->second;
@@ -2593,68 +2607,111 @@ void ImmutableBucketAllocator::Free(const std::string& key,
 }
 
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
-    return FlushDirtyMetadata(nullptr);
+    if (!bucket_recovery_enabled_) return 0;
+    return FlushBucketMetadata(CollectDirtyMetadataBuckets(), {});
 }
 
-size_t ImmutableBucketAllocator::FlushDirtyMetadata(
-    const BucketPtr& only_bucket) {
-    // With recovery disabled nothing here is ever recovered: no `.meta` file is
-    // written, and the seal-time mtime refresh has no consumer either.
-    if (!fs_adapter_ || !bucket_recovery_enabled_) {
-        return 0;
+void ImmutableBucketAllocator::RequestMetadataFlush() {
+    if (!bucket_recovery_enabled_) return;
+    if (auto worker = metadata_flush_worker_.lock()) {
+        metadata_flush_all_requested_.store(true, std::memory_order_release);
+        worker->Schedule();
     }
+}
 
-    struct PendingWrite {
-        int64_t bucket_id = -1;
-        BucketPtr bucket_identity;
-    };
-    std::vector<PendingWrite> pending;
-    if (only_bucket) {
-        pending.push_back({only_bucket->bucket_id, only_bucket});
-    } else {
-        std::shared_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
-        pending.reserve(buckets_.size());
-        for (const auto& [bucket_id, bucket] : buckets_) {
-            // An unsealed bucket is deliberately never written: it is still
-            // being appended to, and its data is discarded on the next start.
-            if (!bucket->sealed.load(std::memory_order_acquire) ||
-                bucket->evicting.load(std::memory_order_acquire)) {
-                continue;
-            }
-            const bool write_metadata =
-                bucket->meta_dirty.load(std::memory_order_acquire);
-            const bool touch_mtime =
-                bucket_recovery_enabled_ &&
-                bucket->mtime_dirty.load(std::memory_order_acquire);
-            if (!write_metadata && !touch_mtime) {
-                continue;
-            }
-            pending.push_back({bucket_id, bucket});
+void ImmutableBucketAllocator::FlushRuntimeMetadata(
+    const std::function<bool()>& can_flush) {
+    if (!can_flush() || !bucket_recovery_enabled_) return;
+    std::vector<int64_t> sealed_ids;
+    bool flush_all;
+    {
+        std::lock_guard lock(pool_mutex_);
+        sealed_ids.swap(sealed_bucket_ids_to_flush_);
+        flush_all = metadata_flush_all_requested_.exchange(
+            false, std::memory_order_acq_rel);
+    }
+    if (flush_all) {
+        FlushBucketMetadata(CollectDirtyMetadataBuckets(), can_flush);
+        return;
+    }
+    std::vector<BucketPtr> pending;
+    pending.reserve(sealed_ids.size());
+    {
+        std::shared_lock lock(buckets_mutex_);
+        for (const int64_t id : sealed_ids) {
+            const auto it = buckets_.find(id);
+            if (it != buckets_.end()) pending.push_back(it->second);
         }
     }
-    if (pending.empty()) return 0;
+    FlushBucketMetadata(std::move(pending), can_flush);
+}
 
-    // Deterministic order keeps concurrent flushes from interleaving writes to
-    // the same bucket in an unpredictable sequence.
+std::vector<ImmutableBucketAllocator::BucketPtr>
+ImmutableBucketAllocator::CollectDirtyMetadataBuckets() const {
+    std::vector<BucketPtr> pending;
+    const bool refresh_mtime = MtimeRefreshOnSeal();
+    std::shared_lock buckets_lock(buckets_mutex_);
+    for (const auto& [id, bucket] : buckets_) {
+        if (bucket->sealed.load(std::memory_order_acquire) &&
+            !bucket->evicting.load(std::memory_order_acquire) &&
+            (bucket->meta_dirty.load(std::memory_order_acquire) ||
+             (refresh_mtime &&
+              bucket->mtime_dirty.load(std::memory_order_acquire)))) {
+            pending.push_back(bucket);
+        }
+    }
+    return pending;
+}
+
+size_t ImmutableBucketAllocator::FlushBucketMetadata(
+    std::vector<BucketPtr> pending, const std::function<bool()>& can_flush) {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed_us = [](Clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   Clock::now() - start)
+            .count();
+    };
+    struct InflightMetric {
+        MasterMetricManager* metrics;
+        ~InflightMetric() {
+            if (metrics) metrics->set_dfs_metadata_flush_inflight(-1, 0);
+        }
+    };
+    auto* metrics = can_flush ? &MasterMetricManager::instance() : nullptr;
     std::sort(pending.begin(), pending.end(),
-              [](const PendingWrite& lhs, const PendingWrite& rhs) {
-                  return lhs.bucket_id < rhs.bucket_id;
+              [](const BucketPtr& lhs, const BucketPtr& rhs) {
+                  return lhs->bucket_id < rhs->bucket_id;
               });
 
     // Phase 1: serialize and persist every dirty `.meta` under MetadataIoStripe
     // so concurrent FlushDirtyMetadata() calls on the same bucket can never
     // write snapshots out of order.
-    std::vector<PendingWrite> mtime_items;
+    std::vector<BucketPtr> mtime_items;
     mtime_items.reserve(pending.size());
     size_t flushed = 0;
     for (const auto& item : pending) {
+        if (can_flush && !can_flush()) break;
+        const auto bucket_id = item->bucket_id;
+        const InflightMetric inflight{metrics};
+        if (metrics) {
+            const auto now =
+                std::chrono::system_clock::now().time_since_epoch();
+            metrics->set_dfs_metadata_flush_inflight(
+                bucket_id,
+                std::chrono::duration_cast<std::chrono::seconds>(now).count());
+        }
+        const auto lock_started = Clock::now();
         std::shared_lock<std::shared_mutex> root_lock(
             metadata_io_root_mutex_);
-        std::lock_guard<std::mutex> metadata_lock(
-            MetadataIoStripe(item.bucket_id));
+        std::lock_guard<std::mutex> metadata_lock(MetadataIoStripe(bucket_id));
+        if (metrics) {
+            metrics->observe_dfs_metadata_flush_lock_wait_us(
+                elapsed_us(lock_started));
+        }
+        if (can_flush && !can_flush()) break;
 
-        BucketPtr bucket = FindBucket(item.bucket_id);
-        if (!bucket || bucket.get() != item.bucket_identity.get() ||
+        BucketPtr bucket = FindBucket(bucket_id);
+        if (!fs_adapter_ || !bucket || bucket.get() != item.get() ||
             bucket->evicting.load(std::memory_order_acquire) ||
             !bucket->sealed.load(std::memory_order_acquire)) {
             continue;
@@ -2668,34 +2725,46 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata(
             if (bucket->evicting.load(std::memory_order_acquire)) {
                 continue;
             }
-            // Clear dirty flags BEFORE SnapshotLocked while holding
+            // Clear meta_dirty BEFORE SnapshotLocked while holding
             // shared_lock(bucket->mutex). Any concurrent MarkCommitted/Free
             // either sets meta_dirty after our exchange (caught by the next
             // flush) or had its entry.state release-store precede our
             // acq_rel exchange (visible to SnapshotLocked).
             write_metadata =
                 bucket->meta_dirty.exchange(false, std::memory_order_acq_rel);
-            touch_mtime =
-                bucket_recovery_enabled_ &&
-                bucket->mtime_dirty.exchange(false, std::memory_order_acq_rel);
+            touch_mtime = MtimeRefreshOnSeal() &&
+                          bucket->mtime_dirty.load(std::memory_order_acquire);
             if (write_metadata) {
-                snapshot = SnapshotLocked(*bucket);
+                try {
+                    snapshot = SnapshotLocked(*bucket);
+                } catch (...) {
+                    bucket->meta_dirty.store(true, std::memory_order_release);
+                    throw;
+                }
             }
         }
 
         if (write_metadata) {
-            auto persisted = PersistMetadata(snapshot);
+            if (can_flush && !can_flush()) {
+                bucket->meta_dirty.store(true, std::memory_order_release);
+                break;
+            }
+            const auto io_started = Clock::now();
+            tl::expected<void, ErrorCode> persisted;
+            try {
+                persisted = PersistMetadata(snapshot);
+            } catch (...) {
+                bucket->meta_dirty.store(true, std::memory_order_release);
+                throw;
+            }
+            if (metrics) {
+                metrics->observe_dfs_metadata_flush_io_us(
+                    elapsed_us(io_started));
+            }
             if (!persisted) {
-                // Put the flags back so a later tick retries the `.meta` write;
-                // the mtime refresh rides along with it.
-                BucketPtr current = FindBucket(item.bucket_id);
-                if (current && current.get() == item.bucket_identity.get()) {
-                    current->meta_dirty.store(true, std::memory_order_release);
-                    if (touch_mtime) {
-                        current->mtime_dirty.store(true,
-                                                   std::memory_order_release);
-                    }
-                }
+                // A later tick retries the write together with the mtime
+                // refresh.
+                bucket->meta_dirty.store(true, std::memory_order_release);
                 continue;
             }
             if (HasPendingRecoveryDiscards()) {
@@ -2717,7 +2786,7 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata(
                             continue;
                         }
                         entry->second.recovery_discard_pending = false;
-                        key_index_.EraseIfMatches(entry->first, item.bucket_id);
+                        key_index_.EraseIfMatches(entry->first, bucket_id);
                         ++released;
                     }
                 }
@@ -2737,15 +2806,23 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata(
 
     // Phase 2: refresh mtime on the sealed data files, one open per bucket.
     for (const auto& item : mtime_items) {
-        BucketPtr bucket = FindBucket(item.bucket_id);
+        if (can_flush && !can_flush()) break;
+        const auto bucket_id = item->bucket_id;
+        std::shared_lock root_lock(metadata_io_root_mutex_);
+        std::lock_guard metadata_lock(MetadataIoStripe(bucket_id));
+        if (can_flush && !can_flush()) break;
+        BucketPtr bucket = FindBucket(bucket_id);
         const bool still_ours =
-            bucket && bucket.get() == item.bucket_identity.get() &&
+            bucket && bucket.get() == item.get() &&
             !bucket->evicting.load(std::memory_order_acquire) &&
             !bucket->frozen.load(std::memory_order_acquire);
-        if (!still_ours) continue;
+        if (!still_ours ||
+            !bucket->mtime_dirty.exchange(false, std::memory_order_acq_rel)) {
+            continue;
+        }
 
         const int status = mooncake::ext::DfeProvider::Instance().SealBucket(
-            BucketDataPath(item.bucket_id));
+            BucketDataPath(bucket_id));
         if (status != MOONCAKE_EXT_STATUS_OK) {
             if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
                 status == MOONCAKE_EXT_STATUS_DISABLED ||
@@ -2757,9 +2834,9 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata(
             }
             static DfsLogLimiter log_limiter;
             if (auto suppressed = log_limiter.ShouldLog()) {
-                LOG(WARNING) << "Failed to finalize DFS bucket, bucket_id="
-                             << item.bucket_id << ", status=" << status
-                             << ", suppressed=" << *suppressed;
+                LOG(WARNING)
+                    << "Failed to finalize DFS bucket, bucket_id=" << bucket_id
+                    << ", status=" << status << ", suppressed=" << *suppressed;
             }
             if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
                 status == MOONCAKE_EXT_STATUS_DISABLED ||

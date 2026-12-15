@@ -239,14 +239,14 @@ std::string BucketMetaFile(const TempDir& tmp, int64_t bucket_id) {
                     ImmutableBucketAllocator::FormatBucketId(bucket_id) + ".meta");
 }
 
-// Seals the current active bucket, which is the only moment its `.meta` file is
-// written. The filler object is sized so that it only fits into an empty
-// bucket, forcing the allocator to roll over instead of appending.
+// The filler only fits into an empty bucket. Flush explicitly to prepare a
+// persisted fixture when using the allocator without a metadata worker.
 std::optional<DistributedFSDescriptor> RollOverActiveBucket(
     ImmutableBucketAllocator& alloc, const std::string& filler_key,
     uint64_t bucket_capacity) {
     auto desc = alloc.Allocate(filler_key, bucket_capacity);
     if (!desc) return std::nullopt;
+    alloc.FlushDirtyMetadata();
     return *desc;
 }
 
@@ -1294,7 +1294,7 @@ TEST(ImmutableBucketAllocatorTest,
             const auto fresh = allocator.Allocate("fresh", 100);
             ASSERT_TRUE(fresh);
             ASSERT_NE(fresh->shard_idx, full_bucket->shard_idx);
-            EXPECT_TRUE(std::filesystem::exists(
+            EXPECT_FALSE(std::filesystem::exists(
                 BucketMetaFile(tmp, full_bucket->shard_idx)));
             EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
             EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("also_skipped"));
@@ -1302,7 +1302,7 @@ TEST(ImmutableBucketAllocatorTest,
             ASSERT_FALSE(duplicate);
             EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 
-            EXPECT_EQ(allocator.FlushDirtyMetadata(), 2u);
+            EXPECT_EQ(allocator.FlushDirtyMetadata(), 3u);
             EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
             ASSERT_TRUE(allocator.Allocate("skipped", 100));
         }
@@ -1389,7 +1389,7 @@ TEST(ImmutableBucketAllocatorTest, FreedRecoveredExtentCanBeEvicted) {
     EXPECT_EQ(allocator.PrepareEvictionForAllocationFailure().bucket_id(), 0);
 }
 
-TEST(ImmutableBucketAllocatorTest, MetadataIsPersistedWhenBucketIsSealed) {
+TEST(ImmutableBucketAllocatorTest, MetadataIsPersistedAfterSealAndFlush) {
     TempDir tmp("bucket_persist");
     ImmutableBucketAllocator alloc;
     ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
@@ -1406,8 +1406,7 @@ TEST(ImmutableBucketAllocatorTest, MetadataIsPersistedWhenBucketIsSealed) {
     EXPECT_FALSE(std::filesystem::exists(meta_path + ".log"));
     EXPECT_FALSE(std::filesystem::exists(meta_path + ".tmp"));
 
-    // Rolling over to the next bucket seals bucket 0 and writes its one and
-    // only metadata file.
+    // The fixture seals bucket 0 and flushes its single metadata file.
     ASSERT_TRUE(
         RollOverActiveBucket(alloc, "filler", kBucketCapacity).has_value());
     ASSERT_TRUE(std::filesystem::exists(meta_path));
@@ -1727,7 +1726,7 @@ TEST(ImmutableBucketAllocatorTest, FlushDirtyMetadataIsIdempotent) {
     // flush.
     EXPECT_EQ(alloc.FlushDirtyMetadata(), 0u);
 
-    // Sealing writes the metadata inline, which also leaves nothing pending.
+    // The fixture flushes the sealed metadata, leaving nothing pending.
     ASSERT_TRUE(
         RollOverActiveBucket(alloc, "filler", kBucketCapacity).has_value());
     EXPECT_EQ(alloc.FlushDirtyMetadata(), 0u);
@@ -2146,7 +2145,6 @@ TEST(ImmutableBucketAllocatorTest, EvictionDoesNotRewriteMetadata) {
         auto active = alloc.Allocate("active", 100);
         ASSERT_TRUE(active.has_value());
         alloc.FlushDirtyMetadata();
-        // Allocation may already have flushed the sealed bucket.
         ASSERT_TRUE(
             std::filesystem::exists(BucketMetaFile(tmp, victim->shard_idx)));
         ASSERT_TRUE(alloc.MarkCommitted("victim", *victim));
@@ -3337,7 +3335,7 @@ TEST(BucketEntryLayoutTest, DescriptorConstructionIsCentralized) {
 // Metadata durability boundary: what an abrupt restart keeps and what it drops
 // ---------------------------------------------------------------------------
 
-TEST(BucketMetadataDurabilityTest, AbruptRestartDropsTheActiveBucket) {
+TEST(BucketMetadataDurabilityTest, AbruptRestartDropsUnflushedBuckets) {
     TempDir tmp("bucket_crash_active");
     const pid_t child = ::fork();
     ASSERT_GE(child, 0);
@@ -3352,8 +3350,8 @@ TEST(BucketMetadataDurabilityTest, AbruptRestartDropsTheActiveBucket) {
             !alloc.MarkCommitted("crash_b", *second)) {
             ::_exit(11);
         }
-        // Simulate a process crash: the bucket is still active, so its metadata
-        // only ever existed in memory and the destructor never runs.
+        // Seal bucket 0, then crash before the metadata worker can persist it.
+        if (!alloc.Allocate("unflushed_rollover", kBucketCapacity)) ::_exit(12);
         ::_exit(0);
     }
     int status = 0;
@@ -3361,23 +3359,24 @@ TEST(BucketMetadataDurabilityTest, AbruptRestartDropsTheActiveBucket) {
     ASSERT_TRUE(WIFEXITED(status));
     ASSERT_EQ(WEXITSTATUS(status), 0);
 
-    const std::string data_path = tmp.file(
-        "bucket_" + ImmutableBucketAllocator::FormatBucketId(0) + ".data");
-    ASSERT_TRUE(std::filesystem::exists(data_path));
-    ASSERT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, 0)));
+    for (const int64_t id : {0, 1}) {
+        ASSERT_TRUE(std::filesystem::exists(BucketDataFile(tmp, id)));
+        ASSERT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, id)));
+    }
 
     ImmutableBucketAllocator recovered;
     ASSERT_TRUE(
         recovered.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
-    // Losing the single active bucket is the accepted trade-off for keeping the
-    // put path free of metadata I/O. Its data file must not be left behind.
+    // Neither the just-sealed bucket nor the new active bucket can recover.
     EXPECT_TRUE(recovered.TakeRecoveredReplicas().empty());
     EXPECT_FALSE(recovered.GetBucketIdForKey("crash_a").has_value());
     EXPECT_FALSE(recovered.GetBucketIdForKey("crash_b").has_value());
-    EXPECT_FALSE(std::filesystem::exists(data_path));
+    for (const int64_t id : {0, 1}) {
+        EXPECT_FALSE(std::filesystem::exists(BucketDataFile(tmp, id)));
+    }
 }
 
-TEST(BucketMetadataDurabilityTest, AbruptRestartKeepsSealedBuckets) {
+TEST(BucketMetadataDurabilityTest, AbruptRestartKeepsFlushedSealedBuckets) {
     TempDir tmp("bucket_crash_sealed");
     const pid_t child = ::fork();
     ASSERT_GE(child, 0);
@@ -3388,8 +3387,7 @@ TEST(BucketMetadataDurabilityTest, AbruptRestartKeepsSealedBuckets) {
         }
         auto desc = alloc.Allocate("sealed_key", 100);
         if (!desc || !alloc.MarkCommitted("sealed_key", *desc)) ::_exit(21);
-        // Rolling over seals bucket 0 and writes its `.meta` inline, before any
-        // destructor could run.
+        // Flush the sealed bucket explicitly before simulating a crash.
         if (!RollOverActiveBucket(alloc, "filler", kBucketCapacity)) {
             ::_exit(22);
         }
@@ -3598,12 +3596,11 @@ TEST(ImmutableBucketAllocatorTest,
 
 TEST(ImmutableBucketAllocatorTest,
      RecoveryDisabledSkipsAllFlushIoEvenWithWriteContextEnabled) {
-    // Recovery disabled means nothing a flush would write can ever be read back:
-    // no `.meta` is recovered, and the seal-time mtime has no consumer. The
-    // flush must therefore do no filesystem I/O at all, including the mtime
+    // Recovery disabled means nothing a flush would write can ever be read
+    // back: no `.meta` is recovered, and the seal-time mtime has no consumer.
+    // The flush must therefore do no filesystem I/O at all, including the mtime
     // ioctl that write-context mode would otherwise hand to the master. This is
-    // what keeps a bucket rollover, which flushes inline on the allocating
-    // thread, free of blocking calls into a possibly stalled filesystem.
+    // what keeps background writeback free of filesystem calls when disabled.
     TempDir tmp("bucket_no_recovery_no_flush_io");
     auto config = MakeEvictionConfig(tmp.path(), 2 * kAlignment, 4);
     config.bucket_recovery_enabled = false;
@@ -4621,6 +4618,65 @@ TEST(ImmutableBucketAllocatorTest,
             slot.valid = false;
         }
     }
+}
+
+TEST(ImmutableBucketAllocatorTest, RetirementDrainsInFlightReservation) {
+    using Peer = ImmutableBucketAllocatorTestPeer;
+    TempDir tmp("bucket_retire_reservation");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 8 * kAlignment, 8)));
+    auto seed = alloc.Allocate("seed", 128);
+    ASSERT_TRUE(seed);
+    auto bucket = Peer::Bucket(alloc, seed->shard_idx);
+    ASSERT_NE(bucket, nullptr);
+
+    // Pause at BatchAllocate's last space check, before TryClaim.
+    std::unique_lock lock(bucket->mutex);
+    ASSERT_TRUE(Peer::HasSpaceLocked(alloc, bucket, kAlignment));
+    auto retirement = std::async(std::launch::async, [&] {
+        return alloc.RetireAndCreateReplacementAllocator();
+    });
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(5);
+    while (alloc.IsInitialized() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    // Avoid fatal assertions while the future is waiting on our lock.
+    EXPECT_FALSE(alloc.IsInitialized());
+    EXPECT_EQ(retirement.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    EXPECT_TRUE(alloc.GetBucketIdForKey("seed").has_value());
+    auto late = Peer::ReserveLocked(alloc, bucket, "late", 128);
+    lock.unlock();
+
+    auto replacement = retirement.get();
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_TRUE(late);
+    EXPECT_GT(Peer::NextGeneration(*replacement), late->AllocationGeneration());
+    EXPECT_FALSE(alloc.GetBucketIdForKey("late").has_value());
+    EXPECT_EQ(alloc.GetUsedBytes(), 0u);
+    EXPECT_EQ(alloc.GetBucketCount(), 0u);
+    lock.lock();
+    EXPECT_FALSE(Peer::HasSpaceLocked(alloc, bucket, kAlignment));
+}
+
+TEST(ImmutableBucketAllocatorTest, RetirementRejectsLateRollback) {
+    using Peer = ImmutableBucketAllocatorTestPeer;
+    TempDir tmp("bucket_retire_rollback");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 8 * kAlignment, 8)));
+    auto entry = alloc.Allocate("pending", 128);
+    ASSERT_TRUE(entry);
+    // Rollback found the bucket but has not acquired its lock yet.
+    auto bucket = Peer::Bucket(alloc, entry->shard_idx);
+    ASSERT_NE(bucket, nullptr);
+    auto replacement = alloc.RetireAndCreateReplacementAllocator();
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_EQ(alloc.GetUsedBytes(), 0u);
+    std::unique_lock lock(bucket->mutex);
+    Peer::RollbackLocked(alloc, bucket, "pending", *entry);
+    EXPECT_EQ(alloc.GetUsedBytes(), 0u);
+    EXPECT_FALSE(alloc.GetBucketIdForKey("pending").has_value());
 }
 
 TEST(ImmutableBucketAllocatorTest, HighConcurrencyOperationsWithRetirement) {

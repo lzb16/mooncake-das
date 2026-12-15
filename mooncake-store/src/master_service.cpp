@@ -590,7 +590,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
           }) {
-    dfs_snapshot_epoch_ = generate_uuid();
+    dfs_epoch_history_.push_back(generate_uuid());
+    dfs_snapshot_epoch_.store(&dfs_epoch_history_.back(),
+                              std::memory_order_release);
     dfs_heartbeat_interval_seconds_.store(
         std::max<uint32_t>(
             Environ::ReadOr(
@@ -858,6 +860,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_offboarding_worker_.Start();
     VLOG(1) << "action=start_client_offboarding_worker";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    if (enable_dfs_bucket_recovery_) dfs_metadata_flush_worker_->Start();
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -1070,7 +1073,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     std::shared_ptr<ImmutableBucketAllocator> bucket_allocator;
     ShardAllocator* shard_allocator = nullptr;
     if (dfs_config.allocator_type == DfsAllocatorType::BUCKET) {
-        bucket_allocator = std::make_shared<ImmutableBucketAllocator>();
+        bucket_allocator = std::make_shared<ImmutableBucketAllocator>(
+            dfs_metadata_flush_worker_);
         allocator = bucket_allocator;
     } else {
         auto shard_owner = std::make_shared<ShardAllocator>();
@@ -1186,6 +1190,7 @@ MasterService::~MasterService() {
     }
     if (dfs_eviction_thread_.joinable()) dfs_eviction_thread_.join();
     (void)StopDfsBucketRecovery();
+    dfs_metadata_flush_worker_->Stop();
     dfs_eviction_worker_pool_.Stop();
     if (client_monitor_thread_.joinable()) {
         client_monitor_thread_.join();
@@ -13077,32 +13082,18 @@ void MasterService::DfsEvictionThreadFunc() {
             const bool tuning_changed =
                 dfs_eviction_tuning_changed_.exchange(
                     false, std::memory_order_acq_rel);
-            const bool maintenance_due =
-                tuning_changed || steady_now >= next_dfs_eviction_time;
-            const bool recovery_flush_requested =
-                bucket && dfs_recovery_flush_requested_.exchange(
-                              false, std::memory_order_acq_rel);
-            if (maintenance_due) {
+            if (tuning_changed || steady_now >= next_dfs_eviction_time) {
                 if (DfsWriteAllowed() && allocator->IsEvictionEnabled()) {
                     RunDfsEviction();
                 } else if (bucket && DfsReadAllowed()) {
                     bucket->RetryFailedEvictions();
                 }
-            }
-            // Free() defers its metadata write to keep fsync out of key locks.
-            // Recovery discards can request a flush before the next tick.
-            if (bucket && (maintenance_due || recovery_flush_requested)) {
-                bool root_needs_recovery;
-                {
-                    std::lock_guard lock(dfs_root_guard_mutex_);
-                    root_needs_recovery = dfs_root_recovery_needed_;
+                if (bucket) {
+                    // Publish one request for this tick. The metadata worker
+                    // can wait on storage without stopping this loop.
+                    bucket->RequestMetadataFlush();
+                    if (DfsReadAllowed()) bucket->RetryRecoveryCleanup();
                 }
-                if (!root_needs_recovery) bucket->FlushDirtyMetadata();
-                if (maintenance_due && DfsReadAllowed()) {
-                    bucket->RetryRecoveryCleanup();
-                }
-            }
-            if (maintenance_due) {
                 // A runtime interval update wakes the next maintenance
                 // decision promptly; the new value is used for its deadline.
                 next_dfs_eviction_time = std::chrono::steady_clock::now() +
@@ -13115,6 +13106,23 @@ void MasterService::DfsEvictionThreadFunc() {
     }
 
     VLOG(1) << "action=dfs_eviction_thread_stopped";
+}
+
+void MasterService::FlushDfsMetadata() {
+    auto* bucket = bucket_allocator_.get();
+    if (!bucket) return;
+    const auto can_flush = [this, bucket] {
+        return eviction_running_.load() && AdmitsBusinessWorkers() &&
+               bucket == bucket_allocator_.get() && bucket->IsInitialized() &&
+               !dfs_root_recovery_in_progress_.load(
+                   std::memory_order_acquire) &&
+               !dfs_root_recovery_needed_.load(std::memory_order_acquire);
+    };
+    try {
+        bucket->FlushRuntimeMetadata(can_flush);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "DFS metadata writeback failed, error=" << e.what();
+    }
 }
 
 std::vector<TenantQuotaSnapshot> MasterService::ListTenantQuotaSnapshots() const {

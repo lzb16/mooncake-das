@@ -1818,6 +1818,7 @@ class MasterService {
     // Eviction thread function
     void EvictionThreadFunc();
     void DfsEvictionThreadFunc();
+    void FlushDfsMetadata();
     void NofHeartbeatThreadFunc();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -1930,7 +1931,6 @@ class MasterService {
     std::thread dfs_eviction_thread_;
     std::atomic<bool> eviction_running_{false};
     std::atomic<bool> dfs_eviction_tuning_changed_{false};
-    std::atomic<bool> dfs_recovery_flush_requested_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
 
@@ -2414,8 +2414,10 @@ class MasterService {
     std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
     std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
         kDefaultDfsBatchTimeoutFixedMs};
-    mutable std::mutex dfs_epoch_mutex_;
-    UUID dfs_snapshot_epoch_{};
+    // Published UUIDs are immutable. Keep their addresses valid until all
+    // service readers have drained, independently of allocator retirement.
+    std::list<UUID> dfs_epoch_history_;
+    std::atomic<const UUID*> dfs_snapshot_epoch_{nullptr};
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
     std::atomic<bool> dfs_retry_running_{false};
     std::atomic<bool> dfs_retry_needed_{false};
@@ -2428,7 +2430,8 @@ class MasterService {
     uint64_t dfs_root_guard_device_{0};
     uint64_t dfs_root_guard_inode_{0};
     bool dfs_root_guard_ready_{false};
-    bool dfs_root_recovery_needed_{false};
+    // Writeback rechecks this after acquiring the allocator's I/O locks.
+    std::atomic<bool> dfs_root_recovery_needed_{false};
     bool dfs_root_identity_repair_pending_{false};
     bool dfs_root_replacement_lost_data_{false};
     std::atomic<bool> dfs_root_recovery_in_progress_{false};
@@ -3013,6 +3016,10 @@ class MasterService {
     std::function<void(std::chrono::steady_clock::time_point, std::string_view)>
         dfs_registration_group_hook_for_testing_;
     std::jthread dfs_bucket_recovery_thread_;
+    // Allocators notify this worker through a weak reference. Stop it before
+    // destroying the active and retired allocators it can borrow.
+    const std::shared_ptr<BackgroundWorker> dfs_metadata_flush_worker_ =
+        std::make_shared<BackgroundWorker>([this] { FlushDfsMetadata(); });
 };
 
 }  // namespace mooncake

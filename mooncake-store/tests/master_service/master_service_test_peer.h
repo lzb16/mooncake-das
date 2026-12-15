@@ -250,6 +250,7 @@ class MasterServiceTestPeer {
             service.eviction_thread_.join();
         if (service.dfs_eviction_thread_.joinable())
             service.dfs_eviction_thread_.join();
+        service.dfs_metadata_flush_worker_->Stop();
     }
 
     static bool RunBucketDfsEviction(MasterService& service, bool force_one) {

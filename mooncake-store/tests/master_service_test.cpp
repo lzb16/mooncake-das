@@ -7553,6 +7553,102 @@ TEST_F(MasterServiceTest, QueuedStateWriterAllowsEmptyReMountAndDfsPing) {
     std::filesystem::remove_all(root);
 }
 
+TEST_F(MasterServiceTest, DfsMetadataSyncDoesNotBlockPutOrRootGuard) {
+    class PausedMetadataSync : public PosixFsAdapter {
+       public:
+        PausedMetadataSync(std::string path, std::promise<void>& reached,
+                           std::shared_future<void> resume)
+            : path_(std::move(path)),
+              reached_(reached),
+              resume_(std::move(resume)) {}
+
+        tl::expected<void, ErrorCode> SyncFile(
+            const std::string& path) override {
+            if (path == path_ && !paused_.exchange(true)) {
+                reached_.set_value();
+                resume_.wait_for(std::chrono::seconds(10));
+            }
+            return PosixFsAdapter::SyncFile(path);
+        }
+
+       private:
+        std::string path_;
+        std::promise<void>& reached_;
+        std::shared_future<void> resume_;
+        std::atomic<bool> paused_{false};
+    };
+
+    const auto root = MakeDfsTestRoot("blocked_metadata_sync");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar ready_buckets("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+    ScopedEnvVar guard_interval("MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS",
+                                "1");
+    {
+        std::promise<void> syncing;
+        auto syncing_future = syncing.get_future();
+        std::promise<void> resume;
+        MasterService service;
+        const auto context = PrepareSimpleSegment(service);
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        auto first = service.PutStart(context.client_id, "first",
+                                      TenantId::Default(), 4096, config);
+        ASSERT_TRUE(first);
+        const auto* dfs = FindDfsDescriptor(*first);
+        ASSERT_NE(dfs, nullptr);
+        const auto descriptor = dfs->get_dfs_descriptor();
+        ASSERT_TRUE(service.PutEnd(context.client_id, "first",
+                                   TenantId::Default(), ReplicaType::ALL));
+
+        auto path = std::filesystem::path(BucketPath(root, descriptor));
+        path.replace_extension(".meta");
+        auto adapter = std::make_unique<PausedMetadataSync>(
+            path.string(), syncing, resume.get_future().share());
+        ASSERT_TRUE(adapter->Init(root));
+        ImmutableBucketAllocatorTestPeer::SetAdapter(
+            MasterServiceTestPeer::BucketAllocator(service),
+            std::move(adapter));
+
+        auto rollover = std::async(std::launch::async, [&] {
+            return service.PutStart(context.client_id, "rollover",
+                                    TenantId::Default(), 1048576, config);
+        });
+        const auto sync_status =
+            syncing_future.wait_for(std::chrono::seconds(3));
+        const auto put_status = rollover.wait_for(std::chrono::seconds(1));
+        auto read = std::async(std::launch::async, [&] {
+            return service.GetReplicaList("first", TenantId::Default());
+        });
+        const auto read_status = read.wait_for(std::chrono::seconds(1));
+        const auto inflight_bucket = ReadPrometheusCounter(
+            MasterMetricManager::instance().serialize_metrics(),
+            "dfs_metadata_flush_bucket_id");
+        MasterServiceTestPeer::SetDfsRootStatErrorForTesting(service, ENOENT);
+        WaitUntil(
+            [&] {
+                return MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service);
+            },
+            std::chrono::seconds(3), std::chrono::milliseconds(20));
+        const bool root_guard_ran =
+            MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service);
+        MasterServiceTestPeer::SetDfsRootStatErrorForTesting(service, 0);
+        resume.set_value();
+
+        EXPECT_EQ(sync_status, std::future_status::ready);
+        EXPECT_EQ(put_status, std::future_status::ready);
+        EXPECT_EQ(read_status, std::future_status::ready);
+        EXPECT_EQ(inflight_bucket, descriptor.shard_idx);
+        EXPECT_TRUE(root_guard_ran);
+        EXPECT_TRUE(read.get());
+        auto result = rollover.get();
+        ASSERT_TRUE(result);
+        EXPECT_NE(FindDfsDescriptor(*result), nullptr);
+    }
+    std::filesystem::remove_all(root);
+}
+
 TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
     const auto root = MakeDfsTestRoot("retry_after_recovery");
     const auto saved_root = root + "_saved";
@@ -7619,8 +7715,7 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         persisted_meta.replace_extension(".meta");
     }
 
-    // The clean shutdown flushes sealed metadata; consuming a preallocated
-    // bucket can defer that I/O until maintenance or shutdown.
+    // The clean shutdown flushes sealed metadata still pending in the worker.
     ASSERT_TRUE(std::filesystem::exists(persisted_meta));
 
     std::filesystem::rename(root, saved_root);
@@ -8085,7 +8180,7 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
         EXPECT_NE(FindDfsDescriptor(*fresh), nullptr);
         auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
         EXPECT_TRUE(allocator.HasPendingRecoveryDiscard(skipped_key));
-        // The maintenance thread is stopped for this test; run its flush here.
+        // Background maintenance is stopped for this test; flush explicitly.
         ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);
         auto replacement = service.PutStart(context.client_id, skipped_key,
                                             TenantId::Default(), 4096, config);
@@ -9150,6 +9245,9 @@ TEST_F(MasterServiceTest, DfsBucketDeleteFailureBacklogLimitsNormalEviction) {
                                            ReplicaType::ALL));
                 ASSERT_TRUE(service.Remove(padding, TenantId::Default(), true));
             }
+            ASSERT_GT(MasterServiceTestPeer::BucketAllocator(service)
+                          .FlushDirtyMetadata(),
+                      0u);
             const auto run = [&] {
                 return mode == 2 ? MasterServiceTestPeer::
                                        RunLowUtilizationBucketEviction(service)
@@ -9940,6 +10038,7 @@ TEST_F(MasterServiceTest, DfsRootRecoveryIgnoresLogicallyEvictedMissingBucket) {
             const auto& victim = descriptors[0];
             const std::string victim_path = BucketPath(root, victim);
             auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
+            ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);
             ASSERT_TRUE(std::filesystem::remove(victim_path));
             auto meta =
                 std::filesystem::path(victim_path).replace_extension(".meta");

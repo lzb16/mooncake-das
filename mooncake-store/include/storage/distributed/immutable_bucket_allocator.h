@@ -34,6 +34,7 @@
 namespace mooncake {
 
 struct DistributedStorageConfig;
+class BackgroundWorker;
 class ThreadPool;
 namespace test {
 class ImmutableBucketAllocatorTestPeer;
@@ -191,7 +192,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Bounded background work; never performs filesystem or network I/O.
     void MaintainKeyIndex();
 
-    ImmutableBucketAllocator() = default;
+    explicit ImmutableBucketAllocator(
+        std::weak_ptr<BackgroundWorker> metadata_flush_worker = {})
+        : metadata_flush_worker_(std::move(metadata_flush_worker)) {}
     ~ImmutableBucketAllocator() override;
 
     ImmutableBucketAllocator(const ImmutableBucketAllocator&) = delete;
@@ -518,13 +521,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * and mark the bucket dirty, because the master calls `Free()` while
      * holding a metadata shard lock and DFS I/O must never happen under that
      * lock. This method performs the deferred writes, so it must be called with
-     * no master lock held: the master's DFS maintenance tick drives it, and the
-     * destructor runs it once more so a clean shutdown leaves no unwritten
-     * metadata.
+     * no master lock held. Initialization and destruction use this synchronous
+     * sweep. The master's metadata worker drains changes during normal service.
      *
      * @return the number of buckets whose metadata was made durable.
      */
     size_t FlushDirtyMetadata();
+    void RequestMetadataFlush();
+    void FlushRuntimeMetadata(const std::function<bool()>& can_flush);
 
     // True when this allocator can refresh sealed bucket mtimes. Flushing is
     // already gated on bucket recovery, so this only encodes whether the
@@ -698,12 +702,13 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void MarkMetaDirty(BucketState& bucket) const;
 
     // Seals the currently active bucket - it stops accepting allocations - and
-    // returns the bucket marked for persistence, if any. Requires
-    // `pool_mutex_`, without `buckets_mutex_` or any `BucketState::mutex`.
-    BucketPtr SealActiveBucketLocked();
+    // queues its metadata for persistence. Requires `pool_mutex_`, without
+    // `buckets_mutex_` or any `BucketState::mutex`.
+    void SealActiveBucketLocked();
 
-    // A null target selects the full maintenance sweep.
-    size_t FlushDirtyMetadata(const BucketPtr& only_bucket);
+    size_t FlushBucketMetadata(std::vector<BucketPtr> pending,
+                               const std::function<bool()>& can_flush);
+    std::vector<BucketPtr> CollectDirtyMetadataBuckets() const;
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
     // Reserves identity under `pool_mutex_`, preallocates outside it, then
@@ -717,7 +722,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void RollbackBucketPublicationLocked(int64_t bucket_id,
                                          const BucketPtr& bucket);
     size_t EffectiveReadyTargetLocked() const;
-    bool PromoteReadyBucketLocked(BucketPtr& sealed_bucket);
+    bool PromoteReadyBucketLocked();
     bool ActiveBucketHasSpaceLocked(uint64_t required,
                                     BucketPtr* bucket = nullptr,
                                     uint64_t allocation_alignment = 0) const;
@@ -867,8 +872,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     static constexpr size_t kMetadataIoStripeCount = 64;
     std::shared_mutex metadata_io_root_mutex_;
     std::array<std::mutex, kMetadataIoStripeCount> metadata_io_stripes_;
+    const std::weak_ptr<BackgroundWorker> metadata_flush_worker_;
+    std::atomic<bool> metadata_flush_all_requested_{false};
     // Level 2: Pool and lifecycle mutex.
     mutable std::mutex pool_mutex_;
+    std::vector<int64_t> sealed_bucket_ids_to_flush_;
     std::deque<int64_t> ready_bucket_ids_;
     std::deque<EvictedBucket> delete_queue_;
     size_t bucket_creations_in_flight_ = 0;
