@@ -20,6 +20,9 @@ void EnsureCudaLikeAcceleratorDeviceLinked();
 #if defined(USE_XPU)
 void EnsureXpuAcceleratorDeviceLinked();
 #endif
+#if defined(USE_HIP)
+void EnsureHipAcceleratorDeviceLinked();
+#endif
 
 namespace {
 
@@ -111,6 +114,9 @@ const AcceleratorRegistry& GetAcceleratorRegistry() {
 #endif
 #if defined(USE_XPU)
     EnsureXpuAcceleratorDeviceLinked();
+#endif
+#if defined(USE_HIP)
+    EnsureHipAcceleratorDeviceLinked();
 #endif
     return MutableRegistry();
 }

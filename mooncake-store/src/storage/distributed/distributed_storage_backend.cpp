@@ -858,6 +858,11 @@ DistributedStorageBackend::BatchReadBlocking(
         for (size_t index = 0; index < requests.size(); ++index) {
             const auto& request = requests[index];
             const auto& desc = request.descriptor;
+            if (request.range_read) {
+                results[index] =
+                    tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+                continue;
+            }
             auto capacity = CalculateSliceBytes(request.slices);
             if (request.slices.empty() || !capacity ||
                 desc.object_size > std::numeric_limits<size_t>::max() ||
@@ -879,6 +884,7 @@ DistributedStorageBackend::BatchReadBlocking(
             request_indices.push_back(index);
         }
 
+        if (object_requests.empty()) return results;
         auto object_results =
             object_storage_adapter_->GetBatch(object_requests);
         if (object_results.size() != object_requests.size()) {

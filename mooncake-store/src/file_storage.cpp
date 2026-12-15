@@ -139,7 +139,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         std::dynamic_pointer_cast<DistributedStorageBackend>(storage_backend_);
     if (distributed_backend_) {
         config_.enable_dfs = !distributed_backend_->UsesObjectStorage() ||
-                             distributed_backend_->UsesKvcs();
+                             distributed_backend_->UsesObjectDfsReplica();
     }
 
     // A zero-sized unified buffer is a supported configuration
@@ -426,10 +426,13 @@ std::string FileStorage::UnifiedBufferDiagnostics() const {
 
 tl::expected<void, ErrorCode> FileStorage::InitDfs() {
     dfs_heartbeat_interval_seconds_.store(30, std::memory_order_release);
-    LOG(INFO) << "DFS storage mode enabled; starting DFS heartbeat thread";
-    dfs_heartbeat_running_.store(true);
-    dfs_heartbeat_thread_ =
-        std::thread(&FileStorage::DfsHeartbeatThreadFunc, this);
+    // Object DFS has no bucket snapshot or filesystem descriptors to refresh.
+    if (!distributed_backend_ || !distributed_backend_->UsesObjectDfsReplica()) {
+        LOG(INFO) << "DFS storage mode enabled; starting DFS heartbeat thread";
+        dfs_heartbeat_running_.store(true);
+        dfs_heartbeat_thread_ =
+            std::thread(&FileStorage::DfsHeartbeatThreadFunc, this);
+    }
 
     client_buffer_gc_running_.store(true);
     client_buffer_gc_thread_ =

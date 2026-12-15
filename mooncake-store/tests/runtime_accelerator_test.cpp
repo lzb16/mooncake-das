@@ -1,4 +1,5 @@
 #include "device/runtime_accelerator.h"
+#include "device/accelerator_registry.h"
 
 #include <cstring>
 
@@ -6,6 +7,15 @@
 
 namespace mooncake::device {
 namespace {
+
+#if defined(USE_HIP)
+TEST(RuntimeAcceleratorTest, HipDeviceIsRegisteredInStaticExecutable) {
+    const auto* device =
+        GetAcceleratorRegistry().GetDevice(AcceleratorVendor::kHip);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->Vendor(), AcceleratorVendor::kHip);
+}
+#endif
 
 class FakeAcceleratorDevice final : public AcceleratorDevice {
    public:

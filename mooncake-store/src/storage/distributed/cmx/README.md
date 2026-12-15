@@ -1,0 +1,108 @@
+# CMX Object Storage L4 backend
+
+Select this backend with `MOONCAKE_DFS_FS_ADAPTER=cmx`. Following the same L4
+object-replica contract as `kvcs-lowlevel`, Mooncake Master remains the sole
+authority for key existence, object size, replica status, and conditional miss
+reconciliation, while clients read and write CMX through `CmxObjectStorageAdapter`
+and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
+
+## Architecture
+
+- `CmxConfig` (`cmx_config.h/.cpp`): loads environment variables (`MOONCAKE_CMX_*`)
+  and optional YAML settings (`MOONCAKE_CMX_CONFIG`), including SDK transport
+  payload limits (`kCmxDefaultMaxValueSize = 64 MiB - 4 KiB`), Client ABI v1
+  CPU + DRAM settings (`sdk_library_path`, `deployment_config_path`, `bucket_name`,
+  `instance_key`, `worker_id`, `io_depth`, `staging_buffer_bytes`,
+  `operation_timeout_ms`, `close_timeout_ms`, `poll_interval_us`). RDMA devices
+  and routing belong to the SDK deployment JSON; Mooncake does not duplicate
+  those settings. Unknown Mooncake CMX YAML settings are rejected; removed
+  HBM ordinal and host-prefetch options must be removed from old profiles.
+- `CmxClientCApi` (`cmx_client_c_api.h`): LP64 C ABI v1 structs and dynamic
+  loader contracts matching `<cmx/client.h>`, including `cmx_mem_register_dram_v1`
+  and the 5-argument `cmx_kvb_save` / `cmx_kvb_load` signatures.
+- `CmxDriver` (`cmx_driver.h`): pure virtual SDK boundary isolating vendor headers
+  from Mooncake's public storage path and enabling in-memory `FakeCmxDriver` unit
+  testing without CMX-SDK installed.
+- `CmxClientSdkDriver` (`cmx_sdk_driver.cpp`): process-resident dynamic loader for
+  `libcmx_sdk.so` (never calls `dlclose()`) using `visible_device_ordinal = -1`
+  for the x86 CPU + DRAM baseline path. Enforces dual dedicated OS owner threads
+  (one Data Owner Thread for `open`/`register`/`load`/`save`/`poll`/`cancel`/
+  `unregister`/`close` and one Metadata Owner Thread for `cmx_kvb_query` /
+  `cmx_kvb_query_known_layout`), chunks I/O through a pre-registered 4 KiB-aligned
+  host DRAM staging buffer, bounds `io_depth` by the deployment JSON's
+  `common.queue_depth`, `common.operation_capacity`, and `common.max_restore_tasks`,
+  retries `CMX_E_BUSY` after polling terminal completions under a shared operation
+  deadline, cancels & drains timed-out operations before reusing staging memory,
+  and retains handles/buffers on `CMX_E_CLIENT_QUARANTINED` or exhausted
+  `unregister`/`close`. Note: `libcmx_sdk.so` Client C ABI currently does not
+  export delete or capacity endpoints.
+- `CmxObjectStorageAdapter` (`cmx_object_storage_adapter.h/.cpp`): logical key
+  encoding (`prefix + "mc1:" + hex(logical_key)`), batch request validation, and
+  error isolation.
+- Master validates CMX configuration and enables object DFS metadata without
+  loading the SDK or creating a capacity provider. The shared capacity-provider
+  interface and watermark eviction remain available to KVCS.
+
+## Runtime & Deployment Profile (Client ABI v1 + CPU/DRAM)
+
+- **SDK installation tree & runtime dependencies**:
+  - Link/load `libcmx_sdk.so` (`cmx_client_abi_version() == 1`), alongside
+    `libcmx_cpu.so` and `libcmx_route_control.so` from the x86 `host-dram` SDK
+    install tree (`lib64/`).
+  - Include Burst-GIN (`libbfi_domain.so.0`) and Burst-Store native metadata
+    dependencies (CaRT, GURT, Mercury, Argobots, Protobuf-C, verbs/RDMA CM,
+    json-c, OpenSSL) in `LD_LIBRARY_PATH`, and point `NA_PLUGIN_PATH` to the
+    directory containing `libna_plugin_bfi.so`.
+  - Set `CMX_IO_KERNEL=cpu`, `CMX_V4_OBJECT_FORMAT` (`manifest-v1` or
+    `immutable-kv-v1`), `CMX_META_NAMESPACE_UUID`, `CMX_CPU_QP_WORKERS`, and
+    host rail settings (`CMX_RPC_RAILS`, `BFI_DEVICE_MAP`, `BFI_BASE_PORTS`,
+    GID index) to match the target node.
+- **Deployment JSON (`deployment_config_path`)**:
+  - Uses `schema_version: 1` (unknown fields such as legacy `route_insecure_lab`
+    are rejected by the SDK). Mooncake reads the admission limits before open;
+    the SDK remains the authority for the full deployment schema.
+  - Plaintext Manager lab experiments on x86 CPU + DRAM use
+    `common.route_insecure: true` (omitting `route_tls`). Production or DCU HBM
+    deployments must configure `common.route_tls` (`ca`, `certificate`,
+    `private_key`) and must not reuse plaintext DRAM config.
+  - `instance_key` and `worker_id` support `{local_rank}`, `{rank}`, and `{pid}`
+    placeholders and must match an entry in `instances`.
+- **Example `MOONCAKE_CMX_CONFIG` YAML**:
+  ```yaml
+  sdk_library_path: /opt/cmx-sdk/lib64/libcmx_sdk.so
+  deployment_config_path: /etc/cmx/sdk-deployment.json
+  bucket_name: kv
+  instance_key: app-0
+  worker_id: worker-0
+  io_depth: 16
+  staging_buffer_bytes: 67108864
+  operation_timeout_ms: 30000
+  close_timeout_ms: 5000
+  poll_interval_us: 50
+  ```
+
+## Semantics & Lifecycle Invariants
+
+- Encoded provider keys default to a 1024-byte limit, including prefix and hex
+  expansion. CMX's SDK maps that string to its fixed-size KVB identity.
+- ListKeys is unsupported; Mooncake owns the logical-key catalog in Master.
+  Writes go directly to the SDK without a speculative delete-before-write fallback.
+- Remove/BatchRemove reject unsupported deletion before changing Master metadata.
+  CMX capacity refresh and watermark eviction are disabled, and Master skips
+  CMX objects during bulk administrative removal.
+- For `CMX_V4_OBJECT_FORMAT=immutable-kv-v1`, missing-read reconciliation uses
+  `cmx_kvb_query_known_layout` with the authoritative request length and a null
+  receipt (presence only). Initialization rejects an SDK missing this symbol.
+  Key-only adapter `Exists` is unsupported in that mode; Mooncake's normal
+  existence queries use Master metadata.
+- Health probes verify a real save/load round trip and compare bytes, in addition
+  to checking `CMX_CLIENT_READY`, reusing one reserved provider object per key
+  prefix.
+- Each staging slot starts on a 4 KiB boundary, with padding counted toward
+  buffer capacity. `CMX_E_BUSY` retains the pending request and polls terminal
+  completions before retrying under the single shared operation deadline (which
+  also covers synchronous LOAD metadata preparation). No staging slice is reused
+  until its terminal completion is consumed.
+- Shutdown retries `cmx_mem_unregister` and `cmx_client_close` on `CMX_E_BUSY`
+  while polling completions within `close_timeout_ms`, frees DRAM only after both
+  succeed, and retains handles/allocations on failure or quarantine.
