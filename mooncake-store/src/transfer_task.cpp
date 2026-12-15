@@ -1813,7 +1813,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         s = engine_.submitTransfer(batch_id, requests);
         if (!s.ok()) {
             LOG(ERROR) << "Failed to submit all transfers, error code is "
-                       << s.code();
+                       << s.ToString();
             engine_.freeBatchID(batch_id);
             return std::nullopt;
         }
