@@ -41,17 +41,22 @@ class RealClientL4Extension {
      */
     void OnRealClientStop();
 
-    bool ShouldHandleBatchGetInto() const;
+    bool ShouldHandleBatchGetInto(
+        const std::vector<std::string>& keys) const;
     std::vector<tl::expected<int64_t, ErrorCode>> BatchGetInto(
         const std::vector<std::string>& keys,
         const std::vector<void*>& buffers, const std::vector<size_t>& sizes);
-    bool ShouldHandleBatchGetIntoMultiBuffers() const;
+    bool ShouldHandleBatchGetIntoMultiBuffers(
+        const std::vector<std::string>& keys) const;
     std::vector<tl::expected<int64_t, ErrorCode>> BatchGetIntoMultiBuffers(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         bool prefer_alloc_in_same_node);
-    bool ShouldHandleBatchGetIntoMultiBufferRanges() const;
+    // True only when the whole batch targets readable DFS bucket replicas.
+    // Mixed batches (DFS + memory/local-disk/disk/shard) stay on mainline.
+    bool ShouldHandleBatchGetIntoMultiBufferRanges(
+        const std::vector<std::string>& keys) const;
     std::vector<int> BatchGetIntoMultiBufferRanges(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
@@ -76,6 +81,13 @@ class RealClientL4Extension {
     int BatchGetSessionEnd(const std::vector<std::string>& keys);
 
    private:
+    // Capability gate shared by the read-side session-entry guards. Reuses the
+    // same caller-owned facts as ShouldHandleBatchGetIntoMultiBufferRanges;
+    // no new switch, no per-request query. The session L4 methods forward to
+    // the exact internal their mainline false branch calls, so activation is
+    // behavior-neutral.
+    bool DfsBucketReadCapable() const;
+
     RealClient* client_;  // non-owning
 };
 

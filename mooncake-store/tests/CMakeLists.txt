@@ -655,3 +655,6 @@ target_include_directories(hf3fs_resource_manager_test BEFORE
 target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
+
+# L4 read-decoupling专项路由/契约测试（DFS bucket 归 L4，shard 留主线）。
+add_subdirectory(l4)

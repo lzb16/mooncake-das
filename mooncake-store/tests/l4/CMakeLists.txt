@@ -1,0 +1,1 @@
+add_store_test(backend_batchread_route_test backend_batchread_route_test.cpp)

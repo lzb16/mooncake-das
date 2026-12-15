@@ -13,7 +13,12 @@ DistributedStorageBackendL4Extension::~DistributedStorageBackendL4Extension() =
 default;
 
 bool DistributedStorageBackendL4Extension::ShouldHandleBatchRead() const {
-    return false;
+    // The backend guard only validates the allocator mode of an already
+    // constructed DFS read; it is not a second GET router. BUCKET-mode DFS
+    // reads are owned by L4, while SHARD and object-storage reads stay on the
+    // mainline BatchReadInternal fallback.
+    return backend_->GetAllocatorType() == DfsAllocatorType::BUCKET &&
+           !backend_->UsesObjectStorage();
 }
 
 std::vector<tl::expected<void, ErrorCode>>

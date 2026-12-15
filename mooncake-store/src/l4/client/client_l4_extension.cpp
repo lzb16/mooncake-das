@@ -49,11 +49,20 @@ std::vector<tl::expected<void, ErrorCode>> ClientL4Extension::BatchUpsert(
 }
 
 bool ClientL4Extension::ShouldHandleBatchGet() const {
-    return false;
+    return ShouldHandleGet();
 }
 
 bool ClientL4Extension::ShouldHandleGet() const {
-    return false;
+    // Capability gate only: L4 owns the Client-level Get/BatchGet shell when
+    // this client is configured for DFS bucket reads. Per-request DFS/shard
+    // routing stays at RealClient; the L4 Get/BatchGet methods forward to the
+    // same internal the mainline false branch calls, so activation is
+    // behavior-neutral. Mirrors ShouldHandleBatchPut (no new switch, no API
+    // change, no second routing decision).
+    if (!client_->DfsReadAllowed()) return false;
+    if (!client_->dfs_storage_backend_) return false;
+    return client_->dfs_storage_backend_->GetAllocatorType() ==
+           DfsAllocatorType::BUCKET;
 }
 
 tl::expected<void, ErrorCode> ClientL4Extension::Get(
