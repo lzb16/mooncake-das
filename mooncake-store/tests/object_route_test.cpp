@@ -562,14 +562,14 @@ TEST(ObjectRouteTest, KeptSlotIsReusedByTheNextPublication) {
 }
 
 TEST(ObjectRouteTest, AStripeGivesItsBucketsBackAsItsSlotsGo) {
-    ObjectRoute route;
+    ObjectRoute route(nullptr, false, 64);
     // Keys that all land in one stripe, enough to grow its map past the shrink
     // floor.
-    const size_t stripe = ObjectRouteTestPeer::StripeIndex("shrink_0");
+    const size_t stripe = route.StripeIndex("shrink_0");
     std::vector<std::string> keys;
     for (size_t i = 0; keys.size() < 2 * kShrinkMinBucketCount; ++i) {
         std::string key = "shrink_" + std::to_string(i);
-        if (ObjectRouteTestPeer::StripeIndex(key) == stripe) {
+        if (route.StripeIndex(key) == stripe) {
             keys.push_back(std::move(key));
         }
     }
@@ -591,12 +591,13 @@ TEST(ObjectRouteTest, AStripeGivesItsBucketsBackAsItsSlotsGo) {
 }
 
 TEST(ObjectRouteTest, RecoveryReserveKeepsExistingSlotsAndObjects) {
-    ObjectRoute route;
+    constexpr size_t kStripeCount = 8;
+    ObjectRoute route(nullptr, false, kStripeCount);
     const std::string key = "published";
     const auto generation = PublishObject(route, key);
-    const auto stripe = ObjectRouteTestPeer::StripeIndex(key);
+    const auto stripe = route.StripeIndex(key);
     const auto original_slot = ObjectRouteTestPeer::SlotRef(route, key);
-    constexpr size_t kAdditionalObjects = ObjectRoute::kStripeCount * 64;
+    constexpr size_t kAdditionalObjects = kStripeCount * 64;
     const auto keep_going = [] { return true; };
 
     EXPECT_GT(route.ReserveForRecovery(kAdditionalObjects, keep_going), 0u);
@@ -611,10 +612,11 @@ TEST(ObjectRouteTest, RecoveryReserveKeepsExistingSlotsAndObjects) {
 }
 
 TEST(ObjectRouteTest, RecoveryReserveSkipsBusyStripesAndCanStop) {
-    ObjectRoute route;
-    constexpr size_t kAdditionalObjects = ObjectRoute::kStripeCount * 64;
+    constexpr size_t kStripeCount = 8;
+    ObjectRoute route(nullptr, false, kStripeCount);
+    constexpr size_t kAdditionalObjects = kStripeCount * 64;
     const std::string key = "busy";
-    const auto stripe = ObjectRouteTestPeer::StripeIndex(key);
+    const auto stripe = route.StripeIndex(key);
     const auto before = ObjectRouteTestPeer::StripeBucketCount(route, stripe);
     auto lock = ObjectRouteTestPeer::LockStripe(route, key);
     auto reserve = std::async(std::launch::async, [&] {
@@ -778,17 +780,19 @@ TEST(ObjectRouteTest, CursorSkipsABusyKeyTornDownMeanwhile) {
 // A key the cursor set aside, then found empty, leaves the map once the cursor
 // lets go of it: by then the cursor is its last holder.
 TEST(ObjectRouteTest, CursorLeavesNoEmptySlotItSetAside) {
-    ObjectRoute route;
-    // "busy" must sit in an earlier stripe than the key whose visit tears it
-    // down, so the cursor has set it aside by then.
-    const std::string busy = "busy";
+    ObjectRoute route(nullptr, false, ObjectRoute::kMinStripeCount);
+    std::string busy = "busy";
     std::string later;
-    for (int i = 0; later.empty(); ++i) {
+    for (int i = 0; i < 4096 && later.empty(); ++i) {
         const std::string candidate = "later" + std::to_string(i);
-        if (ObjectRouteTestPeer::StripeIndex(candidate) >
-            ObjectRouteTestPeer::StripeIndex(busy)) {
+        if (route.StripeIndex(candidate) != route.StripeIndex(busy)) {
             later = candidate;
         }
+    }
+    ASSERT_FALSE(later.empty());
+    // The cursor must find the busy key before the visit that tears it down.
+    if (route.StripeIndex(busy) > route.StripeIndex(later)) {
+        std::swap(busy, later);
     }
     ASSERT_NE(PublishObject(route, busy), 0u);
     ASSERT_NE(PublishObject(route, later), 0u);
