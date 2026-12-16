@@ -18,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -701,10 +702,19 @@ bool PinnedPrefetchMemorySupported(size_t required_bytes) {
 
 class CompletionReadAdapter : public PosixFsAdapter {
    public:
+    std::function<void(const iovec*, int)> before_read;
     std::function<void()> after_read;
     std::optional<ErrorCode> read_error;
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
+                                           int64_t offset) override {
+        if (before_read) before_read(iov, iovcnt);
+        return read_error ? tl::expected<size_t, ErrorCode>{tl::make_unexpected(
+                                *read_error)}
+                          : PosixFsAdapter::ReadAt(fd, iov, iovcnt, offset);
+    }
     tl::expected<size_t, ErrorCode> DirectReadAt(int fd, iovec* iov, int iovcnt,
                                                  int64_t offset) override {
+        if (before_read) before_read(iov, iovcnt);
         auto result =
             read_error ? tl::expected<size_t, ErrorCode>{tl::make_unexpected(
                              *read_error)}
@@ -718,9 +728,10 @@ class RealClientDfsPrefetchTest : public RealClientTest {
    protected:
     // Starts the in-proc master and a DFS-backed client whose DFS root is a
     // fresh temporary directory, then stores DFS-only objects for keys.
-    void StartDfsClientWithObjects(const char* client_address,
-                                   const std::vector<std::string>& keys,
-                                   bool enable_dfs_prefetch = true) {
+    void StartDfsClientWithObjects(
+        const char* client_address, const std::vector<std::string>& keys,
+        bool enable_dfs_prefetch = true,
+        const std::vector<size_t>& object_sizes = {}) {
         const char* unified_buffer =
             std::getenv("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES");
         constexpr size_t kDefaultUnifiedBufferSize = 8ULL * 1024 * 1024 * 1024;
@@ -766,8 +777,22 @@ class RealClientDfsPrefetchTest : public RealClientTest {
         config.replica_num = 1;
         config.dfs_replica_num = 1;
         std::chrono::steady_clock::time_point read_lease_deadline{};
+        if (!object_sizes.empty()) {
+            ASSERT_EQ(object_sizes.size(), keys.size());
+        }
         for (size_t i = 0; i < keys.size(); ++i) {
-            sources_.push_back(DfsPrefetchSource(i + 1));
+            if (object_sizes.empty()) {
+                sources_.push_back(DfsPrefetchSource(i + 1));
+            } else {
+                std::string source(object_sizes[i], '\0');
+                for (size_t j = 0; j < source.size(); ++j) {
+                    // Deliberately avoid 0x00 so zero-padding overwrites are
+                    // immediately detectable.
+                    source[j] = static_cast<char>(((j * 7 + (i + 1) * 13) % 250) +
+                                                  1);
+                }
+                sources_.push_back(std::move(source));
+            }
             ASSERT_EQ(py_client_->put(keys[i], sources_[i], config), 0);
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -865,9 +890,10 @@ class RealClientDfsPrefetchTest : public RealClientTest {
         return static_cast<int>(toInt(ErrorCode::NO_AVAILABLE_HANDLE));
     }
 
-    void InstallBucketReadHook(std::function<void()> hook,
-                               uint64_t read_timeout_ms = 10000,
-                               std::optional<ErrorCode> read_error = {}) {
+    void InstallBucketReadHook(
+        std::function<void()> hook, uint64_t read_timeout_ms = 10000,
+        std::optional<ErrorCode> read_error = {},
+        std::function<void(const iovec*, int)> before_read = {}) {
         FileStorageConfig file_config;
         file_config.storage_backend_type = StorageBackendType::kDistributed;
         file_config.storage_filepath = ssd_path_;
@@ -878,6 +904,7 @@ class RealClientDfsPrefetchTest : public RealClientTest {
         config.batch_get_timeout_ms = read_timeout_ms;
         config.batch_timeout_fixed_ms = 0;
         auto adapter = std::make_unique<CompletionReadAdapter>();
+        adapter->before_read = std::move(before_read);
         adapter->after_read = std::move(hook);
         adapter->read_error = read_error;
         auto backend = std::make_shared<DistributedStorageBackend>(
@@ -1108,6 +1135,145 @@ TEST_F(RealClientDfsPrefetchTest, DfsBatchGetIntoPreservesDuplicateTargets) {
     EXPECT_EQ(results, std::vector<int64_t>(2, sources_[0].size()));
     EXPECT_EQ(outputs[0], sources_[0]);
     EXPECT_EQ(outputs[1], sources_[0]);
+    for (auto& output : outputs) {
+        EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
+    }
+}
+
+TEST_F(RealClientDfsPrefetchTest,
+       DfsUnalignedSmallObjectsBatchReadAndSessionAlignedSlice) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar read_chunk("MC_STORE_DFS_READ_CHUNK_SIZE_BYTES", "1048576");
+    ScopedEnvVar write_chunk("MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES", "1048576");
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
+
+    // Mix 16,896 B and 8,448 B unaligned objects (where 4 KiB aligned_size
+    // exceeds OffsetAllocator's bin size) with >= 32 KiB neighbors.
+    const std::vector<size_t> sizes{16896,  16896, 8448,   16896,
+                                    330752, 16896, 372736, 8448};
+    std::vector<std::string> keys;
+    keys.reserve(sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        keys.push_back("dfs_unaligned_small_" + std::to_string(i));
+    }
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects(
+        "localhost:17841", keys, /*enable_dfs_prefetch=*/false, sizes));
+
+    std::mutex iov_mu;
+    std::vector<std::vector<size_t>> recorded_iovs;
+    ASSERT_NO_FATAL_FAILURE(InstallBucketReadHook(
+        /*hook=*/{}, /*read_timeout_ms=*/10000, /*read_error=*/{},
+        [&](const iovec* iov, int iovcnt) {
+            std::vector<size_t> lens;
+            lens.reserve(static_cast<size_t>(iovcnt));
+            for (int i = 0; i < iovcnt; ++i) {
+                lens.push_back(iov[i].iov_len);
+            }
+            std::lock_guard<std::mutex> lock(iov_mu);
+            recorded_iovs.push_back(std::move(lens));
+        }));
+
+    std::vector<std::string> outputs;
+    std::vector<void*> ptrs;
+    outputs.reserve(sizes.size());
+    ptrs.reserve(sizes.size());
+    for (size_t sz : sizes) {
+        outputs.emplace_back(sz, '?');
+        ASSERT_EQ(py_client_->register_buffer(outputs.back().data(), sz), 0);
+        ptrs.push_back(outputs.back().data());
+    }
+
+    // 1. Ordinary batch_get_into across multiple rounds must never corrupt
+    // neighboring ClientBufferAllocator slots with trailing zero padding.
+    for (int round = 0; round < 5; ++round) {
+        SCOPED_TRACE(round);
+        for (auto& output : outputs) {
+            std::fill(output.begin(), output.end(), '?');
+        }
+        const auto results = py_client_->batch_get_into(keys, ptrs, sizes);
+        ASSERT_EQ(results.size(), sizes.size());
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            EXPECT_EQ(results[i], static_cast<int64_t>(sizes[i])) << keys[i];
+            EXPECT_EQ(outputs[i], sources_[i]) << keys[i];
+        }
+    }
+
+    // 2. Ordinary batch_get_into_multi_buffers also stays byte-exact.
+    std::vector<std::vector<void*>> multi_ptrs;
+    std::vector<std::vector<size_t>> multi_sizes;
+    multi_ptrs.reserve(sizes.size());
+    multi_sizes.reserve(sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        std::fill(outputs[i].begin(), outputs[i].end(), '?');
+        const size_t first_half = sizes[i] / 2;
+        multi_ptrs.push_back(
+            {outputs[i].data(), outputs[i].data() + first_half});
+        multi_sizes.push_back({first_half, sizes[i] - first_half});
+    }
+    const auto multi_results = py_client_->batch_get_into_multi_buffers(
+        keys, multi_ptrs, multi_sizes, /*prefer_alloc_in_same_node=*/false);
+    ASSERT_EQ(multi_results.size(), sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        EXPECT_EQ(multi_results[i], static_cast<int>(sizes[i])) << keys[i];
+        EXPECT_EQ(outputs[i], sources_[i]) << keys[i];
+    }
+
+    // 3. Ordinary batch_get_buffer returns logical size and intact contents.
+    {
+        const auto handles = py_client_->batch_get_buffer(keys);
+        ASSERT_EQ(handles.size(), sizes.size());
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            ASSERT_NE(handles[i], nullptr) << keys[i];
+            EXPECT_EQ(handles[i]->size(), sizes[i]) << keys[i];
+            EXPECT_EQ(
+                std::memcmp(handles[i]->ptr(), sources_[i].data(), sizes[i]), 0)
+                << keys[i];
+        }
+    }
+
+    // 4. Single 16,896 B ordinary get_into passes only logical object_size in
+    // the destination iovec, with the 3,584 B alignment tail routed to sink.
+    {
+        std::lock_guard<std::mutex> lock(iov_mu);
+        recorded_iovs.clear();
+    }
+    std::fill(outputs[0].begin(), outputs[0].end(), '?');
+    EXPECT_EQ(py_client_->get_into(keys[0], outputs[0].data(), sizes[0]),
+              static_cast<int64_t>(sizes[0]));
+    EXPECT_EQ(outputs[0], sources_[0]);
+    {
+        std::lock_guard<std::mutex> lock(iov_mu);
+        ASSERT_FALSE(recorded_iovs.empty());
+        for (const auto& lens : recorded_iovs) {
+            EXPECT_EQ(lens, (std::vector<size_t>{16896, 3584}));
+        }
+    }
+
+    // 5. Session range read on the same 16,896 B object still submits a single
+    // 20,480 B aligned iovec so O_DIRECT stays on the zero-bounce path.
+    {
+        std::lock_guard<std::mutex> lock(iov_mu);
+        recorded_iovs.clear();
+    }
+    ASSERT_EQ(py_client_->batch_get_session_start({keys[0]}),
+              std::vector<int>{0});
+    SetSessionDeadline(keys[0], std::chrono::steady_clock::time_point::max());
+    std::fill(outputs[0].begin(), outputs[0].end(), '?');
+    const auto session_results = py_client_->batch_get_into_multi_buffer_ranges(
+        {keys[0]}, {{outputs[0].data()}}, {{sizes[0]}}, {{0}});
+    EXPECT_EQ(session_results, std::vector<int>{static_cast<int>(sizes[0])});
+    EXPECT_EQ(outputs[0], sources_[0]);
+    EXPECT_EQ(py_client_->batch_get_session_end({keys[0]}), 0);
+    {
+        std::lock_guard<std::mutex> lock(iov_mu);
+        ASSERT_FALSE(recorded_iovs.empty());
+        for (const auto& lens : recorded_iovs) {
+            EXPECT_EQ(lens, (std::vector<size_t>{20480}));
+        }
+    }
+
     for (auto& output : outputs) {
         EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
     }

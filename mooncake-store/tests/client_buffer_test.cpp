@@ -769,6 +769,66 @@ TEST_F(ClientBufferTest, AllocateSlicesZeroSizeMemoryReplica) {
     EXPECT_EQ(slices[0].ptr, handle.ptr());
 }
 
+// Test allocateSlices for DFS replicas never exceeds logical object_size or
+// the ClientBufferAllocator slot allocated from calculate_total_size().
+TEST_F(ClientBufferTest, AllocateSlicesDfsReplicaUsesLogicalObjectSize) {
+    auto allocator = ClientBufferAllocator::create(64u << 20);
+    ASSERT_NE(allocator, nullptr);
+
+    // Representative sizes across all 8 OffsetAllocator bins below 32 KiB
+    // where AlignUp(size, 4096) > normalizedAllocationSize(size), plus
+    // 4 KiB-aligned and >= 32 KiB control sizes.
+    const std::vector<uint64_t> object_sizes{
+        1,     300,   4096,  4097,  8448,  12289,
+        16896, 20481, 25344, 28673, 30720, 42240,
+        330752, 372736,
+    };
+
+    for (uint64_t object_size : object_sizes) {
+        SCOPED_TRACE(object_size);
+        const uint64_t aligned_size = (object_size + 4095u) & ~4095ull;
+
+        Replica::Descriptor replica;
+        DistributedFSDescriptor dfs_desc;
+        dfs_desc.object_size = object_size;
+        dfs_desc.aligned_size = aligned_size;
+        replica.descriptor_variant = dfs_desc;
+        replica.status = ReplicaStatus::COMPLETE;
+
+        const uint64_t total_size = calculate_total_size(replica);
+        EXPECT_EQ(total_size, object_size);
+
+        auto handle_opt = allocator->allocate(total_size);
+        ASSERT_TRUE(handle_opt.has_value());
+        BufferHandle handle = std::move(handle_opt.value());
+
+        std::vector<Slice> slices;
+        EXPECT_EQ(allocateSlices(slices, replica, handle.ptr()), 0);
+        ASSERT_EQ(slices.size(), 1u);
+        EXPECT_EQ(slices[0].ptr, handle.ptr());
+        EXPECT_EQ(slices[0].size, object_size);
+        EXPECT_LE(slices[0].size, handle.size());
+        EXPECT_LE(slices[0].size, handle.allocation_size());
+    }
+
+    // Legacy / unset aligned_size (0) also produces a logical object_size slice.
+    Replica::Descriptor legacy_replica;
+    DistributedFSDescriptor legacy_desc;
+    legacy_desc.object_size = 16896;
+    legacy_desc.aligned_size = 0;
+    legacy_replica.descriptor_variant = legacy_desc;
+    legacy_replica.status = ReplicaStatus::COMPLETE;
+
+    auto handle_opt = allocator->allocate(calculate_total_size(legacy_replica));
+    ASSERT_TRUE(handle_opt.has_value());
+    BufferHandle handle = std::move(handle_opt.value());
+    std::vector<Slice> slices;
+    EXPECT_EQ(allocateSlices(slices, legacy_replica, handle.ptr()), 0);
+    ASSERT_EQ(slices.size(), 1u);
+    EXPECT_EQ(slices[0].ptr, handle.ptr());
+    EXPECT_EQ(slices[0].size, 16896u);
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {
