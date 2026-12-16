@@ -775,9 +775,9 @@ TEST_F(ClientBufferTest, AllocateSlicesDfsReplicaUsesLogicalObjectSize) {
     auto allocator = ClientBufferAllocator::create(64u << 20);
     ASSERT_NE(allocator, nullptr);
 
-    // Representative sizes across all 8 OffsetAllocator bins below 32 KiB
-    // where AlignUp(size, 4096) > normalizedAllocationSize(size), plus
-    // 4 KiB-aligned and >= 32 KiB control sizes.
+    // Representative sizes across all 8 4 KiB intervals below 32 KiB
+    // (<= 30,720 B) where AlignUp(size, 4096) > normalizedAllocationSize(size),
+    // plus 4 KiB-aligned and >= 32 KiB control sizes.
     const std::vector<uint64_t> object_sizes{
         1,     300,   4096,  4097,  8448,  12289,
         16896, 20481, 25344, 28673, 30720, 42240,

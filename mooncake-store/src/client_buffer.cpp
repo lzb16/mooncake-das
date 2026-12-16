@@ -548,6 +548,10 @@ int allocateSlices(std::vector<Slice>& slices,
         // Generic callers allocate buffers sized by calculate_total_size()
         // (logical object_size), so only declare object_size here; the DFS
         // backend absorbs trailing alignment padding via its sink buffer.
+        // Note: unaligned DFS objects on these generic paths therefore fall
+        // back to the staged bounce path; if that becomes hot, callers must
+        // explicitly allocate aligned buffers sized by aligned_size rather
+        // than expanding this slice beyond object_size.
         // Session arena reads that reserve desc.aligned_size construct their
         // aligned slices explicitly after verifying view capacity.
         slices.emplace_back(

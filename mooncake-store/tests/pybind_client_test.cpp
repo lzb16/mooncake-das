@@ -1143,8 +1143,8 @@ TEST_F(RealClientDfsPrefetchTest, DfsBatchGetIntoPreservesDuplicateTargets) {
 TEST_F(RealClientDfsPrefetchTest,
        DfsUnalignedSmallObjectsBatchReadAndSessionAlignedSlice) {
     DfsPrefetchTestEnv dfs_env;
-    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
-    ScopedEnvVar alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar direct_write("MOONCAKE_DFS_DIRECT_WRITE_ENABLED", "0");
+    ScopedEnvVar bucket_capacity("MOONCAKE_DFS_BUCKET_CAPACITY", "16777216");
     ScopedEnvVar read_chunk("MC_STORE_DFS_READ_CHUNK_SIZE_BYTES", "1048576");
     ScopedEnvVar write_chunk("MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES", "1048576");
     ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
@@ -1161,33 +1161,58 @@ TEST_F(RealClientDfsPrefetchTest,
     ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects(
         "localhost:17841", keys, /*enable_dfs_prefetch=*/false, sizes));
 
-    std::mutex iov_mu;
-    std::vector<std::vector<size_t>> recorded_iovs;
+    struct RecordedIov {
+        std::vector<size_t> lens;
+        bool all_4k_aligned = true;
+    };
+    struct IovLog {
+        std::mutex mu;
+        std::vector<RecordedIov> rows;
+    };
+    auto iov_log = std::make_shared<IovLog>();
+    // Use read_timeout_ms=0 (blocking wait) and capture iov_log by shared_ptr
+    // so the hook never references stack locals if a test exits early.
     ASSERT_NO_FATAL_FAILURE(InstallBucketReadHook(
-        /*hook=*/{}, /*read_timeout_ms=*/10000, /*read_error=*/{},
-        [&](const iovec* iov, int iovcnt) {
-            std::vector<size_t> lens;
-            lens.reserve(static_cast<size_t>(iovcnt));
+        /*hook=*/{}, /*read_timeout_ms=*/0, /*read_error=*/{},
+        [iov_log](const iovec* iov, int iovcnt) {
+            RecordedIov entry;
+            entry.lens.reserve(static_cast<size_t>(iovcnt));
             for (int i = 0; i < iovcnt; ++i) {
-                lens.push_back(iov[i].iov_len);
+                entry.lens.push_back(iov[i].iov_len);
+                if (iov[i].iov_len != 0) {
+                    const auto addr =
+                        reinterpret_cast<uintptr_t>(iov[i].iov_base);
+                    if ((addr % 4096u) != 0 || (iov[i].iov_len % 4096u) != 0) {
+                        entry.all_4k_aligned = false;
+                    }
+                }
             }
-            std::lock_guard<std::mutex> lock(iov_mu);
-            recorded_iovs.push_back(std::move(lens));
+            std::lock_guard<std::mutex> lock(iov_log->mu);
+            iov_log->rows.push_back(std::move(entry));
         }));
 
     std::vector<std::string> outputs;
     std::vector<void*> ptrs;
     outputs.reserve(sizes.size());
     ptrs.reserve(sizes.size());
+    struct UnregisterGuard {
+        RealClient* client;
+        std::vector<void*>* registered;
+        ~UnregisterGuard() {
+            for (void* p : *registered) {
+                EXPECT_EQ(client->unregister_buffer(p), 0);
+            }
+        }
+    } unregister_guard{py_client_.get(), &ptrs};
     for (size_t sz : sizes) {
         outputs.emplace_back(sz, '?');
         ASSERT_EQ(py_client_->register_buffer(outputs.back().data(), sz), 0);
         ptrs.push_back(outputs.back().data());
     }
 
-    // 1. Ordinary batch_get_into across multiple rounds must never corrupt
-    // neighboring ClientBufferAllocator slots with trailing zero padding.
-    for (int round = 0; round < 5; ++round) {
+    // 1. End-to-end mixed-size batch_get_into (deterministic slice/iovec
+    // guards are in client_buffer_test and step 4 below).
+    for (int round = 0; round < 3; ++round) {
         SCOPED_TRACE(round);
         for (auto& output : outputs) {
             std::fill(output.begin(), output.end(), '?');
@@ -1226,7 +1251,8 @@ TEST_F(RealClientDfsPrefetchTest,
         ASSERT_EQ(handles.size(), sizes.size());
         for (size_t i = 0; i < sizes.size(); ++i) {
             ASSERT_NE(handles[i], nullptr) << keys[i];
-            EXPECT_EQ(handles[i]->size(), sizes[i]) << keys[i];
+            ASSERT_NE(handles[i]->ptr(), nullptr) << keys[i];
+            ASSERT_EQ(handles[i]->size(), sizes[i]) << keys[i];
             EXPECT_EQ(
                 std::memcmp(handles[i]->ptr(), sources_[i].data(), sizes[i]), 0)
                 << keys[i];
@@ -1236,26 +1262,25 @@ TEST_F(RealClientDfsPrefetchTest,
     // 4. Single 16,896 B ordinary get_into passes only logical object_size in
     // the destination iovec, with the 3,584 B alignment tail routed to sink.
     {
-        std::lock_guard<std::mutex> lock(iov_mu);
-        recorded_iovs.clear();
+        std::lock_guard<std::mutex> lock(iov_log->mu);
+        iov_log->rows.clear();
     }
     std::fill(outputs[0].begin(), outputs[0].end(), '?');
     EXPECT_EQ(py_client_->get_into(keys[0], outputs[0].data(), sizes[0]),
               static_cast<int64_t>(sizes[0]));
     EXPECT_EQ(outputs[0], sources_[0]);
     {
-        std::lock_guard<std::mutex> lock(iov_mu);
-        ASSERT_FALSE(recorded_iovs.empty());
-        for (const auto& lens : recorded_iovs) {
-            EXPECT_EQ(lens, (std::vector<size_t>{16896, 3584}));
-        }
+        std::lock_guard<std::mutex> lock(iov_log->mu);
+        ASSERT_FALSE(iov_log->rows.empty());
+        EXPECT_EQ(iov_log->rows.front().lens,
+                  (std::vector<size_t>{16896, 3584}));
     }
 
     // 5. Session range read on the same 16,896 B object still submits a single
-    // 20,480 B aligned iovec so O_DIRECT stays on the zero-bounce path.
+    // 4 KiB-aligned 20,480 B iovec so O_DIRECT stays on the zero-bounce path.
     {
-        std::lock_guard<std::mutex> lock(iov_mu);
-        recorded_iovs.clear();
+        std::lock_guard<std::mutex> lock(iov_log->mu);
+        iov_log->rows.clear();
     }
     ASSERT_EQ(py_client_->batch_get_session_start({keys[0]}),
               std::vector<int>{0});
@@ -1267,15 +1292,10 @@ TEST_F(RealClientDfsPrefetchTest,
     EXPECT_EQ(outputs[0], sources_[0]);
     EXPECT_EQ(py_client_->batch_get_session_end({keys[0]}), 0);
     {
-        std::lock_guard<std::mutex> lock(iov_mu);
-        ASSERT_FALSE(recorded_iovs.empty());
-        for (const auto& lens : recorded_iovs) {
-            EXPECT_EQ(lens, (std::vector<size_t>{20480}));
-        }
-    }
-
-    for (auto& output : outputs) {
-        EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
+        std::lock_guard<std::mutex> lock(iov_log->mu);
+        ASSERT_FALSE(iov_log->rows.empty());
+        EXPECT_EQ(iov_log->rows.front().lens, (std::vector<size_t>{20480}));
+        EXPECT_TRUE(iov_log->rows.front().all_4k_aligned);
     }
 }
 

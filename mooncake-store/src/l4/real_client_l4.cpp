@@ -1556,9 +1556,9 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         }
     }
 
-    std::vector<ArenaView> submitted_views;
-    submitted_views.reserve(arena_views.size());
-    for (const auto &view : arena_views) {
+    size_t keep = 0;
+    for (size_t i = 0; i < arena_views.size(); ++i) {
+        const auto &view = arena_views[i];
         const auto &arena = [&]() -> const std::shared_ptr<BufferHandle> & {
             if constexpr (Grouped)
                 return arenas.at(view.group).buffer;
@@ -1567,7 +1567,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         }();
         auto reject_view = [&]() {
             results[view.entry->original_idx] =
-                static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+                static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
             if constexpr (Grouped) {
                 auto &group_arena = arenas.at(view.group);
                 group_arena.read_bytes -=
@@ -1594,27 +1594,32 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
 
         std::vector<Slice> disk_slices;
         if (view.entry->replica.is_dfs_replica()) {
-            // Session arenas reserve desc.aligned_size per DFS object so
-            // O_DIRECT can use the zero-bounce aligned preadv path.
+            // Session arenas reserve desc.aligned_size per DFS object (already
+            // validated during planning into view.size) so O_DIRECT can use the
+            // zero-bounce aligned preadv path.
             const auto &desc = view.entry->replica.get_dfs_descriptor();
-            const uint64_t slice_size =
+            const uint64_t expected_slice =
                 desc.aligned_size > 0 ? desc.aligned_size : desc.object_size;
-            if (slice_size < desc.object_size || slice_size > handle->size()) {
+            if (expected_slice < desc.object_size ||
+                expected_slice > handle->size()) {
                 LOG(ERROR) << "DFS session arena view cannot hold aligned "
                               "slice, key: "
                            << view.entry->key
                            << ", object_size: " << desc.object_size
-                           << ", slice_size: " << slice_size
+                           << ", slice_size: " << expected_slice
                            << ", view_size: " << handle->size();
                 reject_view();
                 continue;
             }
-            disk_slices.emplace_back(Slice{handle->ptr(), slice_size});
+            disk_slices.emplace_back(Slice{handle->ptr(), expected_slice});
         } else {
             allocateSlices(disk_slices, view.entry->replica, handle->ptr());
         }
 
-        submitted_views.push_back(view);
+        if (keep != i) {
+            arena_views[keep] = view;
+        }
+        ++keep;
         disk_batch_keys.push_back(view.entry->key);
         disk_batch_qrs.push_back(
             FilterQueryResult(view.entry->query_result, view.entry->replica));
@@ -1628,7 +1633,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
         }
     }
-    arena_views = std::move(submitted_views);
+    arena_views.resize(keep);
 
     // Buffer allocation done here; what follows is the DFS read (BatchGet) and
     // then the scatter. Splitting alloc from read tells a slow
