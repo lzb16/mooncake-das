@@ -1507,6 +1507,16 @@ class RejectOldBucketWrite : public PosixFsAdapter {
 
     const std::string old_path;
     bool reject = true;
+    bool reject_retirement = false;
+
+    tl::expected<void, ErrorCode> RenameFile(const std::string& from,
+                                             const std::string& to) override {
+        if (reject_retirement &&
+            to.ends_with("/.mooncake_dfs_retired_buckets")) {
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        return PosixFsAdapter::RenameFile(from, to);
+    }
 };
 
 TEST(ImmutableBucketAllocatorTest, RecoveryDiscardWaitsForLosingBucket) {
@@ -1616,6 +1626,57 @@ TEST(BucketMetadataDurabilityTest, AbruptRestartKeepsProtectedDuplicateWinner) {
             EXPECT_EQ(replicas.front().descriptor.AllocationGeneration(), 11u);
         }
     }
+}
+
+TEST(ImmutableBucketAllocatorTest, SustainedFlushFailureRetiresLosingBucket) {
+    TempDir tmp("bucket_duplicate_retirement");
+    const std::string key = "duplicate";
+    for (int id = 0; id < 2; ++id) {
+        ASSERT_TRUE(CreateBucketDataFile(tmp, id, kBucketCapacity));
+        ASSERT_TRUE(WriteBucketMetadata(
+            tmp, MakeMetadataSnapshot(id, key, 0, 10 + id)));
+    }
+
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    {
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+        auto adapter =
+            std::make_unique<RejectOldBucketWrite>(BucketMetaFile(tmp, 0));
+        ASSERT_TRUE(adapter->Init(tmp.path()));
+        auto* failing_adapter = adapter.get();
+        failing_adapter->reject_retirement = true;
+        ImmutableBucketAllocatorTestPeer::SetAdapter(allocator,
+                                                     std::move(adapter));
+        const std::atomic<bool> cancelled{false};
+        ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+        const auto candidates = allocator.TakeRecoveredReplicas();
+        ASSERT_EQ(candidates.size(), 1u);
+        ASSERT_EQ(candidates.front().descriptor.shard_idx, 1);
+
+        for (int attempt = 0; attempt < 3; ++attempt)
+            allocator.FlushDirtyMetadata();
+        EXPECT_TRUE(allocator.HasPendingRecoveryDiscards());
+        EXPECT_FALSE(allocator.IsRecoveryIsolatedBucket(0));
+        EXPECT_TRUE(allocator.TakeRuntimeRetiredBuckets().empty());
+
+        failing_adapter->reject_retirement = false;
+        allocator.FlushDirtyMetadata();
+        EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
+        EXPECT_TRUE(allocator.IsRecoveryIsolatedBucket(0));
+        EXPECT_EQ(allocator.TakeRuntimeRetiredBuckets(),
+                  std::vector<int64_t>{0});
+        ASSERT_FALSE(allocator.PrepareInvalidation(1).Empty());
+        allocator.Free(key, candidates.front().descriptor);
+        allocator.FlushDirtyMetadata();
+        EXPECT_TRUE(std::filesystem::exists(BucketMetaFile(tmp, 0)));
+        EXPECT_TRUE(std::filesystem::exists(BucketDataFile(tmp, 0)));
+    }
+
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    EXPECT_TRUE(restarted.TakeRecoveredReplicas().empty());
+    EXPECT_TRUE(restarted.IsRecoveryIsolatedBucket(0));
 }
 
 TEST(ImmutableBucketAllocatorTest, RecoveryBreaksGenerationTiesByLocation) {

@@ -1095,13 +1095,26 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
                        << "}, suppressed=" << *suppressed;
         }
         enable_dfs_ = false;
+        const bool manifest_failed =
+            bucket_allocator &&
+            bucket_allocator->RetirementManifestReadFailed();
         const bool permanent =
-            init_result.error() == ErrorCode::INVALID_PARAMS ||
-            init_result.error() == ErrorCode::NOT_SUPPORTED;
+            !manifest_failed &&
+            (init_result.error() == ErrorCode::INVALID_PARAMS ||
+             init_result.error() == ErrorCode::NOT_SUPPORTED);
         if (bucket_allocator && dfs_config.bucket_recovery_enabled) {
             RecordDfsBucketRecoveryOutcome(init_result.error());
         }
         dfs_retry_needed_.store(!permanent, std::memory_order_release);
+        if (manifest_failed) {
+            SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kUnavailable);
+            if (InitializeDfsRootGuard(dfs_config.fsdir, dfs_root_identity_)) {
+                LOG(WARNING)
+                    << "DFS retirement manifest is unavailable; "
+                       "allowing clients to initialize with DFS I/O disabled, "
+                    << "root=" << dfs_config.fsdir;
+            }
+        }
         return permanent ? DfsInitResult::kPermanentFailure
                          : DfsInitResult::kRetryableFailure;
     }
@@ -1140,6 +1153,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
             if (dfs_config.bucket_recovery_enabled)
                 RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
         }
+        SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kInactive);
         enable_dfs_.store(true, std::memory_order_release);
     }
     dfs_retry_needed_.store(false, std::memory_order_release);
@@ -8540,14 +8554,16 @@ bool MasterService::TryRecoverDfsSpaceAfterAllocationFailure() {
 bool MasterService::RunBucketDfsEvictionInternal(
     bool force_one, std::optional<int64_t> invalidated_bucket_id,
     double low_utilization_threshold, int low_utilization_eviction_limit,
-    int low_utilization_attempt_limit) {
+    int low_utilization_attempt_limit,
+    const ImmutableBucketAllocator* expected_allocator, bool retired_bucket) {
     auto* allocator = bucket_allocator_.get();
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
     const auto access_allowed = [&] {
         return invalidating_missing_bucket ? DfsReadAllowed()
                                            : DfsWriteAllowed();
     };
-    if (!allocator || !allocator->IsInitialized() || !access_allowed()) {
+    if (!allocator || (expected_allocator && allocator != expected_allocator) ||
+        !allocator->IsInitialized() || !access_allowed()) {
         return false;
     }
     const bool low_utilization_eviction = low_utilization_threshold >= 0.0;
@@ -8606,7 +8622,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
         ImmutableBucketAllocator::PendingEviction pending;
         if (invalidated_bucket_id.has_value()) {
             pending = allocator->PrepareInvalidation(
-                *invalidated_bucket_id);
+                *invalidated_bucket_id, /*allow_metadata_only=*/true);
         } else if (low_utilization_eviction) {
             pending = allocator->PrepareEvictionForLowUtilization(
                 low_utilization_threshold);
@@ -8638,6 +8654,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
         }
 
         const auto& candidates = pending.Candidates();
+        const bool metadata_only = pending.metadata_only();
         // Match the physical generation as well as the key. A cursor or a
         // same-key recreate must never make an old extent name a new replica.
         auto matches_candidate = [](const Replica& replica,
@@ -8827,7 +8844,9 @@ bool MasterService::RunBucketDfsEvictionInternal(
                 }
             }
             if (accepted && dfs_bucket_after_validation_hook_) dfs_bucket_after_validation_hook_();
-            if (accepted) {
+            if (accepted && metadata_only) {
+                committed = true;
+            } else if (accepted) {
                 auto logical =
                     allocator->CommitEvictionLogical(std::move(pending));
                 if (logical) {
@@ -8889,6 +8908,12 @@ bool MasterService::RunBucketDfsEvictionInternal(
                 } else {
                     accumulate_leases(validated_leases);
                 }
+                if (metadata_only) {
+                    // Keep allocation state and its durable-discard fences
+                    // while dropping only the now-unreadable DFS descriptions.
+                    allocator->FinishMissingBucketUnpublish(std::move(pending));
+                    return false;
+                }
             }
         }
         if (!committed) {
@@ -8911,7 +8936,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
                       << evicted_bucket_id << ", committed=true";
         }
         bool deleted = false;
-        if (!invalidating_missing_bucket &&
+        if ((!invalidating_missing_bucket || retired_bucket) &&
             keep_until > std::chrono::system_clock::now()) {
             allocator->DeferDeletion(std::move(evicted_bucket), keep_until);
         } else if (force_one || invalidating_missing_bucket) {
@@ -9230,11 +9255,15 @@ MasterService::GetStorageConfig() const {
     const auto dfs_config = DistributedStorageConfig::FromEnvironment();
     // Recovery disables I/O temporarily, not the configured DFS tier. New
     // clients still need its path and identity to initialize in degraded mode.
-    const bool dfs_configured = dfs_allocator_ != nullptr;
-    const std::string dfs_fsdir =
-        dfs_configured ? dfs_config.fsdir : std::string();
-    const std::string dfs_root_identity =
-        dfs_configured ? dfs_root_identity_ : std::string();
+    std::string dfs_fsdir;
+    std::string dfs_root_identity;
+    {
+        std::lock_guard lock(dfs_root_guard_mutex_);
+        if (dfs_root_guard_ready_ && dfs_root_guard_path_ == dfs_config.fsdir) {
+            dfs_fsdir = dfs_root_guard_path_;
+            dfs_root_identity = dfs_root_guard_identity_;
+        }
+    }
     const DfsConfig dfs_config_snapshot{
         .enabled = DfsEnablementConfig::FromEnvironment().enabled ||
                    dfs_config.UsesKvcs(),

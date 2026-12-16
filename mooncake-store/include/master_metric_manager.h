@@ -156,6 +156,7 @@ class MasterMetricManager {
     void inc_dfs_replica_skipped_total(const std::string& reason);
     void add_dfs_bucket_pending_deletion(int64_t count, int64_t bytes);
     void inc_dfs_bucket_delete_failures();
+    void inc_dfs_bucket_invalidation_retries();
     void set_dfs_bucket_recovery_phase(uint8_t phase);
     void set_dfs_bucket_recovery_outcome(size_t failures, ErrorCode error,
                                          size_t skipped_at_deadline);
@@ -691,6 +692,7 @@ class MasterMetricManager {
     ylt::metric::gauge_t dfs_bucket_pending_delete_count_;
     ylt::metric::gauge_t dfs_bucket_pending_delete_bytes_;
     ylt::metric::counter_t dfs_bucket_delete_failures_;
+    ylt::metric::counter_t dfs_bucket_invalidation_retries_;
     ylt::metric::gauge_t dfs_bucket_recovery_phase_;
     ylt::metric::gauge_t dfs_bucket_recovery_consecutive_failures_;
     ylt::metric::gauge_t dfs_bucket_recovery_last_error_;

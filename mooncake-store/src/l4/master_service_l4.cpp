@@ -782,6 +782,9 @@ bool MasterService::RecoverDfsRootAfterReplacement(
 }
 
 void MasterService::ReconcileDfsRootFiles() {
+    // Startup retry owns the root until it publishes an allocator. This also
+    // applies when clients already have verified configuration for the root.
+    if (dfs_retry_needed_.load(std::memory_order_acquire)) return;
     std::string root;
     std::string identity;
     uint64_t expected_device = 0;
@@ -1263,15 +1266,6 @@ MasterService::ReserveDfsSpaceForBatch(
     return reservations;
 }
 
-tl::expected<bool, ErrorCode> MasterService::IsDfsBucketDataFilePresent(
-    int64_t bucket_id) const {
-    auto* allocator = bucket_allocator_.get();
-    if (!allocator) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return allocator->IsBucketDataFilePresent(bucket_id);
-}
-
 std::vector<tl::expected<void, ErrorCode>>
 MasterService::BatchInvalidateDfsBuckets(
     const UUID& client_id, const std::vector<DfsMissingBucketReport>& reports,
@@ -1302,8 +1296,17 @@ MasterService::BatchInvalidateDfsBuckets(
             results.emplace_back();
             continue;
         }
-        const auto file_present =
-            allocator->IsBucketDataFilePresent(report.bucket_id);
+        {
+            std::lock_guard lock(invalidated_dfs_buckets_mutex_);
+            auto queued = invalidated_dfs_buckets_.find(report.bucket_id);
+            if (queued != invalidated_dfs_buckets_.end() &&
+                queued->second.allocator == allocator) {
+                results.emplace_back();
+                continue;
+            }
+        }
+        const auto file_present = allocator->IsBucketDataFilePresent(
+            report.bucket_id, /*verify_recovery_root=*/true);
         if (!file_present) {
             LOG(WARNING) << "Cannot verify DFS bucket " << report.bucket_id
                          << " data file: " << file_present.error();
@@ -1325,45 +1328,82 @@ MasterService::BatchInvalidateDfsBuckets(
 
     if (!bucket_ids.empty()) {
         std::lock_guard<std::mutex> lock(invalidated_dfs_buckets_mutex_);
-        invalidated_dfs_buckets_.insert(bucket_ids.begin(), bucket_ids.end());
+        if (allocator == bucket_allocator_.get()) {
+            for (const auto id : bucket_ids) {
+                auto [it, inserted] = invalidated_dfs_buckets_.try_emplace(
+                    id, DfsBucketInvalidation{allocator});
+                if (!inserted && it->second.allocator != allocator) {
+                    it->second = DfsBucketInvalidation{allocator};
+                }
+            }
+        }
     }
     return results;
 }
 
 void MasterService::ProcessInvalidatedDfsBuckets() {
-    std::unordered_set<int64_t> pending;
+    auto* allocator = bucket_allocator_.get();
+    if (!allocator) return;
+    const auto retired = allocator->TakeRuntimeRetiredBuckets();
+    decltype(invalidated_dfs_buckets_) pending;
     {
         std::lock_guard<std::mutex> lock(invalidated_dfs_buckets_mutex_);
-        pending.swap(invalidated_dfs_buckets_);
-    }
-    for (const int64_t bucket_id : pending) {
-        if (bucket_allocator_ != nullptr &&
-            bucket_allocator_->IsBucketEvicting(bucket_id))
-            continue;
-        const auto file_present = IsDfsBucketDataFilePresent(bucket_id);
-        if (!file_present) {
-            LOG(WARNING) << "Deferring DFS bucket invalidation for bucket "
-                         << bucket_id << ": " << file_present.error();
-            if (bucket_allocator_ != nullptr &&
-                bucket_allocator_->IsBucketEvicting(bucket_id))
-                continue;
-            std::lock_guard<std::mutex> lock(invalidated_dfs_buckets_mutex_);
-            invalidated_dfs_buckets_.insert(bucket_id);
-            continue;
+        for (const auto id : retired) {
+            invalidated_dfs_buckets_[id] =
+                DfsBucketInvalidation{allocator, true};
         }
-        if (*file_present) {
-            LOG(INFO) << "Ignoring DFS bucket invalidation for bucket "
-                      << bucket_id << ": master data file is present";
-            continue;
-        }
-        if (!RunBucketDfsEvictionInternal(/*force_one=*/false, bucket_id)) {
-            if (bucket_allocator_ != nullptr &&
-                bucket_allocator_->HasBucket(bucket_id) &&
-                !bucket_allocator_->IsBucketEvicting(bucket_id)) {
-                std::lock_guard<std::mutex> lock(
-                    invalidated_dfs_buckets_mutex_);
-                invalidated_dfs_buckets_.insert(bucket_id);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = invalidated_dfs_buckets_.begin();
+             it != invalidated_dfs_buckets_.end();) {
+            if (it->second.allocator != allocator) {
+                it = invalidated_dfs_buckets_.erase(it);
+            } else {
+                if (it->second.retry_at <= now)
+                    pending.emplace(it->first, it->second);
+                ++it;
             }
+        }
+    }
+    for (auto& [bucket_id, task] : pending) {
+        if (allocator != bucket_allocator_.get()) break;
+        bool finished = !allocator->HasBucket(bucket_id) ||
+                        allocator->IsBucketEvicting(bucket_id);
+        if (!finished) {
+            const auto file_present =
+                task.retired ? tl::expected<bool, ErrorCode>(false)
+                             : allocator->IsBucketDataFilePresent(
+                                   bucket_id, /*verify_recovery_root=*/true);
+            finished = file_present &&
+                       (*file_present || RunBucketDfsEvictionInternal(
+                                             false, bucket_id, -1.0, -1, -1,
+                                             allocator, task.retired));
+        }
+        if (finished) {
+            std::lock_guard lock(invalidated_dfs_buckets_mutex_);
+            auto queued = invalidated_dfs_buckets_.find(bucket_id);
+            if (queued != invalidated_dfs_buckets_.end() &&
+                queued->second.allocator == allocator) {
+                invalidated_dfs_buckets_.erase(queued);
+            }
+            continue;
+        }
+        task.failures = std::min<uint8_t>(task.failures + 1, 7);
+        task.retry_at =
+            std::chrono::steady_clock::now() +
+            std::chrono::seconds(std::min(1 << (task.failures - 1), 60));
+        MasterMetricManager::instance().inc_dfs_bucket_invalidation_retries();
+        static DfsLogLimiter log_limiter;
+        if (auto suppressed = log_limiter.ShouldLog()) {
+            LOG(WARNING) << "Deferring DFS bucket invalidation, bucket_id="
+                         << bucket_id
+                         << ", attempts=" << static_cast<int>(task.failures)
+                         << ", suppressed=" << *suppressed;
+        }
+        std::lock_guard lock(invalidated_dfs_buckets_mutex_);
+        auto queued = invalidated_dfs_buckets_.find(bucket_id);
+        if (queued != invalidated_dfs_buckets_.end() &&
+            queued->second.allocator == allocator) {
+            queued->second = task;
         }
     }
 }

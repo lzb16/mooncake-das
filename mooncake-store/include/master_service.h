@@ -1752,10 +1752,10 @@ class MasterService {
         std::optional<int64_t> invalidated_bucket_id = std::nullopt,
         double low_utilization_threshold = -1.0,
         int low_utilization_eviction_limit = -1,
-        int low_utilization_attempt_limit = -1);
+        int low_utilization_attempt_limit = -1,
+        const ImmutableBucketAllocator* expected_allocator = nullptr,
+        bool retired_bucket = false);
     bool TryRecoverDfsSpaceAfterAllocationFailure();
-    tl::expected<bool, ErrorCode> IsDfsBucketDataFilePresent(
-        int64_t bucket_id) const;
     // Shard-mode per-key eviction (unchanged behaviour).
     void RunShardDfsEviction();
     enum class DfsInitResult {
@@ -1942,7 +1942,13 @@ class MasterService {
         10;  // 10 ms sleep between eviction checks
 
     std::mutex invalidated_dfs_buckets_mutex_;
-    std::unordered_set<int64_t> invalidated_dfs_buckets_;
+    struct DfsBucketInvalidation {
+        const ImmutableBucketAllocator* allocator = nullptr;
+        bool retired = false;
+        uint8_t failures = 0;
+        std::chrono::steady_clock::time_point retry_at{};
+    };
+    std::unordered_map<int64_t, DfsBucketInvalidation> invalidated_dfs_buckets_;
 
     // Task cleanup thread related members
     std::thread task_cleanup_thread_;

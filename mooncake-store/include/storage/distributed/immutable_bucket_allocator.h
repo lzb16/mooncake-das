@@ -207,6 +207,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     tl::expected<void, ErrorCode> InitWithDeferredRecovery(
         const DistributedStorageConfig& config);
     bool HasRecoveryData() const { return recovery_files_.has_value(); }
+    bool RetirementManifestReadFailed() const {
+        return retirement_manifest_read_failed_;
+    }
     tl::expected<void, ErrorCode> PrepareRecovery(
         const std::atomic<bool>& cancelled);
 
@@ -407,6 +410,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
         bool Empty() const { return candidates_.empty(); }
         int64_t bucket_id() const { return bucket_id_; }
+        bool metadata_only() const { return metadata_only_; }
         const std::vector<EvictionCandidate>& Candidates() const {
             return candidates_;
         }
@@ -417,6 +421,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         ImmutableBucketAllocator* owner_ = nullptr;
         int64_t bucket_id_ = -1;
         bool invalidation_ = false;
+        bool metadata_only_ = false;
         bool force_one_ = false;
         // Keeps the exact BucketState captured by PrepareEviction alive. The
         // allocator compares pointer identity before Commit/Abort can act.
@@ -455,7 +460,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     /**
      * @brief Freeze one specific bucket after its data file is confirmed missing.
      */
-    PendingEviction PrepareInvalidation(int64_t bucket_id);
+    PendingEviction PrepareInvalidation(int64_t bucket_id,
+                                        bool allow_metadata_only = false);
+    void FinishMissingBucketUnpublish(PendingEviction&& pending);
+    std::vector<int64_t> TakeRuntimeRetiredBuckets();
 
     bool HasBucket(int64_t bucket_id) const;
     bool IsRecoveryIsolatedBucket(int64_t bucket_id) const;
@@ -468,7 +476,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * instead of treating an inconclusive check as a missing file.
      */
     tl::expected<bool, ErrorCode> IsBucketDataFilePresent(
-        int64_t bucket_id) const;
+        int64_t bucket_id, bool verify_recovery_root = false) const;
 
     class EvictedBucket {
        public:
@@ -580,7 +588,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // active/frozen state plus the master's full validation protocol.
     PendingEviction PrepareEvictionInternal(
         bool force_one, double low_utilization_threshold = -1.0);
-    PendingEviction PrepareInvalidationInternal(int64_t bucket_id);
     bool DeleteFailureBacklogFull(bool force_one = false) const;
 
     // Shared implementation of AbortEviction. `demote` distinguishes an
@@ -663,6 +670,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::atomic<uint64_t> tombstones{0};
         // Includes winners protected until every older copy is durably dead.
         size_t pending_recovery_discards = 0;
+        bool recovery_retired = false;
+        bool missing_replicas_unpublished = false;
+        uint8_t recovery_flush_failures = 0;
+        std::chrono::steady_clock::time_point recovery_flush_retry_at{};
         // Must remain a node-based std::unordered_map so rehashes never move
         // std::string keys (including <=15B SSO strings) referenced by
         // key_index_.
@@ -676,6 +687,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Requires the bucket lock once the bucket is published.
     void ReleasePersistedRecoveryDiscards(
         BucketState& bucket, const PersistedBucketMetadata& snapshot);
+    void ReleaseRecoveryDiscard(BucketState& bucket, const std::string& key,
+                                BucketEntry& entry, RecoveryDiscardState state);
     std::vector<BucketPtr> ReleaseRecoveryDuplicateWinners(
         const std::function<bool()>& can_flush);
     std::optional<RecoveredReplica> MakeRecoveredReplica(
@@ -840,7 +853,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::chrono::steady_clock::duration winner_table_release_time);
     tl::expected<RecoveryFiles, ErrorCode> ScanRecoveryFiles();
     tl::expected<void, ErrorCode> PersistRecoveryRetirements(
-        const std::unordered_set<int64_t>& retired_ids);
+        const std::unordered_set<int64_t>& retired_ids,
+        const std::string& directory, int directory_fd = -1);
+    void HandleRecoveryFlushFailure(BucketState& bucket,
+                                    const std::function<bool()>& can_flush);
     tl::expected<void, ErrorCode> RecoverFromDisk(
         RecoveryFiles files, bool recover_metadata,
         const std::atomic<bool>& cancelled,
@@ -883,6 +899,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::atomic<size_t> bucket_create_worker_count_{0};
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
+    bool retirement_manifest_read_failed_ = false;
+    uint64_t recovery_root_device_ = 0;
+    uint64_t recovery_root_inode_ = 0;
     size_t bucket_recovery_read_threads_ = 0;
     size_t bucket_recovery_merge_threads_ = 0;
     // Level 1: Serializes `.meta` writes and eviction deletion per bucket stripe
@@ -1153,6 +1172,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::unordered_set<int64_t> recovery_isolated_bucket_ids_;
     std::unordered_set<int64_t> pending_retired_bucket_ids_;
     std::atomic<size_t> pending_retired_bucket_count_{0};
+    std::mutex runtime_retirement_mutex_;
+    std::vector<int64_t> runtime_retired_buckets_;
     struct RecoveryCleanupItem {
         int64_t bucket_id;
         bool legacy;

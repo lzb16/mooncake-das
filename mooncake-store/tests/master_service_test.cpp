@@ -7653,6 +7653,73 @@ TEST_F(MasterServiceTest, DfsMetadataSyncDoesNotBlockPutOrRootGuard) {
     std::filesystem::remove_all(root);
 }
 
+TEST_F(MasterServiceTest, CorruptRetirementManifestKeepsMemoryAvailable) {
+    const auto root = MakeDfsTestRoot("corrupt_retirement_manifest");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    const auto manifest = root + "/.mooncake_dfs_retired_buckets";
+    const auto backup = manifest + ".test-backup";
+    {
+        const auto unreadable =
+            std::filesystem::path(root) / "bucket_000008.meta";
+        std::filesystem::create_symlink(unreadable.filename(), unreadable);
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(
+            allocator.Init(DistributedStorageConfig::FromEnvironment()));
+        ASSERT_TRUE(allocator.IsRecoveryIsolatedBucket(8));
+    }
+    std::filesystem::rename(manifest, backup);
+    std::ofstream(manifest) << "corrupt retirement manifest";
+    {
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_client_live_ttl_sec(180)
+                                  .build());
+        auto storage = service.GetStorageConfig();
+        ASSERT_TRUE(storage);
+        ASSERT_TRUE(storage->dfs_config);
+        EXPECT_TRUE(storage->dfs_config->enabled);
+        EXPECT_EQ(storage->dfs_config->fsdir, root);
+        ASSERT_FALSE(storage->dfs_config->root_identity.empty());
+        const auto identity = storage->dfs_config->root_identity;
+
+        const auto context = PrepareSimpleSegment(service);
+        auto heartbeat = service.Ping(context.client_id);
+        ASSERT_TRUE(heartbeat);
+        ASSERT_TRUE(heartbeat->dfs_recovery_access);
+        EXPECT_EQ(*heartbeat->dfs_recovery_access, 0);
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        const auto degraded = service.PutStart(
+            context.client_id, "degraded", TenantId::Default(), 4096, config);
+        ASSERT_TRUE(degraded);
+        ASSERT_EQ(degraded->size(), 1u);
+        EXPECT_TRUE(degraded->front().is_memory_replica());
+        ASSERT_TRUE(service.PutEnd(context.client_id, "degraded",
+                                   TenantId::Default(), ReplicaType::MEMORY));
+        ASSERT_TRUE(service.GetReplicaList("degraded", TenantId::Default()));
+
+        std::filesystem::rename(backup, manifest);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        do {
+            heartbeat = service.Ping(context.client_id);
+            ASSERT_TRUE(heartbeat);
+            if (heartbeat->dfs_root_binding) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        } while (std::chrono::steady_clock::now() < deadline);
+        ASSERT_TRUE(heartbeat->dfs_root_binding);
+        storage = service.GetStorageConfig();
+        ASSERT_TRUE(storage);
+        EXPECT_EQ(storage->dfs_root_identity, identity);
+        auto restored = service.PutStart(context.client_id, "restored",
+                                         TenantId::Default(), 4096, config);
+        ASSERT_TRUE(restored);
+        EXPECT_NE(FindDfsDescriptor(*restored), nullptr);
+    }
+    std::filesystem::remove_all(root);
+}
+
 TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
     const auto root = MakeDfsTestRoot("retry_after_recovery");
     const auto saved_root = root + "_saved";
@@ -10065,6 +10132,54 @@ TEST_F(MasterServiceTest, DfsBucketEvictionCountsEmptyTombstonedBucket) {
     std::filesystem::remove_all(root, ec);
 }
 
+TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
+    const auto root = MakeDfsTestRoot("missing_protected_bucket");
+    ScopedBucketDfsEnv env(root, "1048576", "4");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    {
+        MasterService service;
+        MasterServiceTestPeer::StopEviction(service);
+        const auto context = PrepareSimpleSegment(service);
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        const auto put = service.PutStart(context.client_id, "published",
+                                          TenantId::Default(), 4096, config);
+        ASSERT_TRUE(put);
+        const auto* dfs = FindDfsDescriptor(*put);
+        ASSERT_NE(dfs, nullptr);
+        const auto descriptor = dfs->get_dfs_descriptor();
+        ASSERT_TRUE(service.PutEnd(context.client_id, "published",
+                                   TenantId::Default(), ReplicaType::ALL));
+
+        auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
+        const auto pending = allocator.Allocate("skipped", 4096);
+        ASSERT_TRUE(pending);
+        ASSERT_EQ(pending->shard_idx, descriptor.shard_idx);
+        ASSERT_TRUE(allocator.MarkCommitted("skipped", *pending));
+        const ImmutableBucketAllocator::RecoveredReplica skipped{"skipped",
+                                                                 *pending};
+        allocator.DiscardUnregisteredRecoveredReplicas(std::span(&skipped, 1));
+        ASSERT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
+
+        ASSERT_TRUE(std::filesystem::remove(BucketPath(root, descriptor)));
+        ASSERT_TRUE(service
+                        .BatchInvalidateDfsBuckets(context.client_id,
+                                                   {{descriptor.shard_idx}},
+                                                   TenantId::Default())
+                        .front());
+        service.ProcessInvalidatedDfsBucketsForTesting();
+        const auto replicas =
+            service.GetReplicaList("published", TenantId::Default());
+        ASSERT_TRUE(replicas);
+        ASSERT_EQ(replicas->replicas.size(), 1u);
+        EXPECT_TRUE(replicas->replicas.front().is_memory_replica());
+        EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
+        EXPECT_TRUE(allocator.HasBucket(descriptor.shard_idx));
+    }
+    std::filesystem::remove_all(root);
+}
+
 TEST_F(MasterServiceTest, DfsBucketMissingFileInvalidationIsNotEviction) {
     const auto root = MakeDfsTestRoot("missing_file_invalidation");
     ScopedBucketDfsEnv env(root, "4096", "4", "0", "0.5", "0.25");
@@ -10421,6 +10536,11 @@ TEST_F(MasterServiceTest, DfsBucketInvalidationDoesNotBorrowRetrySuccess) {
                                            TenantId::Default(),
                                            ReplicaType::ALL));
             }
+            service.ProcessInvalidatedDfsBucketsForTesting();
+            EXPECT_TRUE(MasterServiceTestPeer::HasPendingDfsInvalidation(
+                service, target.shard_idx));
+            MasterServiceTestPeer::ExpireDfsInvalidationRetry(service,
+                                                              target.shard_idx);
             service.ProcessInvalidatedDfsBucketsForTesting();
             EXPECT_FALSE(MasterServiceTestPeer::HasPendingDfsInvalidation(
                 service, target.shard_idx));

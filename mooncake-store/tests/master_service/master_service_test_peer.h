@@ -295,6 +295,12 @@ class MasterServiceTestPeer {
         return service.invalidated_dfs_buckets_.contains(bucket_id);
     }
 
+    static void ExpireDfsInvalidationRetry(MasterService& service,
+                                           int64_t bucket_id) {
+        std::lock_guard lock(service.invalidated_dfs_buckets_mutex_);
+        service.invalidated_dfs_buckets_.at(bucket_id).retry_at = {};
+    }
+
     explicit MasterServiceTestPeer(MasterService& service)
         : service_(service) {}
 

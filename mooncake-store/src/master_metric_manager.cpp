@@ -78,6 +78,8 @@ MasterMetricManager::MasterMetricManager()
           "Append-offset capacity retained by pending deletions"),
       dfs_bucket_delete_failures_("dfs_bucket_delete_failures_total",
                                   "Failed physical bucket deletion attempts"),
+      dfs_bucket_invalidation_retries_("dfs_bucket_invalidation_retries_total",
+                                       "Deferred DFS bucket invalidations"),
       dfs_bucket_recovery_phase_(
           "master_dfs_bucket_recovery_phase",
           "Recovery phase: 0=inactive, 1=preparing, 2=registering, 3=complete, "
@@ -951,6 +953,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     dfs_bucket_pending_delete_count_.update(0);
     dfs_bucket_pending_delete_bytes_.update(0);
     dfs_bucket_delete_failures_.inc(0);
+    dfs_bucket_invalidation_retries_.inc(0);
     dfs_bucket_recovery_phase_.update(0);
     set_dfs_bucket_recovery_outcome(0, ErrorCode::OK, 0);
     set_dfs_bucket_recovery_progress(0, 0);
@@ -1379,6 +1382,10 @@ void MasterMetricManager::add_dfs_bucket_pending_deletion(int64_t count,
 
 void MasterMetricManager::inc_dfs_bucket_delete_failures() {
     dfs_bucket_delete_failures_.inc();
+}
+
+void MasterMetricManager::inc_dfs_bucket_invalidation_retries() {
+    dfs_bucket_invalidation_retries_.inc();
 }
 
 void MasterMetricManager::set_dfs_bucket_recovery_phase(uint8_t phase) {
@@ -2722,6 +2729,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(dfs_bucket_pending_delete_count_);
     serialize_metric(dfs_bucket_pending_delete_bytes_);
     serialize_metric(dfs_bucket_delete_failures_);
+    serialize_metric(dfs_bucket_invalidation_retries_);
     serialize_metric(dfs_bucket_recovery_phase_);
     serialize_metric(dfs_bucket_recovery_consecutive_failures_);
     serialize_metric(dfs_bucket_recovery_last_error_);
