@@ -1492,6 +1492,63 @@ TEST(ImmutableBucketAllocatorTest, RecoveryChoosesLargestEntryGeneration) {
               ImmutableBucketAllocator::RecoveredReplicaState::kCommitted);
 }
 
+TEST(ImmutableBucketAllocatorTest, RecoveryDiscardWaitsForLosingBucket) {
+    TempDir tmp("bucket_duplicate_flush");
+    const std::string key = "duplicate";
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, key, 0, 10)));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, key, 0, 11)));
+
+    class RejectOldBucketWrite : public PosixFsAdapter {
+       public:
+        explicit RejectOldBucketWrite(std::string path)
+            : old_path(std::move(path)) {}
+
+        tl::expected<size_t, ErrorCode> WriteFile(
+            const std::string& path, std::span<const char> data) override {
+            if (reject && path == old_path) {
+                return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+            }
+            return PosixFsAdapter::WriteFile(path, data);
+        }
+
+        const std::string old_path;
+        bool reject = true;
+    };
+
+    const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    {
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+        auto adapter =
+            std::make_unique<RejectOldBucketWrite>(BucketMetaFile(tmp, 0));
+        ASSERT_TRUE(adapter->Init(tmp.path()));
+        auto* failing_adapter = adapter.get();
+        ImmutableBucketAllocatorTestPeer::SetAdapter(allocator,
+                                                     std::move(adapter));
+        const std::atomic<bool> cancelled{false};
+        ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
+        const auto candidates = allocator.TakeRecoveredReplicas();
+        ASSERT_EQ(candidates.size(), 1u);
+        ASSERT_EQ(candidates.front().descriptor.shard_idx, 1);
+        allocator.DiscardUnregisteredRecoveredReplicas(candidates);
+
+        ASSERT_EQ(allocator.FlushDirtyMetadata(), 1u);
+        EXPECT_FALSE(allocator.GetBucketIdForKey(key));
+        EXPECT_TRUE(allocator.HasPendingRecoveryDiscard(key));
+        EXPECT_TRUE(allocator.HasPendingRecoveryDiscards());
+
+        failing_adapter->reject = false;
+        ASSERT_EQ(allocator.FlushDirtyMetadata(), 1u);
+        EXPECT_FALSE(allocator.HasPendingRecoveryDiscard(key));
+        EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
+    }
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    EXPECT_TRUE(restarted.TakeRecoveredReplicas().empty());
+}
+
 TEST(ImmutableBucketAllocatorTest, RecoveryBreaksGenerationTiesByLocation) {
     TempDir tmp("bucket_duplicate_tie");
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
@@ -1995,6 +2052,14 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudg
     // Include corrupt metadata, a metadata-only ID and an orphan data file.
     std::ofstream(tmp.file("bucket_000041.meta")) << "corrupt metadata";
     std::ofstream(tmp.file("bucket_000042.data")) << "orphan data";
+    std::ofstream(tmp.file(".mooncake_dfs_retired_buckets"))
+        << "corrupt retirement manifest";
+    {
+        ImmutableBucketAllocator enabled;
+        const auto result = enabled.Init(config);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::FILE_READ_FAIL);
+    }
     std::vector<std::string> old_files;
     for (const auto& entry : std::filesystem::directory_iterator(tmp.path())) {
         // The root marker is directory infrastructure, not a bucket file; the
@@ -2592,6 +2657,48 @@ TEST(ImmutableBucketAllocatorTest, RetiredBucketAccountsCapacityUntilCleanup) {
     EXPECT_EQ(allocator.GetUsedBytes(), kAlignment);
     EXPECT_FALSE(std::filesystem::exists(BucketDataFile(tmp, 1)));
     EXPECT_TRUE(allocator.IsRecoveryIsolatedBucket(1));
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     RecoveryDisabledKeepsManifestUntilFailedCleanupSucceeds) {
+    TempDir tmp("bucket_disabled_retirement_cleanup");
+    const auto manifest = tmp.file(".mooncake_dfs_retired_buckets");
+    const auto retired_data = BucketDataFile(tmp, 1);
+    const auto retired_meta = std::filesystem::path(BucketMetaFile(tmp, 1));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "live", 0, 1)));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    std::filesystem::create_symlink(retired_meta.filename(), retired_meta);
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 0;
+    {
+        ImmutableBucketAllocator enabled;
+        ASSERT_TRUE(enabled.Init(config));
+        ASSERT_TRUE(enabled.IsRecoveryIsolatedBucket(1));
+        ASSERT_TRUE(std::filesystem::exists(manifest));
+    }
+    // The data path cannot be unlinked by the normal file cleanup.
+    ASSERT_TRUE(std::filesystem::create_directory(retired_data));
+    ASSERT_TRUE(
+        WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, "retired", 0, 2)));
+    config.bucket_recovery_enabled = false;
+    config.max_bucket_count = 1;
+    ImmutableBucketAllocator disabled;
+    ASSERT_TRUE(disabled.Init(config));
+    ImmutableBucketAllocatorTestPeer::WaitForLegacyCleanup(disabled);
+    EXPECT_TRUE(disabled.TakeRecoveredReplicas().empty());
+    EXPECT_TRUE(std::filesystem::exists(manifest));
+    EXPECT_TRUE(std::filesystem::is_directory(retired_data));
+    EXPECT_FALSE(std::filesystem::exists(retired_meta));
+    EXPECT_EQ(disabled.GetUsedBytes(), 0);
+    const auto current = disabled.Allocate("current", 100);
+    ASSERT_TRUE(current) << toString(current.error());
+    EXPECT_GT(current->shard_idx, 1);
+
+    ASSERT_TRUE(std::filesystem::remove(retired_data));
+    disabled.RetryRecoveryCleanup();
+    EXPECT_FALSE(std::filesystem::exists(manifest));
 }
 
 class RejectRetirementManifestAdapter : public PosixFsAdapter {
@@ -3422,6 +3529,8 @@ TEST(BucketMetadataDurabilityTest, EachBucketOwnsExactlyOneMetadataFile) {
         ASSERT_TRUE(alloc.MarkCommitted(key, *desc));
     }
 
+    ASSERT_EQ(alloc.FlushDirtyMetadata(), 4u);
+
     // Bucket files have one `.meta` companion alongside the master-owned DFS
     // root marker; there are no logs, snapshot slots, or rename temporaries.
     std::set<std::string> data_ids;
@@ -3445,9 +3554,9 @@ TEST(BucketMetadataDurabilityTest, EachBucketOwnsExactlyOneMetadataFile) {
         }
     }
     EXPECT_TRUE(found_root_marker);
-    ASSERT_FALSE(meta_ids.empty());
+    EXPECT_EQ(meta_ids.size(), 4u);
     // Only the still-active bucket has data without metadata.
-    EXPECT_EQ(data_ids.size(), meta_ids.size() + 1);
+    EXPECT_EQ(data_ids.size(), 5u);
     for (const auto& id : meta_ids) {
         EXPECT_EQ(data_ids.count(id), 1u);
     }

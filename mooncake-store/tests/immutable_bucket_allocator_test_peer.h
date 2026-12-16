@@ -78,6 +78,11 @@ class ImmutableBucketAllocatorTestPeer {
         allocator.WaitForPendingAsyncDeletes();
     }
 
+    static void WaitForLegacyCleanup(ImmutableBucketAllocator& allocator) {
+        if (allocator.legacy_cleanup_worker_.joinable())
+            allocator.legacy_cleanup_worker_.join();
+    }
+
     static void SetAdapter(ImmutableBucketAllocator& allocator,
                            std::unique_ptr<FileSystemAdapter> adapter) {
         std::unique_lock lock(allocator.metadata_io_root_mutex_);

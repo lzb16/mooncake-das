@@ -6142,6 +6142,14 @@ auto MasterService::PutEndWithGeneration(
 
     const bool had_completed_replica =
         metadata.HasReplica(&Replica::fn_is_completed);
+    std::shared_lock deadline_discard_lock(dfs_deadline_discard_mutex_,
+                                           std::defer_lock);
+    if (object_id.tenant_id.IsDefault()) {
+        if (DfsBucketMetadataRecoveryPending()) deadline_discard_lock.lock();
+        if (DfsRecoveryDiscardPending(key)) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+    }
     const auto existing_checksum = metadata.GetPart(0).checksum();
     if (had_completed_replica && existing_checksum.has_value() &&
         object_meta.object_checksum.has_value() &&
@@ -6182,6 +6190,7 @@ auto MasterService::PutEndWithGeneration(
         metadata.HasReplica([&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         });
+    if (advanced_primary_write) RecordDfsRecoveryWrite(object_id);
     bool completed_pending_replica = false;
     metadata.VisitReplicas(
         [&is_target_replica](const Replica& replica) {
@@ -8246,11 +8255,19 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 }
 
 long MasterService::RemoveAll(bool force) {
+    return RemoveAllWithStatus(force).value_or(0L);
+}
+
+long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
+    return RemoveAllWithStatus(tenant_id, force).value_or(0L);
+}
+
+tl::expected<long, ErrorCode> MasterService::RemoveAllWithStatus(bool force) {
     long removed_count = 0;
     int64_t total_freed_size = 0;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     if (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending()) {
-        return toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     auto now = std::chrono::system_clock::now();
     // Tracking which tenants ended up empty costs a hash insert per visited
@@ -8308,13 +8325,14 @@ long MasterService::RemoveAll(bool force) {
     return removed_count;
 }
 
-long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
+tl::expected<long, ErrorCode> MasterService::RemoveAllWithStatus(
+    const TenantId& tenant_id, bool force) {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto now = std::chrono::system_clock::now();
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     if (normalized_tenant.IsDefault() &&
         (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending())) {
-        return toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     // This overload knows its tenant up front, so the epoch can be read before
     // the scan starts rather than at first sight of an object.
@@ -13338,11 +13356,19 @@ auto MasterService::PutStartInternal(
         auto now = std::chrono::system_clock::now();
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
-        if (object_id.tenant_id.IsDefault() && DfsRecoveryDiscardPending(key)) {
-            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        MetadataAccessorRW accessor(
+            this, object_id,
+            MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+        std::shared_lock deadline_discard_lock(dfs_deadline_discard_mutex_,
+                                               std::defer_lock);
+        if (object_id.tenant_id.IsDefault()) {
+            if (DfsBucketMetadataRecoveryPending())
+                deadline_discard_lock.lock();
+            if (DfsRecoveryDiscardPending(key)) {
+                return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
         }
-        MetadataAccessorRW accessor(this, object_id,
-                                    MetadataAccessorRW::CreateKey{});
+        if (accessor.IsPublished()) CleanupInvalidMemoryReplicas(accessor);
         if (auto admitted = accessor.Grow(0); !admitted) {
             return tl::make_unexpected(admitted.error());
         }

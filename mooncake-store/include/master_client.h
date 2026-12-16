@@ -888,7 +888,7 @@ class MasterClient {
     [[nodiscard]] tl::expected<ReturnType, ErrorCode>
     invoke_rpc_with_client_pool(
         const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
-        Args&&... args);
+        bool* missing_handler, Args&&... args);
 
     /**
      * @brief Generic RPC invocation helper for batch operations

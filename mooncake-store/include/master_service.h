@@ -825,7 +825,7 @@ class MasterService {
     /**
      * @brief Remove all objects and their replicas across all tenants.
      * @param force If true, skip lease and replication task checks.
-     * @return Number of objects removed, or a negative ErrorCode.
+     * @return Number of objects removed. A rejected request removes zero.
      */
     long RemoveAll(bool force = false);
 
@@ -833,9 +833,12 @@ class MasterService {
      * @brief Remove all objects and their replicas for a single tenant.
      * @param tenant_id The tenant whose objects should be removed.
      * @param force If true, skip lease and replication task checks.
-     * @return Number of objects removed, or a negative ErrorCode.
+     * @return Number of objects removed. A rejected request removes zero.
      */
     long RemoveAll(const TenantId& tenant_id, bool force = false);
+    tl::expected<long, ErrorCode> RemoveAllWithStatus(bool force);
+    tl::expected<long, ErrorCode> RemoveAllWithStatus(const TenantId& tenant_id,
+                                                      bool force);
 
     // Update existing objects without transferring data. Results follow input
     // order; batches are not atomic. A zero TTL clears the soft pin.
@@ -1785,6 +1788,8 @@ class MasterService {
     std::optional<size_t> RegisterRecoveredDfsReplicas(
         DfsBucketRecovery& recovery, std::stop_token stop);
     bool DfsBucketMetadataRecoveryPending() const;
+    void RecordDfsRecoveryWrite(const ObjectIdentity& object_id);
+    bool WasWrittenDuringDfsRecovery(const std::string& key) const;
     bool DfsRecoveryDiscardPending(const std::string& key) const;
     bool DfsRecoveryDiscardsPending() const;
     uint8_t DfsAccessMask() const;
@@ -3009,6 +3014,13 @@ class MasterService {
         DfsRecoveryPhase::kInactive};
     std::atomic<bool> dfs_recovery_rebuild_metadata_{false};
     std::atomic<size_t> dfs_recovery_consecutive_failures_{0};
+    // Deadline cleanup serializes with Put admission and completion without
+    // waiting on individual object locks held by other requests.
+    std::shared_mutex dfs_deadline_discard_mutex_;
+    // Successful writes outlive the object-table entry for this recovery.
+    mutable std::shared_mutex dfs_recovery_writes_mutex_;
+    std::unordered_set<std::string> dfs_recovery_writes_;
+    std::atomic<bool> dfs_recovery_has_writes_{false};
     // Owned by the DFS root guard thread.
     std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};
     std::chrono::seconds dfs_recovery_retry_interval_{5};

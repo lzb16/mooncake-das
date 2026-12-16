@@ -1398,7 +1398,15 @@ struct MasterService::DfsBucketRecovery {
 };
 
 void MasterService::SetDfsBucketRecoveryPhase(DfsRecoveryPhase phase) {
-    dfs_recovery_phase_.store(phase, std::memory_order_release);
+    if (phase == DfsRecoveryPhase::kComplete ||
+        phase == DfsRecoveryPhase::kInactive) {
+        std::unique_lock lock(dfs_recovery_writes_mutex_);
+        dfs_recovery_phase_.store(phase, std::memory_order_release);
+        dfs_recovery_writes_.clear();
+        dfs_recovery_has_writes_.store(false, std::memory_order_release);
+    } else {
+        dfs_recovery_phase_.store(phase, std::memory_order_release);
+    }
     MasterMetricManager::instance().set_dfs_bucket_recovery_phase(
         static_cast<uint8_t>(phase));
 }
@@ -1432,6 +1440,24 @@ bool MasterService::DfsBucketMetadataRecoveryPending() const {
 bool MasterService::DfsRecoveryDiscardPending(const std::string& key) const {
     const auto* allocator = bucket_allocator_.get();
     return allocator && allocator->HasPendingRecoveryDiscard(key);
+}
+
+void MasterService::RecordDfsRecoveryWrite(const ObjectIdentity& object_id) {
+    if (!object_id.tenant_id.IsDefault() ||
+        !DfsBucketMetadataRecoveryPending()) {
+        return;
+    }
+    std::unique_lock lock(dfs_recovery_writes_mutex_);
+    if (DfsBucketMetadataRecoveryPending()) {
+        dfs_recovery_writes_.insert(object_id.user_key);
+        dfs_recovery_has_writes_.store(true, std::memory_order_release);
+    }
+}
+
+bool MasterService::WasWrittenDuringDfsRecovery(const std::string& key) const {
+    if (!dfs_recovery_has_writes_.load(std::memory_order_acquire)) return false;
+    std::shared_lock lock(dfs_recovery_writes_mutex_);
+    return dfs_recovery_writes_.contains(key);
 }
 
 bool MasterService::DfsRecoveryDiscardsPending() const {
@@ -1841,6 +1867,14 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                                    descriptor.AllocationGeneration();
                     });
                 if (already_registered) return RegistrationResult::kExisting;
+            }
+            if (WasWrittenDuringDfsRecovery(entry.key)) {
+                allocator.DiscardUnregisteredRecoveredReplicas(
+                    std::span(&entry, 1));
+                return RegistrationResult::kDiscarded;
+            }
+            if (key.IsPublished()) {
+                const auto& metadata = key.Get();
                 if (!metadata.HasReplica(&Replica::fn_is_completed) &&
                     metadata.HasReplica(&Replica::fn_is_processing) &&
                     metadata.put_start_time + put_start_discard_timeout_sec_ >=
@@ -2053,9 +2087,14 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
             const size_t count =
                 std::min(kBatchSize, candidates.size() - start);
             const size_t done = recovery.completed_in_batch[batch];
-            if (done < count) {
-                allocator.DiscardUnregisteredRecoveredReplicas(
-                    pending.subspan(start + done, count - done));
+            for (size_t offset = done; offset < count;
+                 offset += kKeysPerSharedLock) {
+                if (!can_register()) return std::nullopt;
+                // Hold this lock only for a small group of in-memory changes.
+                std::unique_lock lock(dfs_deadline_discard_mutex_);
+                allocator.DiscardUnregisteredRecoveredReplicas(pending.subspan(
+                    start + offset,
+                    std::min(kKeysPerSharedLock, count - offset)));
             }
         }
     }
