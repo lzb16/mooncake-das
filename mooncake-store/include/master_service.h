@@ -163,8 +163,10 @@ class MasterService {
     /**
      * @brief Dynamically set the max_bucket_count of the DFS bucket allocator.
      *
-     * Only valid in BUCKET mode; returns UNAVAILABLE_IN_CURRENT_MODE otherwise.
-     * @return the previous max_bucket_count on success.
+     * Only valid in BUCKET mode. Returns UNAVAILABLE_IN_CURRENT_MODE when the
+     * allocator is not configured; returns UNAVAILABLE_IN_CURRENT_STATUS when
+     * a configured allocator is temporarily uninitialized. The return value is
+     * the previous max_bucket_count on success.
      */
     tl::expected<int64_t, ErrorCode> SetDfsMaxBucketCount(
         int64_t new_max_bucket_count);
@@ -177,6 +179,52 @@ class MasterService {
         return dfs_filter_mode_.load(std::memory_order_acquire);
     }
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
+
+    /** Runtime update; an unset field keeps its current value. */
+    struct DfsBucketTuningUpdate {
+        std::optional<int64_t> ready_bucket_count;
+        std::optional<int64_t> bucket_allocation_timeout_ms;
+        std::optional<double> eviction_high_watermark;
+        std::optional<double> eviction_low_watermark;
+        std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Complete snapshot of the tunable values. */
+    struct DfsBucketTuning {
+        int64_t ready_bucket_count = 0;
+        int64_t bucket_allocation_timeout_ms = 0;
+        double eviction_high_watermark = 0.0;
+        double eviction_low_watermark = 0.0;
+        int64_t eviction_check_interval_seconds = 0;
+    };
+
+    /** Snapshot of the tunable values, or a mode/status availability error. */
+    tl::expected<DfsBucketTuning, ErrorCode> GetDfsBucketTuning() const;
+
+    struct DfsBucketTuningResult {
+        DfsBucketTuning previous;
+        DfsBucketTuning current;
+    };
+
+    /**
+     * @brief Apply a partial tuning update to the bucket allocator.
+     *
+     * Only valid in BUCKET mode. On success, returns both the values before and
+     * after the update; a rejected update leaves the allocator unchanged.
+     */
+    tl::expected<DfsBucketTuningResult, ErrorCode> SetDfsBucketTuning(
+        const DfsBucketTuningUpdate& update);
+
+    std::string GetLastDfsBucketTuningError() const;
+
+    /**
+     * @brief Whether runtime ready_bucket_count changes can take effect.
+     *
+     * True only when the bucket allocator started background creation workers.
+     * When false, a positive ready_bucket_count cannot be enabled without a
+     * restart, because nothing would refill the ready pool.
+     */
+    bool UsesDfsBucketCreateWorkers() const;
 
     bool UsesDfsBucketAllocator() const {
         return bucket_allocator_.get() != nullptr;
@@ -301,7 +349,8 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
-        const std::vector<std::string>& keys, const TenantId& tenant_id);
+        const std::vector<std::string>& keys, const TenantId& tenant_id,
+        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     // Read-only typed existence check. Unlike BatchExistKey, this does not
     // grant object/group leases, update get/cache-hit metrics, or trigger
@@ -470,7 +519,8 @@ class MasterService {
      */
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& keys,
-                        const TenantId& tenant_id);
+                        const TenantId& tenant_id,
+                        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     /**
      * @brief Read-only batch replica list query for admin use.
@@ -530,6 +580,15 @@ class MasterService {
                               const TenantId& tenant_id,
                               ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutEndWithGeneration(
+        const UUID& client_id, const std::vector<ObjectMetaV2>& object_metas,
+        const TenantId& tenant_id, ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutRevokeWithGeneration(
+        const UUID& client_id,
+        const std::vector<RevokeObjectMetaV2>& object_metas,
+        const TenantId& tenant_id, ReplicaType replica_type);
 
     auto PutEnd(const UUID& client_id, const std::string& key,
                 const TenantId& tenant_id, ReplicaType replica_type)
@@ -869,6 +928,7 @@ class MasterService {
         -> tl::expected<DfsBucketSnapshotResponse, ErrorCode>;
 
     UUID GetDfsMasterEpoch() const;
+    std::string ResolveDfsFilePath(int shard_idx) const;
 
     /**
      * @brief Client polls whether master has requested a full SSD clear
@@ -1271,7 +1331,7 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyImpl(
         const std::vector<std::string>& keys, const TenantId& tenant_id,
-        bool grant_lease);
+        bool grant_lease, ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT);
 
     // One pool-wide round of memory eviction (see eviction::Evictor), after
     // the housekeeping that frees expired writes and deferred releases. Each
@@ -1299,16 +1359,12 @@ class MasterService {
                                      const TenantId& tenant_id,
                                      Replica& replica)
         -> tl::expected<bool, ErrorCode>;
-    // Caller must hold client_mutex_.
-    std::unordered_set<UUID, boost::hash<UUID>> GetRetainingClientIdsLocked()
-        const;
     void UpdateClientHostId(const UUID& client_id, const std::string& host_id);
     std::string GetClientHostId(const UUID& client_id) const;
 
     void ClearInvalidHandles();
     // Caller owns master_state_mutex_ (shared) while metadata is swept.
-    void ClearInvalidHandles(
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients);
+    void ClearInvalidHandlesLocked();
     // Clear completed LOCAL_DISK replicas owned by exactly this client, in
     // every tenant. Owner-targeted on purpose: a liveness-complement sweep
     // classifies by absence from a point-in-time set, so an owner that
@@ -1427,8 +1483,9 @@ class MasterService {
         const std::function<bool(const Replica&)>& pred_fn);
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
+    class MetadataAccessorRW;
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr);
 
@@ -1500,13 +1557,10 @@ class MasterService {
         const std::chrono::system_clock::time_point& ttl);
     struct StaleHandleCleanupPlan {
         std::vector<ReplicaID> removed_ids;
-        std::vector<Replica::Descriptor> remaining;
         bool would_invalidate{false};
     };
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
-        const ObjectMetadata& metadata,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients)
-        const;
+        const ObjectMetadata& metadata) const;
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& is_stale) const;
@@ -1543,10 +1597,10 @@ class MasterService {
         const std::function<bool(const std::string& key)>& matches_key);
     static void ApplySoftPinMetricDelta(int metric_delta);
     void ApplySoftPinEvaluation(
-        const ObjectMetadata& metadata,
+        const metadata::ObjectView& object,
         const ObjectMetadata::SoftPinEvaluation& result) const;
     bool IsSoftPinActive(
-        const ObjectMetadata& metadata,
+        const metadata::ObjectView& object,
         const std::chrono::system_clock::time_point& now) const;
     void CleanupExpiredSoftPins(
         const std::chrono::system_clock::time_point& now);
@@ -1555,16 +1609,12 @@ class MasterService {
 
     // Helper to clean up stale handles pointing to unmounted segments
     // or local_disk replicas whose owner client no longer retains resources.
-    bool CleanupStaleHandles(
-        const std::string& key, const TenantId& tenant_id,
-        ObjectMetadata& metadata, route::ObjectState& state,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients);
+    bool CleanupStaleHandles(MetadataAccessorRW& accessor);
     // Predicate form, so the owner-targeted LOCAL_DISK sweep can reuse the
     // accounting (promotion-task cancellation) instead of
     // duplicating it.
     bool CleanupStaleHandles(
-        const std::string& key, const TenantId& tenant_id,
-        ObjectMetadata& metadata, route::ObjectState& state,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& is_stale);
 
     // True when client_id currently has a LOCAL_DISK registration.
@@ -1592,7 +1642,6 @@ class MasterService {
         bool skip_dfs_replica = false, bool allow_dfs_only_fallback = false)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
-    class MetadataAccessorRW;
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
     auto InsertMetadata(MetadataAccessorRW& accessor, const UUID& client_id,
@@ -1631,6 +1680,17 @@ class MasterService {
         std::string group_id;
         std::string residency_affinity_id;
     };
+    auto BackfillExistingObject(
+        MetadataAccessorRW& accessor, const UUID& client_id,
+        uint64_t slice_length, const ReplicateConfig& config,
+        const WriteStartPlan& plan,
+        const std::chrono::system_clock::time_point& now,
+        bool has_weight_group_lock, bool* dfs_allocation_failed,
+        const std::optional<DfsBatchReservation>& preallocated_dfs,
+        bool skip_dfs_replica, std::optional<ErrorCode>& dfs_fallback_reason,
+        std::optional<bool> dfs_allocation_allowed_snapshot,
+        bool allow_dfs_only_fallback)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
@@ -1645,9 +1705,7 @@ class MasterService {
     // replica handles and, without the oplog, the object itself when none is
     // left. With the oplog the cleanup is only queued and the write is refused
     // with OBJECT_ALREADY_EXISTS.
-    auto CleanupStaleBeforeWrite(
-        const char* why, MetadataAccessorRW& accessor,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients)
+    auto CleanupStaleBeforeWrite(const char* why, MetadataAccessorRW& accessor)
         -> tl::expected<void, ErrorCode>;
     // Runs a write's admission, which reports through its argument whether
     // DFS allocation itself ran out of capacity. Only then is the admission
@@ -1655,11 +1713,8 @@ class MasterService {
     // after one forced bucket eviction. Memory or NoF exhaustion is left to
     // the background eviction, so it cannot delete unrelated DFS data. Each
     // attempt takes the key afresh, since recovery evicts other keys.
-    auto AdmitWithDfsRecovery(
-        const ReplicateConfig& config,
-        const std::function<
-            tl::expected<std::vector<Replica::Descriptor>, ErrorCode>(
-                bool* dfs_allocation_failed)>& admit)
+    template <typename Admit>
+    auto AdmitWithDfsRecovery(const ReplicateConfig& config, const Admit& admit)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // The first step of an accessor that holds a key by name: drops the held
     // object's memory replicas whose segment is gone, and the object with them
@@ -1711,6 +1766,10 @@ class MasterService {
     void RestoreRecoveredDfsReplicas(bool rebuild_metadata);
     bool PrepareDfsRootForInitialization(
         const DistributedStorageConfig& dfs_config);
+    bool ValidateDfsRootFilesystem(const std::string& root,
+                                   int root_fd = -1) const;
+    bool PublishDfsRootIdentity(const std::string& root,
+                                const std::string& identity);
     DfsInitResult InitDfsAllocatorFromEnvironment(
         const MasterServiceConfig& config);
     void DfsAllocatorRetryThreadFunc();
@@ -1803,7 +1862,7 @@ class MasterService {
         }
     }
     void CancelPromotionTaskForRemovedReplicas(
-        ObjectMetadata& metadata, route::ObjectState& state,
+        MetadataAccessorRW& accessor,
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
 
@@ -1818,9 +1877,9 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
-    const double eviction_ratio_;                 // in range [0.0, 1.0]
-    const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    const double nof_eviction_ratio_;             // in range [0.0, 1.0]
+    const double eviction_ratio_;                     // in range [0.0, 1.0]
+    const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
+    const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
@@ -1832,10 +1891,19 @@ class MasterService {
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
+    std::mutex dfs_runtime_tuning_mutex_;
+    static thread_local std::string dfs_last_tuning_error_;
+    std::optional<DfsBucketTuning> dfs_runtime_tuning_;
+    // Set by the admin max_bucket_count endpoint. Replayed onto a rebuilt
+    // allocator so a root replacement does not silently restore the startup
+    // value. Guarded by dfs_runtime_tuning_mutex_.
+    std::optional<int64_t> dfs_runtime_max_bucket_count_;
+
     // Eviction thread related members
     std::thread eviction_thread_;
     std::thread dfs_eviction_thread_;
     std::atomic<bool> eviction_running_{false};
+    std::atomic<bool> dfs_eviction_tuning_changed_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
 
@@ -1868,18 +1936,17 @@ class MasterService {
         // Holds the key only while it holds an object, and leaves that object
         // as it is, without the invalid-replica cleanup: for a pass that acts
         // on what the object's own state says, such as an expiry sweep.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id,
-                           AsIs)
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id, AsIs)
             : service_(service),
-              object_id_(std::move(object_id)),
-              ns_(service_->namespaces_.Lookup(object_id_.tenant_id)),
+              ns_(service_->namespaces_.Lookup(object_id.tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
-                                    : ns_->objects.Write(object_id_.user_key)) {
-        }
+                                    : ns_->objects.Write(object_id.user_key)) {}
 
         // Holds the key only while it holds an object.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id)
-            : MetadataAccessorRW(service, std::move(object_id), AsIs{}) {
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id)
+            : MetadataAccessorRW(service, object_id, AsIs{}) {
             // Invalid memory replicas go first, which may tear the object down.
             if (IsPublished()) {
                 service_->CleanupInvalidMemoryReplicas(*this);
@@ -1891,12 +1958,11 @@ class MasterService {
         };
         // Holds the key whether or not it holds an object, creating the
         // namespace if needed, so the caller can publish one under it.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id,
-                           CreateKey options)
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id, CreateKey options)
             : service_(service),
-              object_id_(std::move(object_id)),
-              ns_(&service_->namespaces_.GetOrCreate(object_id_.tenant_id)),
-              guard_(ns_->objects.WriteKey(object_id_.user_key)) {
+              ns_(&service_->namespaces_.GetOrCreate(object_id.tenant_id)),
+              guard_(ns_->objects.WriteKey(object_id.user_key)) {
             if (options.cleanup_invalid && IsPublished()) {
                 service_->CleanupInvalidMemoryReplicas(*this);
             }
@@ -1911,7 +1977,6 @@ class MasterService {
         MetadataAccessorRW(MasterService* service, const TenantId& tenant_id,
                            const route::ObjectRef& ref)
             : service_(service),
-              object_id_{tenant_id, ref.key},
               ns_(service_->namespaces_.Lookup(tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
@@ -1937,11 +2002,19 @@ class MasterService {
             return IsPublished() && guard_->state().replication_task;
         }
 
-        const std::string& GetKey() const { return object_id_.user_key; }
-        // The tenant the object was resolved under.
-        const TenantId& GetTenantId() const { return object_id_.tenant_id; }
+        // The held key and its tenant; only while a key is held.
+        const std::string& GetKey() const { return guard_->key(); }
+        const TenantId& GetTenantId() const { return ns_->id(); }
         // The held publication; like `Get()`, only while one is held.
         route::ObjectRef GetRef() const { return guard_->ref(); }
+        // Bound read-only view of the held publication (only call when
+        // IsPublished()). Deleted on rvalues so a view cannot outlive a
+        // temporary accessor.
+        [[nodiscard]] metadata::ObjectView View() const& {
+            assert(IsPublished());
+            return ns_->View(*guard_);
+        }
+        metadata::ObjectView View() const&& = delete;
 
         // The namespace policy's say on the held key taking `bytes` more
         // memory, asked before it is allocated; zero bytes asks only whether
@@ -2003,7 +2076,6 @@ class MasterService {
 
        private:
         MasterService* service_;
-        ObjectIdentity object_id_;
         // Null when the namespace does not exist; a namespace stays put once
         // created, so the pointer outlives the guard.
         metadata::Namespace* ns_;
@@ -2017,11 +2089,14 @@ class MasterService {
         MetadataAccessorRO(const MasterService* service,
                            const TenantId& tenant_id,
                            const std::string& user_key)
-            : guard_(Hold(service->namespaces_.Lookup(tenant_id), user_key)) {}
+            : ns_(service->namespaces_.Lookup(tenant_id)),
+              guard_(Hold(ns_, user_key)) {}
         MetadataAccessorRO(const MasterService* service,
                            const ObjectIdentity& object_id)
             : MetadataAccessorRO(service, object_id.tenant_id,
                                  object_id.user_key) {}
+        MetadataAccessorRO(const MetadataAccessorRO&) = delete;
+        MetadataAccessorRO& operator=(const MetadataAccessorRO&) = delete;
 
         // Check if metadata exists
         bool Exists() const {
@@ -2034,6 +2109,18 @@ class MasterService {
         bool InProcessing() const {
             return IsPublished() && guard_->state().is_processing;
         }
+
+        // The held key and its tenant (only call when IsPublished() is true).
+        const std::string& GetKey() const { return guard_->key(); }
+        const TenantId& GetTenantId() const { return ns_->id(); }
+        // Bound read-only view of the held publication (only call when
+        // IsPublished()). Deleted on rvalues so a view cannot outlive a
+        // temporary accessor.
+        [[nodiscard]] metadata::ObjectView View() const& {
+            assert(IsPublished());
+            return ns_->View(*guard_);
+        }
+        metadata::ObjectView View() const&& = delete;
 
         // Get metadata (only call when Exists() is true)
         const ObjectMetadata& Get() const { return guard_->metadata(); }
@@ -2051,6 +2138,7 @@ class MasterService {
             return ns->objects.Read(user_key);
         }
 
+        const metadata::Namespace* ns_;
         std::optional<route::ReadGuard> guard_;
     };
 
@@ -2092,13 +2180,18 @@ class MasterService {
 
     // What ExistKey answers for an object: whether it has a replica to read,
     // granting it a read lease if it does and `grant_lease` is set.
-    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease) const;
+    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease,
+                       ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT)
+        const;
+    void UpdateDfsAccess(const std::string& key,
+                         const std::vector<Replica::Descriptor>& replicas);
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.
     auto ReadReplicaList(const TenantId& tenant_id, const std::string& key,
                          const ObjectMetadata& metadata,
-                         ReadFollowUps& follow_ups)
+                         ReadFollowUps& follow_ups,
+                         ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
     // An admin read of an object, which leaves it as it is.
     auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const
@@ -2266,6 +2359,7 @@ class MasterService {
     double dfs_bucket_low_utilization_threshold_{0.05};
     int dfs_bucket_low_utilization_evictions_per_tick_{1};
     int dfs_bucket_low_utilization_attempts_per_tick_{8};
+    int dfs_eviction_concurrency_{8};
     // Chosen by configuration at startup: ShardAllocator (SHARD, the
     // default) or ImmutableBucketAllocator (BUCKET). The master only ever talks
     // to it through DfsAllocatorInterface.
@@ -2284,8 +2378,10 @@ class MasterService {
     std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
     std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
         kDefaultDfsBatchTimeoutFixedMs};
-    mutable std::mutex dfs_epoch_mutex_;
-    UUID dfs_snapshot_epoch_{};
+    // Published UUIDs are immutable. Keep their addresses valid until all
+    // service readers have drained, independently of allocator retirement.
+    std::list<UUID> dfs_epoch_history_;
+    std::atomic<const UUID*> dfs_snapshot_epoch_{nullptr};
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
     std::atomic<bool> dfs_retry_running_{false};
     std::atomic<bool> dfs_retry_needed_{false};
@@ -2299,11 +2395,14 @@ class MasterService {
     uint64_t dfs_root_guard_inode_{0};
     bool dfs_root_guard_ready_{false};
     bool dfs_root_recovery_needed_{false};
+    bool dfs_root_identity_repair_pending_{false};
     bool dfs_root_replacement_lost_data_{false};
     std::atomic<bool> dfs_root_recovery_in_progress_{false};
     // Test-only synchronization point after slow recovery preparation and
     // before the short snapshot commit barrier.
     std::function<void()> dfs_root_recovery_before_commit_hook_;
+    // Test-only boundary after identity root validation, before file creation.
+    std::function<void()> dfs_root_identity_before_publish_hook_;
     // Test-only synchronization point after a batch reservation and before
     // any per-key metadata insertion.
     std::function<void()> dfs_batch_reservation_hook_;
@@ -2313,6 +2412,12 @@ class MasterService {
     // treated as the errno from a failed stat; zero uses the real filesystem.
     std::atomic<int> dfs_root_stat_error_for_testing_{0};
     std::chrono::seconds dfs_root_guard_interval_{5};
+    std::chrono::seconds dfs_health_probe_ttl_{3600};
+    std::chrono::seconds dfs_health_probe_cleanup_interval_{7200};
+    std::chrono::steady_clock::time_point next_dfs_health_probe_cleanup_{};
+    // Legacy probes in the DFS root are scanned only once per master lifetime,
+    // after the first full cleanup interval has elapsed.
+    bool dfs_health_probe_initial_scan_pending_{true};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
@@ -2604,9 +2709,10 @@ class MasterService {
 
     ErrorCode ValidateStandbyRemountSegment(const Segment& segment) const;
 
-    // Caller keeps shared master state and the segment access through the
-    // readiness commit; no allocator import or session rebinding is allowed.
-    bool CanCompleteMountedRemount(
+    // Storage-free clients and mounted segments can publish readiness without
+    // recovery. Caller keeps shared master state and segment access through
+    // the commit; no allocator import or session rebinding is allowed.
+    bool CanCompleteRemountWithoutRestore(
         const std::vector<Segment>& segments, const UUID& client_id,
         const std::shared_ptr<ClientLivenessRecord>& owner_record,
         const ScopedSegmentAccess& segment_access) const;
@@ -2665,6 +2771,160 @@ class MasterService {
     std::vector<Replica::Descriptor> BuildRemainingReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& should_remove) const;
+
+    // Persistent worker pool for parallel per-key DFS bucket eviction
+    // validation and metadata erasure, sharded by ObjectRoute::StripeIndex.
+    class DfsEvictionWorkerPool {
+       public:
+        ~DfsEvictionWorkerPool() { Stop(); }
+
+        void Start(size_t worker_count) {
+            if (worker_count <= 1) return;
+            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stop_ || !workers_.empty()) return;
+            }
+            std::vector<std::thread> created;
+            created.reserve(worker_count);
+            try {
+                for (size_t i = 0; i < worker_count; ++i) {
+                    created.emplace_back(&DfsEvictionWorkerPool::WorkerLoop,
+                                         this, i);
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stop_ = true;
+                }
+                work_cv_.notify_all();
+                for (auto& worker : created) {
+                    if (worker.joinable()) worker.join();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stop_ = false;
+                }
+                LOG(ERROR) << "Failed to start DFS eviction worker pool "
+                              "(requested="
+                           << worker_count << ", created=" << created.size()
+                           << "); falling back to inline eviction";
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) {
+                for (auto& worker : created) {
+                    if (worker.joinable()) worker.join();
+                }
+                return;
+            }
+            workers_ = std::move(created);
+            worker_count_.store(workers_.size(), std::memory_order_release);
+        }
+
+        void Stop() {
+            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            std::vector<std::thread> to_join;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stop_ = true;
+                worker_count_.store(0, std::memory_order_release);
+                to_join.swap(workers_);
+            }
+            work_cv_.notify_all();
+            for (auto& worker : to_join) {
+                if (worker.joinable()) worker.join();
+            }
+        }
+
+        size_t WorkerCount() const noexcept {
+            return worker_count_.load(std::memory_order_acquire);
+        }
+
+        uint64_t ParallelRunCount() const noexcept {
+            return parallel_runs_.load(std::memory_order_acquire);
+        }
+
+        template <typename Fn>
+        bool Run(size_t expected_workers, Fn&& fn) {
+            // Non-blocking try_lock: forced eviction during allocation failure
+            // falls back to inline execution rather than queueing behind a
+            // background eviction pass.
+            std::unique_lock<std::mutex> dispatch_lock(dispatch_mutex_,
+                                                       std::try_to_lock);
+            if (!dispatch_lock.owns_lock()) return false;
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (stop_ || workers_.empty() ||
+                workers_.size() != expected_workers) {
+                return false;
+            }
+            parallel_runs_.fetch_add(1, std::memory_order_relaxed);
+            task_fn_ = [](void* ctx, size_t wid) {
+                (*static_cast<std::remove_reference_t<Fn>*>(ctx))(wid);
+            };
+            task_ctx_ = std::addressof(fn);
+            remaining_workers_.store(workers_.size(),
+                                     std::memory_order_release);
+            ++task_epoch_;
+            work_cv_.notify_all();
+            done_cv_.wait(lock, [this] {
+                return remaining_workers_.load(std::memory_order_acquire) == 0;
+            });
+            task_fn_ = nullptr;
+            task_ctx_ = nullptr;
+            return true;
+        }
+
+       private:
+        void WorkerLoop(size_t worker_id) {
+            uint64_t seen_epoch = 0;
+            while (true) {
+                void (*fn)(void*, size_t) = nullptr;
+                void* ctx = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    work_cv_.wait(lock, [this, seen_epoch] {
+                        return stop_ || task_epoch_ != seen_epoch;
+                    });
+                    if (stop_) break;
+                    seen_epoch = task_epoch_;
+                    fn = task_fn_;
+                    ctx = task_ctx_;
+                }
+                if (fn != nullptr) {
+                    try {
+                        fn(ctx, worker_id);
+                    } catch (const std::exception& e) {
+                        LOG(ERROR) << "DFS eviction worker " << worker_id
+                                   << " caught exception: " << e.what();
+                    } catch (...) {
+                        LOG(ERROR) << "DFS eviction worker " << worker_id
+                                   << " caught unknown exception";
+                    }
+                }
+                if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) ==
+                    1) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    done_cv_.notify_one();
+                }
+            }
+        }
+
+        std::mutex dispatch_mutex_;
+        std::mutex mutex_;
+        std::condition_variable work_cv_;
+        std::condition_variable done_cv_;
+        std::vector<std::thread> workers_;
+        std::atomic<size_t> worker_count_{0};
+        std::atomic<uint64_t> parallel_runs_{0};
+        bool stop_{false};
+        uint64_t task_epoch_{0};
+        std::atomic<size_t> remaining_workers_{0};
+        void (*task_fn_)(void*, size_t){nullptr};
+        void* task_ctx_{nullptr};
+    };
+
+    DfsEvictionWorkerPool dfs_eviction_worker_pool_;
 };
 
 }  // namespace mooncake

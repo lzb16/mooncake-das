@@ -40,6 +40,50 @@ function(add_ha_test name)
 endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
+
+# Link the loaders into isolated test executables to reproduce the wheel layout
+# without putting fake providers beside the real Store library.
+if(NOT WIN32)
+  set(extension_test_package
+      "${CMAKE_CURRENT_BINARY_DIR}/extension_package/$<CONFIG>")
+  add_library(fake_dfe_provider SHARED ext/fake_dfe_provider.cpp)
+  target_include_directories(fake_dfe_provider
+                             PRIVATE ${MOONCAKE_STORE_INCLUDE_ROOT})
+  set_target_properties(
+    fake_dfe_provider
+    PROPERTIES OUTPUT_NAME mooncake_dfe
+               SUFFIX ".so.1"
+               LIBRARY_OUTPUT_DIRECTORY
+               "${extension_test_package}/plugins")
+  foreach(test_name IN ITEMS extension_loader_test extension_loader_absent_test)
+    add_executable(
+      ${test_name} ext/extension_loader_test.cpp ../src/ext/dfe_loader.cpp
+                    ../src/ext/shared_library.cpp)
+    target_include_directories(${test_name}
+                               PRIVATE ${MOONCAKE_STORE_INCLUDE_ROOT})
+    target_link_libraries(
+      ${test_name} PRIVATE glog::glog gtest_main gtest pthread ${CMAKE_DL_LIBS})
+    target_compile_definitions(
+      ${test_name}
+      PRIVATE FAKE_DFE_PROVIDER_DIR="$<TARGET_FILE_DIR:fake_dfe_provider>")
+  endforeach()
+  set_target_properties(
+    extension_loader_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                     "${extension_test_package}")
+  set_target_properties(extension_loader_absent_test
+                        PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                   "${extension_test_package}/without_plugins")
+  add_dependencies(extension_loader_test fake_dfe_provider)
+  add_dependencies(extension_loader_absent_test fake_dfe_provider)
+  add_test(
+    NAME extension_loader_test
+    COMMAND extension_loader_test --gtest_filter=-*.MissingLibraryFallsBackCleanly)
+  add_test(
+    NAME extension_loader_absent_test
+    COMMAND extension_loader_absent_test --gtest_filter=*.MissingLibraryFallsBackCleanly)
+endif()
+add_store_test(dfs_probe_gc_test dfs_probe_gc_test.cpp)
+add_store_test(dfs_mount_health_test dfs_mount_health_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
@@ -48,11 +92,24 @@ add_store_test(region_driver_test region_driver_test.cpp)
 add_store_test(replica_allocator_test replica_allocator_test.cpp)
 add_store_test(segment_pool_test segment_pool_test.cpp)
 add_store_test(runtime_accelerator_test runtime_accelerator_test.cpp)
+add_store_test(real_client_shutdown_test real_client_shutdown_test.cpp)
+add_dependencies(real_client_shutdown_test mooncake_client)
+target_compile_definitions(
+  real_client_shutdown_test
+  PRIVATE MOONCAKE_CLIENT_PATH="$<TARGET_FILE:mooncake_client>")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+  target_compile_definitions(real_client_shutdown_test
+                             PRIVATE MOONCAKE_TEST_WRAP_UNREGISTER)
+  target_link_options(
+    real_client_shutdown_test PRIVATE
+    "-Wl,--wrap=_ZN8mooncake6Client21unregisterLocalMemoryEPvb")
+endif()
 add_store_test(batch_read_fanout_test batch_read_fanout_test.cpp)
 add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
-if(USE_HYGON)
+if(USE_HYGON AND USE_HIP)
+  find_package(hip REQUIRED)
   add_store_test(hip_mapped_pinned_host_test hip_mapped_pinned_host_test.cpp)
   target_link_libraries(hip_mapped_pinned_host_test PRIVATE hip::host)
 endif()
@@ -152,6 +209,8 @@ target_link_libraries(master_service_concurrent_scenario_test
                       PRIVATE master_service_test_dsl)
 add_store_test(config_helper_test config_helper_test.cpp)
 add_store_test(master_service_config_test master_service_config_test.cpp)
+add_store_test(master_dfs_config_rpc_test master_dfs_config_rpc_test.cpp)
+add_store_test(client_master_dfs_config_test client_master_dfs_config_test.cpp)
 add_store_test(master_service_processing_key_double_erase_test
                master_service_processing_key_double_erase_test.cpp)
 add_store_test(master_service_tenant_quota_test

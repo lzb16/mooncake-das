@@ -462,6 +462,14 @@ class PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
+    virtual std::vector<int> batch_put_from_multi_buffers_with_policy(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> & /*all_buffers*/,
+        const std::vector<std::vector<size_t>> & /*all_sizes*/,
+        const ReplicateConfig & /*config*/) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED));
+    }
+
     // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient
     // overrides with the real implementations.
     virtual std::vector<int> batch_get_session_start(
@@ -471,9 +479,11 @@ class PyClient {
     }
 
     // Refresh leases for already-active get sessions without starting a new
-    // session or discarding its session-local object cache.
+    // session or discarding its session-local object cache. The caller supplies
+    // the policy on each refresh; it is not inherited from session start.
     virtual std::vector<int> batch_get_session_refresh(
-        const std::vector<std::string> &keys) {
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy = ReadSourcePolicy::DEFAULT) {
         return std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
@@ -481,6 +491,12 @@ class PyClient {
     virtual GetSessionStartResult
     batch_get_session_start_with_sources(const std::vector<std::string> &keys) {
         return {batch_get_session_start(keys),
+                std::vector<std::string>(keys.size(), "unknown"), false};
+    }
+
+    virtual GetSessionStartResult batch_get_session_start_with_policy(
+        const std::vector<std::string> &keys, ReadSourcePolicy) {
+        return {std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED)),
                 std::vector<std::string>(keys.size(), "unknown"), false};
     }
 
@@ -499,6 +515,15 @@ class PyClient {
         const std::vector<std::string> &keys) {
         return std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+
+    virtual std::vector<std::vector<int>> batch_get_session_prefetch_batch(
+        const std::vector<std::vector<std::string>> &requests) {
+        std::vector<std::vector<int>> results;
+        for (const auto &keys : requests) {
+            results.push_back(batch_get_session_prefetch(keys));
+        }
+        return results;
     }
 
     // Whether batch_get_session_prefetch() has a staging arena for DFS reads.
@@ -526,7 +551,7 @@ class PyClient {
     }
 
     // Startup-only: warm the existing DFS H2D resources on the calling thread
-    // without allocating another unified buffer. Unsupported clients return -1.
+    // without allocating a new buffer. Unsupported clients return -1.
     virtual int warmup_dfs_h2d(int32_t /*device_id*/) { return -1; }
 
     virtual std::vector<int> batch_get_into_multi_buffer_ranges(
@@ -732,6 +757,16 @@ class PyClient {
         const int write_error = probe_dfs_write();
         return {read_error, write_error,
                 read_error == 0 || write_error == 0 ? 1 : 0};
+    }
+    // Master DFS state after Client connection; no filesystem probe.
+    virtual int get_dfs_enabled() { return toInt(ErrorCode::NOT_SUPPORTED); }
+    // Returns the effective DFS configuration of this Client. error_code is
+    // zero on success and negative on failure; enabled is valid on success.
+    // root and fs_adapter are empty when disabled or an error occurs.
+    // This only reads configuration; it does not probe DFS health. For a
+    // proxy client, root belongs to the RealClient mount namespace.
+    virtual DfsInfo get_dfs_info() {
+        return {toInt(ErrorCode::NOT_SUPPORTED), false, {}, {}};
     }
     virtual int set_dfs_access_policy(bool /*allow_read*/,
                                       bool /*allow_write*/) {

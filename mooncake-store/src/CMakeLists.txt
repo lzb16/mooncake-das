@@ -9,12 +9,16 @@ add_subdirectory(cachelib_memory_allocator)
 add_subdirectory(local_ssd)
 
 set(MOONCAKE_STORE_SHARED_SOURCES
+    shutdown_request.cpp
     allocator_metric.cpp
     types.cpp
     common/network.cpp
     thread_pool.cpp
     etcd_helper.cpp
     uds_transport.cpp
+    ext/shared_library.cpp
+    ext/dfe_loader.cpp
+    ext/ahe_loader.cpp
     config/distributed_storage_config.cpp
     config/rpc_protocol_config.cpp
     config/replica_selection_config.cpp
@@ -22,6 +26,7 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     storage/distributed/distributed_storage_backend.cpp
     l4/distributed_storage_backend_l4.cpp
     storage/distributed/posix_fs_adapter.cpp
+    storage/distributed/dfs_mount_health.cpp
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp
@@ -77,7 +82,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/common/redis/redis_connection.cpp
     ha/leadership/backends/redis/redis_leader_coordinator.cpp
     ha/leadership/master_service_supervisor.cpp
-    shutdown_request.cpp
     ha/kv/etcd_ha_kv_backend.cpp
     ha/kv/redis_ha_kv_backend.cpp
     ha/kv/ha_kv_backend_factory.cpp
@@ -154,6 +158,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/client_host_identity_config.cpp
     ssd_prefetcher.cpp
     config/client_metric_config.cpp
+    config/client_options.cpp
     config/client_object_checksum_config.cpp
     config/file_storage_config.cpp
     config/bucket_backend_config.cpp
@@ -573,6 +578,7 @@ target_link_libraries(
           yaml-cpp
           mooncake_common
           $<$<PLATFORM_ID:Linux>:numa>
+          ${CMAKE_DL_LIBS}
           asio_shared
           yalantinglibs::yalantinglibs)
 if(MOONCAKE_KVCS_SDK_FOUND)
@@ -714,6 +720,7 @@ target_link_libraries(
           yaml-cpp
           Mooncake::xxhash
           OpenSSL::Crypto
+          ${CMAKE_DL_LIBS}
           $<$<PLATFORM_ID:Linux>:numa>)
 if(KV_EVENTS_ZMQ_FOUND)
   target_link_libraries(mooncake_store_master PRIVATE Mooncake::libzmq)
@@ -755,7 +762,7 @@ target_link_libraries(
          mooncake_nof_core
          yalantinglibs::yalantinglibs
   PRIVATE gflags::gflags JsonCpp::JsonCpp yaml-cpp Mooncake::xxhash
-          OpenSSL::Crypto $<$<PLATFORM_ID:Linux>:numa>)
+          OpenSSL::Crypto ${CMAKE_DL_LIBS} $<$<PLATFORM_ID:Linux>:numa>)
 if(USE_NOF)
   # SPDK/DPDK stay confined to mooncake_nof_spdk (PRIVATE) instead of
   # propagating to every mooncake_store consumer.

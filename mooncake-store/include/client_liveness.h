@@ -2,9 +2,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <memory>
+
+#include "types.h"
 
 namespace mooncake {
 
@@ -34,8 +38,10 @@ class ClientLivenessRecord {
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
 
-    explicit ClientLivenessRecord(TimePoint initial_observation)
-        : last_liveness_at_(initial_observation) {}
+    ClientLivenessRecord(const UUID& client_id, TimePoint initial_observation)
+        : client_id_(client_id), last_liveness_at_(initial_observation) {}
+
+    [[nodiscard]] const UUID& ClientId() const { return client_id_; }
 
     class ServingGuard {
        public:
@@ -79,7 +85,32 @@ class ClientLivenessRecord {
         return state() != ClientLivenessState::OFFLINE;
     }
 
-    [[nodiscard]] std::optional<ServingGuard> TryAcquireServingGuard() {
+    // Keep the largest segment ever provided by this client incarnation.
+    // Unmount must not reset this: stale replicas may still reference it.
+    void RecordMemorySegmentSize(size_t bytes) const {
+        auto previous = max_memory_segment_bytes_.load(std::memory_order_acquire);
+        while (previous < bytes &&
+               !max_memory_segment_bytes_.compare_exchange_weak(
+                   previous, bytes, std::memory_order_acq_rel)) {
+        }
+    }
+
+    [[nodiscard]] size_t MaxMemorySegmentBytes() const {
+        return max_memory_segment_bytes_.load(std::memory_order_acquire);
+    }
+
+    // Local disk and restored ownership also require a metadata sweep, even
+    // if this incarnation has not mounted a memory segment.
+    void RequireMetadataCleanup() const {
+        metadata_cleanup_required_.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool NeedsMetadataCleanup() const {
+        return MaxMemorySegmentBytes() != 0 ||
+               metadata_cleanup_required_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::optional<ServingGuard> TryAcquireServingGuard() const {
         std::unique_lock<std::mutex> lock(transition_mutex_);
         if (state_.load(std::memory_order_relaxed) !=
             ClientLivenessState::ACTIVE) {
@@ -88,7 +119,8 @@ class ClientLivenessRecord {
         return ServingGuard(std::move(lock));
     }
 
-    [[nodiscard]] std::optional<RetainingGuard> TryAcquireRetainingGuard() {
+    [[nodiscard]] std::optional<RetainingGuard> TryAcquireRetainingGuard()
+        const {
         std::unique_lock<std::mutex> lock(transition_mutex_);
         if (state_.load(std::memory_order_relaxed) ==
             ClientLivenessState::OFFLINE) {
@@ -185,10 +217,16 @@ class ClientLivenessRecord {
         return ClientLivenessObservation::REFRESHED_ACTIVE;
     }
 
+    const UUID client_id_;
     std::atomic<ClientLivenessState> state_{ClientLivenessState::ACTIVE};
-    std::mutex transition_mutex_;
+    mutable std::atomic<size_t> max_memory_segment_bytes_{0};
+    mutable std::atomic<bool> metadata_cleanup_required_{false};
+    mutable std::mutex transition_mutex_;
     TimePoint last_liveness_at_;
     TimePoint suspected_since_{};
 };
+
+// Resources retain the exact incarnation without permission to mutate it.
+using ClientSessionSharedPtr = std::shared_ptr<const ClientLivenessRecord>;
 
 }  // namespace mooncake

@@ -1,12 +1,15 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_set>
 
 #include "client_service.h"
+#include "background_worker.h"
 #include "client_buffer.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
@@ -23,6 +26,10 @@ class FileStorage {
                 const std::string& local_rpc_addr,
                 SsdMetric* ssd_metric = nullptr);
     ~FileStorage();
+
+    // The owner must stop external I/O first. Keep registered arenas alive
+    // until Client/TransferEngine teardown has completed.
+    tl::expected<void, ErrorCode> Shutdown();
 
     tl::expected<void, ErrorCode> Init();
 
@@ -112,13 +119,9 @@ class FileStorage {
         return pinned_restore_arena_allocator_;
     }
 
-    [[nodiscard]] double PrefetchCapacityRatio() const {
-        return config_.prefetch_capacity_ratio;
-    }
-
     // Effective prefetch bytes after the read and write protections have been
-    // carved out of the ratio-derived budget. Zero means prefetch cannot
-    // succeed regardless of the configured ratio.
+    // carved out of the policy budget. Zero means prefetch cannot succeed
+    // regardless of the policy in use.
     [[nodiscard]] size_t UnifiedPrefetchLimitBytes() const {
         return usage_tracker_ ? static_cast<size_t>(
                                     usage_tracker_->PrefetchLimitBytes())
@@ -134,7 +137,8 @@ class FileStorage {
     }
 
     [[nodiscard]] void* UnifiedBufferDeviceAddress() const {
-        return pinned_restore_arena_ ? pinned_restore_arena_->device_data : nullptr;
+        return pinned_restore_arena_ ? pinned_restore_arena_->device_data
+                                     : nullptr;
     }
 
     [[nodiscard]] std::shared_ptr<DfsBufferUsageTracker>
@@ -156,13 +160,12 @@ class FileStorage {
         std::chrono::milliseconds max_wait =
             std::chrono::milliseconds::zero()) const;
 
-    // How long a DFS read staging allocation may wait for space, resolved once
-    // from MC_STORE_DFS_READ_ARENA_WAIT_MS (default 10000 ms, 0 disables the
-    // wait). Kept as a member so the read hot path does not re-parse the
-    // environment on every allocation.
+    // How long a DFS read staging allocation may wait for space. Captured
+    // from FileStorageConfig once, so the read hot path uses the same value.
     [[nodiscard]] std::chrono::milliseconds ReadArenaWait() const {
         return read_arena_wait_;
     }
+    [[nodiscard]] size_t DfsAlignment() const { return dfs_alignment_; }
 
     // Allocate from the unified restore arena for prefetch and enforce the
     // caller's active-capacity limit before publishing the handle.
@@ -231,6 +234,10 @@ class FileStorage {
 
    private:
     friend class FileStorageTest;
+    friend class FileStorageShutdownTestPeer;
+    std::mutex shutdown_mutex_;
+    bool staging_registered_ = false;
+    ErrorCode shutdown_error_ = ErrorCode::OK;
     friend class FileStoragePromotionTest;
     // TEST_F bodies are generated subclasses and do not inherit the fixture's
     // friendship, so the dangling-replica tests are friended by their
@@ -363,6 +370,11 @@ class FileStorage {
 
     void ClientBufferGCThreadFunc();
     void DfsHeartbeatThreadFunc();
+    void SubmitDfsSnapshot(DfsBucketSnapshotResponse snapshot);
+    void ProcessDfsSnapshot();
+    void UpdateDfsHeartbeatInterval(uint32_t seconds);
+    bool WaitForDfsHeartbeat(
+        std::chrono::steady_clock::time_point last_heartbeat);
 
     /**
      * @brief Re-registers all offloaded objects with the master.
@@ -382,6 +394,7 @@ class FileStorage {
     std::shared_ptr<PinnedBufferPool::Buffer> pinned_restore_arena_;
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     // Resolved once at construction; the read hot path reads the member.
+    const size_t dfs_alignment_;
     const std::chrono::milliseconds read_arena_wait_;
     mutable std::mutex unified_prefetch_mutex_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
@@ -466,8 +479,17 @@ class FileStorage {
     std::atomic<bool> dfs_heartbeat_running_{false};
     std::thread dfs_heartbeat_thread_;
     std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
+    // Only acknowledge snapshots after maintenance succeeds. A failed epoch
+    // check or cleanup must cause the next heartbeat to fetch the full list
+    // again, rather than mistake an unchanged response for an empty list.
+    std::mutex dfs_snapshot_mutex_;
+    std::condition_variable dfs_snapshot_cv_;
+    // Guarded by dfs_snapshot_mutex_; terminal once Shutdown starts.
+    bool dfs_snapshot_stopping_{false};
     uint64_t dfs_snapshot_version_ = 0;
     UUID dfs_snapshot_epoch_{};
+    std::optional<DfsBucketSnapshotResponse> pending_dfs_snapshot_;
+    BackgroundWorker dfs_snapshot_worker_{[this] { ProcessDfsSnapshot(); }};
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};
     // Set by DrainLocalDiskSegment under offloading_mutex_. Stops the

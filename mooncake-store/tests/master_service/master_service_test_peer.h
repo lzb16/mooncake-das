@@ -66,6 +66,27 @@ class MasterServiceTestPeer {
         service.ReconcileDfsRootFiles();
     }
 
+    static void ChangeExpectedDfsDevice(MasterService& service) {
+        std::lock_guard lock(service.dfs_root_guard_mutex_);
+        ++service.dfs_root_guard_device_;
+    }
+
+    static bool PublishDfsRootIdentity(MasterService& service,
+                                       const std::string& root,
+                                       const std::string& identity) {
+        return service.PublishDfsRootIdentity(root, identity);
+    }
+
+    static bool PrepareDfsRootForInitialization(
+        MasterService& service, const DistributedStorageConfig& config) {
+        return service.PrepareDfsRootForInitialization(config);
+    }
+
+    static void SetDfsIdentityBeforePublishHook(MasterService& service,
+                                                std::function<void()> hook) {
+        service.dfs_root_identity_before_publish_hook_ = std::move(hook);
+    }
+
     static bool IsDfsEnabled(const MasterService& service) {
         return service.enable_dfs_.load(std::memory_order_acquire);
     }
@@ -191,6 +212,18 @@ class MasterServiceTestPeer {
 
     static uint64_t GetDfsUsedBytes(MasterService& service) {
         return service.bucket_allocator_->GetUsedBytes();
+    }
+
+    static size_t DfsEvictionWorkerCount(const MasterService& service) {
+        return service.dfs_eviction_worker_pool_.WorkerCount();
+    }
+
+    static uint64_t DfsEvictionParallelRunCount(const MasterService& service) {
+        return service.dfs_eviction_worker_pool_.ParallelRunCount();
+    }
+
+    static void StopDfsEvictionWorkerPool(MasterService& service) {
+        service.dfs_eviction_worker_pool_.Stop();
     }
 
     static bool InvalidateDfsBucket(MasterService& service, int64_t bucket_id) {
@@ -625,11 +658,6 @@ class MasterServiceTestPeer {
 
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
-    void ClearInvalidHandles(
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients) {
-        service_.ClearInvalidHandles(retaining_clients);
-    }
-
     void DiscardExpiredProcessingReplicas(
         const TenantId& tenant_id,
         const std::chrono::system_clock::time_point& now) {
@@ -661,11 +689,11 @@ class MasterServiceTestPeer {
     }
 
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr) {
         return service_.EraseReplicasWithCacheTotalAccounting(
-            metadata, pred_fn, erased_replica_ids);
+            accessor, pred_fn, erased_replica_ids);
     }
 
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,

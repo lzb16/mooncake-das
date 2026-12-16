@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -27,6 +28,7 @@
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/dfs_read_probe.h"
+#include "storage/distributed/dfs_write_probe.h"
 #include "storage/distributed/shard_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
@@ -1035,7 +1037,9 @@ TEST(ShardAllocatorTest, ExpansionPreservesLegacyPathsAndRestartsLayout) {
             alloc.Init(MakeAllocatorConfig(tmp.path(), 100, 8192, 4096)));
         auto old = alloc.Allocate("preserved", 100);
         ASSERT_TRUE(old);
-        old_path = old->file_path;
+        old_path = tmp.file(
+            "dfs_shard_" + ShardAllocator::FormatShardIdx(old->shard_idx, 100) +
+            ".data");
         const int fd = ::open(old_path.c_str(), O_WRONLY);
         ASSERT_GE(fd, 0);
         const char marker = 'P';
@@ -1071,11 +1075,11 @@ TEST(ShardAllocatorTest, ExpansionRetainsPaddedLegacyShardDescriptors) {
     ASSERT_TRUE(alloc.Init(MakeAllocatorConfig(tmp.path(), 2, 8192, 4096)));
     auto old = alloc.Allocate("old", 100);
     ASSERT_TRUE(old);
-    EXPECT_EQ(old->file_path,
-              tmp.file(old->shard_idx == 0 ? "dfs_shard_000.data"
-                                           : "dfs_shard_001.data"));
+    const std::string old_path = tmp.file(
+        old->shard_idx == 0 ? "dfs_shard_000.data" : "dfs_shard_001.data");
+    EXPECT_TRUE(std::filesystem::exists(old_path));
     ASSERT_TRUE(alloc.ExpandShards(3));
-    EXPECT_TRUE(std::filesystem::exists(old->file_path));
+    EXPECT_TRUE(std::filesystem::exists(old_path));
     EXPECT_FALSE(std::filesystem::exists(tmp.file("dfs_shard_00.data")));
     EXPECT_FALSE(std::filesystem::exists(tmp.file("dfs_shard_01.data")));
 }
@@ -1260,6 +1264,7 @@ TEST(ShardAllocatorTest, ConcurrentExpansionAllocationAndEvictionRestore) {
 }
 
 TEST(ReplicaDfsTest, HelpersAndDescriptor) {
+    static_assert(sizeof(DfsReplicaData) == 40);
     DistributedFSDescriptor desc{"/mnt/3fs/shard0.data", 4096, 100, 4096, 0};
     Replica replica(desc, ReplicaStatus::PROCESSING);
 
@@ -1269,12 +1274,31 @@ TEST(ReplicaDfsTest, HelpersAndDescriptor) {
     EXPECT_FALSE(replica.is_nof_replica());
     EXPECT_EQ(replica.type(), ReplicaType::DFS);
     EXPECT_EQ(replica.get_dfs_descriptor().offset, 4096);
+    EXPECT_EQ(replica.get_dfs_data().offset, 4096);
 
     auto descriptor = replica.get_descriptor();
     EXPECT_TRUE(descriptor.is_dfs_replica());
     EXPECT_FALSE(descriptor.is_memory_replica());
     EXPECT_EQ(descriptor.status, ReplicaStatus::PROCESSING);
+    EXPECT_TRUE(descriptor.get_dfs_descriptor().file_path.empty());
     EXPECT_EQ(descriptor.get_dfs_descriptor().object_size, 100);
+    EXPECT_FALSE(descriptor.get_dfs_descriptor().master_epoch.has_value());
+    EXPECT_FALSE(
+        descriptor.get_dfs_descriptor().allocation_generation.has_value());
+
+    std::ostringstream oss;
+    oss << replica;
+    EXPECT_NE(oss.str().find("type: DFS"), std::string::npos);
+    EXPECT_NE(oss.str().find("offset: 4096"), std::string::npos);
+
+    DistributedFSDescriptor gen_desc{{}, 8192, 200, 4096, 3};
+    gen_desc.master_epoch = UUID{1, 2};
+    gen_desc.allocation_generation = 42;
+    Replica gen_replica(gen_desc, ReplicaStatus::COMPLETE);
+    auto exported = gen_replica.get_descriptor();
+    EXPECT_FALSE(exported.get_dfs_descriptor().master_epoch.has_value());
+    EXPECT_EQ(exported.get_dfs_descriptor().AllocationGeneration(), 42u);
+    EXPECT_EQ(exported.get_dfs_descriptor().shard_idx, 3);
 
     EXPECT_TRUE(replica.is_processing());
     replica.mark_complete();
@@ -1301,6 +1325,8 @@ class DfsBackendTest : public ::testing::Test {
     void SetUp() override {
         tmp_ = std::make_unique<TempDir>("dfs_backend");
         ASSERT_TRUE(WriteTestDfsRootIdentity(tmp_->path()));
+        ASSERT_TRUE(std::filesystem::create_directory(
+            tmp_->file(kDfsWriteProbeDirectoryName)));
         FileStorageConfig file_config;
         file_config.storage_backend_type = StorageBackendType::kDistributed;
         file_config.storage_filepath = tmp_->path();
@@ -1423,6 +1449,17 @@ class BlockingReadPosixFsAdapter : public PosixFsAdapter {
     size_t completed_reads_ = 0;
 };
 
+bool PreallocateTimeoutTestShard(const DistributedStorageConfig& config,
+                                 int shard_idx = 0) {
+    PosixFsAdapter adapter;
+    if (!adapter.Init(config.fsdir)) return false;
+    const std::string path =
+        config.fsdir + "/dfs_shard_" +
+        ShardAllocator::FormatShardIdx(shard_idx, config.shard_count) +
+        ".data";
+    return adapter.PreallocateFile(path, config.shard_capacity).has_value();
+}
+
 TEST(DfsBackendTimeoutTest, RequiresOwnerForTimeoutAndQuarantinesIt) {
     TempDir tmp("dfs_read_timeout");
     ASSERT_TRUE(WriteTestDfsRootIdentity(tmp.path()));
@@ -1438,6 +1475,7 @@ TEST(DfsBackendTimeoutTest, RequiresOwnerForTimeoutAndQuarantinesIt) {
     config.direct_read_enabled = false;
     config.batch_get_timeout_ms = 50;
     config.batch_timeout_fixed_ms = 0;
+    ASSERT_TRUE(PreallocateTimeoutTestShard(config));
 
     auto adapter = std::make_unique<BlockingReadPosixFsAdapter>();
     auto* adapter_ptr = adapter.get();
@@ -1445,10 +1483,7 @@ TEST(DfsBackendTimeoutTest, RequiresOwnerForTimeoutAndQuarantinesIt) {
         file_config, config, std::move(adapter), kTestDfsRootIdentity);
     ASSERT_TRUE(backend->Init().has_value());
 
-    const std::string shard =
-        tmp.file("dfs_shard_" + ShardAllocator::FormatShardIdx(0, 1) +
-                 ".data");
-    const DistributedFSDescriptor descriptor{shard, 0, 4096, 4096, 0};
+    const DistributedFSDescriptor descriptor{{}, 0, 4096, 4096, 0};
     std::string source(4096, 'R');
     auto writes = backend->BatchWrite(
         {{"timeout_read", descriptor, {{source.data(), source.size()}}}});
@@ -1512,7 +1547,7 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
     DistributedStorageConfig config;
     config.fsdir = tmp.path();
     config.fs_adapter_type = "posix";
-    config.shard_count = 1;
+    config.shard_count = 3;
     config.shard_capacity = 64 * 1024;
     config.alignment = 4096;
     config.direct_read_enabled = false;
@@ -1520,6 +1555,9 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
     config.batch_timeout_fixed_ms = 0;
     config.batch_get_max_inflight_batches = 2;
     config.batch_get_max_inflight_bytes = 12288;
+    for (int shard = 0; shard < config.shard_count; ++shard) {
+        ASSERT_TRUE(PreallocateTimeoutTestShard(config, shard));
+    }
 
     auto adapter = std::make_unique<BlockingReadPosixFsAdapter>();
     auto* adapter_ptr = adapter.get();
@@ -1527,13 +1565,16 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
         file_config, config, std::move(adapter), kTestDfsRootIdentity);
     ASSERT_TRUE(backend->Init().has_value());
 
-    const std::string shard =
-        tmp.file("dfs_shard_" + ShardAllocator::FormatShardIdx(0, 1) +
-                 ".data");
-    const DistributedFSDescriptor descriptor{shard, 0, 4096, 4096, 0};
     std::string source(4096, 'R');
-    ASSERT_TRUE(backend->BatchWrite(
-        {{"limited_read", descriptor, {{source.data(), source.size()}}}})[0]);
+    // Separate shards keep per-shard I/O locking out of the admission check.
+    std::vector<DistributedFSDescriptor> descriptors;
+    for (int shard = 0; shard < config.shard_count; ++shard) {
+        descriptors.push_back({{}, 0, 4096, 4096, shard});
+        ASSERT_TRUE(
+            backend->BatchWrite({{"limited_read",
+                                  descriptors.back(),
+                                  {{source.data(), source.size()}}}})[0]);
+    }
 
     std::string first(4096, '1'), second(4096, '2'), third(4096, '3');
     std::atomic<size_t> released_owners{0};
@@ -1544,32 +1585,31 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
         released_owners.fetch_add(1);
     });
     adapter_ptr->BlockReads();
-    auto read = [&](std::string& destination,
-                    std::shared_ptr<void> owner = nullptr) {
-        return backend->BatchRead(
-            {{"limited_read", descriptor,
-              {{destination.data(), destination.size()}}, std::move(owner)}})[0];
+    auto read = [&](size_t shard, std::string& destination,
+                    std::shared_ptr<void> owner) {
+        return backend->BatchRead({{"limited_read",
+                                    descriptors[shard],
+                                    {{destination.data(), destination.size()}},
+                                    std::move(owner)}})[0];
     };
 
-    EXPECT_FALSE(read(first, first_owner).has_value());
+    EXPECT_FALSE(read(0, first, first_owner).has_value());
     first_owner.reset();
     ASSERT_TRUE(backend->ProbeRead().has_value());
-    EXPECT_FALSE(read(second, second_owner).has_value());
+    EXPECT_FALSE(read(1, second, second_owner).has_value());
     second_owner.reset();
     ASSERT_TRUE(backend->ProbeRead().has_value());
-    const auto started_before_admission_wait = adapter_ptr->StartedReads();
+    EXPECT_TRUE(adapter_ptr->WaitUntilStarted(2, std::chrono::seconds(2)));
     std::atomic<bool> third_returned{false};
     std::vector<tl::expected<void, ErrorCode>> third_result;
     std::thread third_reader([&] {
         third_result = backend->BatchRead(
-            {{"limited_read", descriptor,
-              {{third.data(), third.size()}}}});
+            {{"limited_read", descriptors[2], {{third.data(), third.size()}}}});
         third_returned.store(true);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     EXPECT_FALSE(third_returned.load());
-    EXPECT_EQ(started_before_admission_wait, 2u);
-    EXPECT_EQ(adapter_ptr->StartedReads(), started_before_admission_wait);
+    EXPECT_EQ(adapter_ptr->StartedReads(), 2u);
     adapter_ptr->ReleaseReads();
     third_reader.join();
     ASSERT_TRUE(
@@ -1602,6 +1642,7 @@ TEST(DfsBackendTimeoutTest, TimeoutLatchWakesInflightAdmissionWaiter) {
     config.batch_timeout_fixed_ms = 0;
     config.batch_get_max_inflight_batches = 1;
     config.batch_get_max_inflight_bytes = 4096;
+    ASSERT_TRUE(PreallocateTimeoutTestShard(config));
 
     auto adapter = std::make_unique<BlockingReadPosixFsAdapter>();
     auto* adapter_ptr = adapter.get();
@@ -1609,10 +1650,7 @@ TEST(DfsBackendTimeoutTest, TimeoutLatchWakesInflightAdmissionWaiter) {
         file_config, config, std::move(adapter), kTestDfsRootIdentity);
     ASSERT_TRUE(backend->Init().has_value());
 
-    const std::string shard =
-        tmp.file("dfs_shard_" + ShardAllocator::FormatShardIdx(0, 1) +
-                 ".data");
-    const DistributedFSDescriptor descriptor{shard, 0, 4096, 4096, 0};
+    const DistributedFSDescriptor descriptor{{}, 0, 4096, 4096, 0};
     std::string source(4096, 'R');
     ASSERT_TRUE(backend->BatchWrite(
         {{"latched_read", descriptor, {{source.data(), source.size()}}}})[0]);
@@ -1671,6 +1709,7 @@ TEST(DfsBackendTimeoutTest, RejectsReadThatExceedsInflightByteLimit) {
     config.batch_timeout_fixed_ms = 0;
     config.batch_get_max_inflight_batches = 2;
     config.batch_get_max_inflight_bytes = 4095;
+    ASSERT_TRUE(PreallocateTimeoutTestShard(config));
 
     auto adapter = std::make_unique<BlockingReadPosixFsAdapter>();
     auto* adapter_ptr = adapter.get();
@@ -1678,10 +1717,7 @@ TEST(DfsBackendTimeoutTest, RejectsReadThatExceedsInflightByteLimit) {
         file_config, config, std::move(adapter), kTestDfsRootIdentity);
     ASSERT_TRUE(backend->Init().has_value());
 
-    const std::string shard =
-        tmp.file("dfs_shard_" + ShardAllocator::FormatShardIdx(0, 1) +
-                 ".data");
-    const DistributedFSDescriptor descriptor{shard, 0, 4096, 4096, 0};
+    const DistributedFSDescriptor descriptor{{}, 0, 4096, 4096, 0};
     std::string source(4096, 'R');
     ASSERT_TRUE(backend->BatchWrite(
         {{"large_read", descriptor, {{source.data(), source.size()}}}})[0]);
@@ -1734,6 +1770,50 @@ TEST(DfsRootMarkerTest, ShardAllocatorDoesNotOverwriteInvalidMarker) {
     EXPECT_EQ(contents, "unexpected-format\n");
 }
 
+TEST_F(DfsBackendTest, HealthWriteProbeCreatesAndRecreatesItsDirectory) {
+    const std::string directory = tmp_->file(kDfsWriteProbeDirectoryName);
+    ASSERT_TRUE(std::filesystem::remove(directory));
+    ASSERT_TRUE(backend_->ProbeWrite().has_value());
+    EXPECT_TRUE(std::filesystem::is_directory(directory));
+    // mkdir returns EEXIST on the next round; it must still succeed.
+    ASSERT_TRUE(backend_->ProbeWrite().has_value());
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory),
+                            std::filesystem::directory_iterator()),
+              1);
+    for (const auto& entry : std::filesystem::directory_iterator(tmp_->path())) {
+        EXPECT_FALSE(entry.path().filename().string().starts_with(
+            kDfsWriteProbeFilePrefix));
+    }
+
+    // Recreate the directory if it disappears between probe rounds.
+    ASSERT_GT(std::filesystem::remove_all(directory), 0u);
+    EXPECT_TRUE(backend_->ProbeWrite().has_value());
+    EXPECT_TRUE(std::filesystem::is_directory(directory));
+}
+
+TEST_F(DfsBackendTest, HealthWriteProbeFailsWhenDirectoryPathIsAFile) {
+    const std::string directory = tmp_->file(kDfsWriteProbeDirectoryName);
+    ASSERT_TRUE(std::filesystem::remove(directory));
+    std::ofstream(directory).close();
+    // EEXIST is accepted by mkdir, but creating a probe below a regular file
+    // must fail rather than falsely reporting that the DFS is writable.
+    EXPECT_FALSE(backend_->ProbeWrite().has_value());
+    EXPECT_TRUE(std::filesystem::is_regular_file(directory));
+}
+
+TEST_F(DfsBackendTest, HealthWriteProbeFailsWhenMkdirIsDenied) {
+    if (::geteuid() == 0) GTEST_SKIP() << "root bypasses directory permissions";
+    const std::string directory = tmp_->file(kDfsWriteProbeDirectoryName);
+    ASSERT_TRUE(std::filesystem::remove(directory));
+    ASSERT_EQ(::chmod(tmp_->path().c_str(), 0500), 0);
+    const auto result = backend_->ProbeWrite();
+    const int restored = ::chmod(tmp_->path().c_str(), 0700);
+    ASSERT_EQ(restored, 0);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::FILE_OPEN_FAIL);
+    EXPECT_FALSE(std::filesystem::exists(directory));
+}
+
 TEST_F(DfsBackendTest, HealthProbesUseStrictDirectDedicatedFile) {
     const std::string first_probe_path =
         TestDfsReadProbePath(tmp_->path(), 0);
@@ -1782,7 +1862,8 @@ TEST_F(DfsBackendTest, HealthProbesUseStrictDirectDedicatedFile) {
     ASSERT_TRUE(second_client_backend.ProbeWrite().has_value());
 
     size_t probe_file_count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(tmp_->path())) {
+    for (const auto& entry : std::filesystem::directory_iterator(
+             tmp_->file(kDfsWriteProbeDirectoryName))) {
         if (entry.path().filename().string().starts_with(
                 ".mooncake_dfs_health_probe_")) {
             ++probe_file_count;
@@ -1805,7 +1886,8 @@ TEST_F(DfsBackendTest, HealthProbesUseStrictDirectDedicatedFile) {
     EXPECT_TRUE(backend_->ProbeRead().has_value());
 
     probe_file_count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(tmp_->path())) {
+    for (const auto& entry : std::filesystem::directory_iterator(
+             tmp_->file(kDfsWriteProbeDirectoryName))) {
         if (entry.path().filename().string().starts_with(
                 ".mooncake_dfs_health_probe_")) {
             ++probe_file_count;
@@ -2060,8 +2142,8 @@ TEST_F(DfsBackendTest, SlowShardInitializationDoesNotBlockOtherShards) {
 
         auto write_and_read = [&](int index, uint64_t offset) {
             std::string input(4096, 'V'), output(4096, '\0');
-            const DistributedFSDescriptor descriptor{ShardPath(index), offset,
-                                                     4096, 4096, index};
+            const DistributedFSDescriptor descriptor{{}, offset, 4096, 4096,
+                                                     index};
             auto writes = backend_->BatchWrite(
                 {{"value", descriptor, {{input.data(), input.size()}}}});
             auto reads = backend_->BatchRead(
@@ -2087,7 +2169,7 @@ TEST_F(DfsBackendTest, SlowShardInitializationDoesNotBlockOtherShards) {
             std::string output(4096, '\0');
             auto reads =
                 backend_->BatchRead({{"cached",
-                                      {ShardPath(0), 0, 4096, 4096, 0},
+                                      {{}, 0, 4096, 4096, 0},
                                       {{output.data(), output.size()}}}});
             return reads.size() == 1 && reads[0] &&
                    output == std::string(4096, 'V') &&
@@ -2211,7 +2293,7 @@ TEST(DfsBackendInitializationTest, OpensLegacyPaddedDescriptorWithoutAliases) {
     DistributedStorageBackend client(file_config, config,
                                      std::make_unique<PosixFsAdapter>(), kTestDfsRootIdentity);
     ASSERT_TRUE(client.Init());
-    const DistributedFSDescriptor descriptor{path, 0, 100, 4096, 0};
+    const DistributedFSDescriptor descriptor{{}, 0, 100, 4096, 0};
     std::string value(100, 'L'), output(100, '\0');
     auto writes = client.BatchWrite(
         {{"legacy", descriptor, {{value.data(), value.size()}}}});
@@ -2239,7 +2321,7 @@ TEST_F(DfsBackendTest, OpensNewShardDescriptorAfterClientInitialization) {
     ASSERT_NE(actual.data(), nullptr);
     expected.Fill('N');
     actual.Fill('X');
-    const DistributedFSDescriptor descriptor{new_path, 0, 4096, 4096, 4};
+    const DistributedFSDescriptor descriptor{{}, 0, 4096, 4096, 4};
 
     auto writes = backend_->BatchWrite(
         {{"new_shard", descriptor, {{expected.data(), expected.size()}}}});
@@ -2266,7 +2348,7 @@ TEST_F(DfsBackendTest, LazyOpenRetriesAfterOpenFailure) {
     ASSERT_TRUE(backend_->Init());
 
     std::string input(4096, 'R'), output(4096, '\0');
-    const DistributedFSDescriptor descriptor{ShardPath(1), 0, 4096, 4096, 1};
+    const DistributedFSDescriptor descriptor{{}, 0, 4096, 4096, 1};
     const std::vector<DfsWriteRequest> request{
         {"retry", descriptor, {{input.data(), input.size()}}}};
     auto failed = backend_->BatchWrite(request);
@@ -2290,7 +2372,7 @@ TEST_F(DfsBackendTest, LazyOpenRejectsMissingAndMalformedShardFiles) {
     value.Fill('V');
     const auto missing = ShardPath(4);
     auto write = backend_->BatchWrite({{"missing",
-                                        {missing, 0, 4096, 4096, 4},
+                                        {{}, 0, 4096, 4096, 4},
                                         {{value.data(), value.size()}}}});
     ASSERT_EQ(write.size(), 1);
     EXPECT_FALSE(write[0]);
@@ -2300,25 +2382,35 @@ TEST_F(DfsBackendTest, LazyOpenRejectsMissingAndMalformedShardFiles) {
     ASSERT_TRUE(adapter.Init(tmp_->path()));
     ASSERT_TRUE(adapter.PreallocateFile(missing, 8192));
     write = backend_->BatchWrite({{"wrong_capacity",
-                                   {missing, 0, 4096, 4096, 4},
+                                   {{}, 0, 4096, 4096, 4},
                                    {{value.data(), value.size()}}}});
     ASSERT_EQ(write.size(), 1);
     ASSERT_FALSE(write[0]);
     EXPECT_EQ(write[0].error(), ErrorCode::INVALID_PARAMS);
 
-    const auto mismatched = ShardPath(5);
-    ASSERT_TRUE(adapter.PreallocateFile(mismatched, 64 * 1024 * 1024));
-    write = backend_->BatchWrite({{"wrong_index",
-                                   {mismatched, 0, 4096, 4096, 4},
+    // Negative shard_idx is rejected immediately without opening files.
+    write = backend_->BatchWrite({{"negative_index",
+                                   {{}, 0, 4096, 4096, -1},
+                                   {{value.data(), value.size()}}}});
+    ASSERT_EQ(write.size(), 1);
+    ASSERT_FALSE(write[0]);
+    EXPECT_EQ(write[0].error(), ErrorCode::INVALID_PARAMS);
+
+    // Ambiguous legacy padded shard files for the same shard_idx are rejected.
+    ASSERT_TRUE(adapter.PreallocateFile(tmp_->file("dfs_shard_005.data"),
+                                        64 * 1024 * 1024));
+    ASSERT_TRUE(adapter.PreallocateFile(tmp_->file("dfs_shard_0005.data"),
+                                        64 * 1024 * 1024));
+    write = backend_->BatchWrite({{"ambiguous_legacy",
+                                   {{}, 0, 4096, 4096, 5},
                                    {{value.data(), value.size()}}}});
     ASSERT_EQ(write.size(), 1);
     ASSERT_FALSE(write[0]);
     EXPECT_EQ(write[0].error(), ErrorCode::INVALID_PARAMS);
 }
 
-// Once a shard is open, only the exact path validated at open time skips
-// normalization. Aliases and changed descriptors must still be validated
-// against the cached shard without reopening it.
+// Once a shard is open, repeated reads reuse the cached handle without
+// reopening, and invalid shard_idx descriptors are still rejected.
 TEST_F(DfsBackendTest, CachedShardRevalidatesChangedDescriptors) {
     ControlledPosixFsAdapter* controlled = nullptr;
     auto backend = MakeControlledBackend(tmp_->path(), &controlled);
@@ -2326,29 +2418,19 @@ TEST_F(DfsBackendTest, CachedShardRevalidatesChangedDescriptors) {
 
     AlignedBuffer buf(4096);
     ASSERT_NE(buf.data(), nullptr);
-    const auto read = [&](const std::string& path, int shard_idx) {
+    const auto read = [&](int shard_idx) {
         auto results = backend->BatchRead({{"cached",
-                                            {path, 0, 4096, 4096, shard_idx},
+                                            {{}, 0, 4096, 4096, shard_idx},
                                             {{buf.data(), buf.size()}}}});
         return results.at(0);
     };
-    const std::filesystem::path root(tmp_->path());
-    const auto name = std::filesystem::path(ShardPath(0)).filename();
 
-    ASSERT_TRUE(read(ShardPath(0), 0));
-    ASSERT_TRUE(read(ShardPath(0), 0));
-    EXPECT_TRUE(read((root / "." / name).string(), 0));
+    ASSERT_TRUE(read(0));
+    ASSERT_TRUE(read(0));
 
-    for (const auto& [path, shard_idx] :
-         std::vector<std::pair<std::string, int>>{
-             {ShardPath(1), 0},
-             {ShardPath(0), 1},
-             {(root / ".." / name).string(), 0}}) {
-        SCOPED_TRACE(path + " shard_idx=" + std::to_string(shard_idx));
-        auto result = read(path, shard_idx);
-        ASSERT_FALSE(result);
-        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
-    }
+    auto invalid = read(-1);
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(controlled->OpenCallCount(), 1);
 }
 
@@ -2370,7 +2452,7 @@ TEST_F(DfsBackendTest, ConcurrentLazyOpenPreservesIndependentWrites) {
             input.Fill(static_cast<char>('A' + i));
             output.Fill('X');
             const DistributedFSDescriptor descriptor{
-                path, static_cast<uint64_t>(i) * 4096, 4096, 4096, 4};
+                {}, static_cast<uint64_t>(i) * 4096, 4096, 4096, 4};
             while (!start.load()) std::this_thread::yield();
             auto writes =
                 backend_->BatchWrite({{std::to_string(i),
@@ -2399,13 +2481,13 @@ TEST_F(DfsBackendTest, BatchWriteUsesExplicitDescriptors) {
 
     std::vector<DfsWriteRequest> requests{
         {"explicit",
-         {ShardPath(1), 0, 4096, 4096, 1},
+         {{}, 0, 4096, 4096, 1},
          {{write_buf.data(), write_buf.size()}}},
-        {"bad_path",
-         {tmp_->file("wrong.data"), 4096, 4096, 4096, 0},
+        {"bad_shard_idx",
+         {{}, 4096, 4096, 4096, -1},
          {{write_buf.data(), write_buf.size()}}},
         {"bad_size",
-         {ShardPath(0), 4096, 2048, 4096, 0},
+         {{}, 4096, 2048, 4096, 0},
          {{write_buf.data(), write_buf.size()}}},
     };
     auto results = backend_->BatchWrite(requests);
@@ -2455,13 +2537,13 @@ TEST_F(DfsBackendTest, BatchWritePreservesPerKeyWriteErrors) {
     ASSERT_NE(write_buf.data(), nullptr);
     std::vector<DfsWriteRequest> requests{
         {"ok",
-         {ShardPath(0), 0, 4096, 4096, 0},
+         {{}, 0, 4096, 4096, 0},
          {{write_buf.data(), write_buf.size()}}},
         {"failed",
-         {ShardPath(0), 4096, 4096, 4096, 0},
+         {{}, 4096, 4096, 4096, 0},
          {{write_buf.data(), write_buf.size()}}},
         {"short",
-         {ShardPath(0), 8192, 4096, 4096, 0},
+         {{}, 8192, 4096, 4096, 0},
          {{write_buf.data(), write_buf.size()}}},
     };
     auto results = backend->BatchWrite(requests);
@@ -2483,9 +2565,8 @@ TEST_F(DfsBackendTest, BatchReadUsesExplicitDescriptorsAndMultipleSlices) {
     first_value.Fill('R');
     second_value.Fill('S');
 
-    const DistributedFSDescriptor first_desc{ShardPath(0), 0, 4096, 4096, 0};
-    const DistributedFSDescriptor second_desc{ShardPath(0), 4096, 4096, 4096,
-                                              0};
+    const DistributedFSDescriptor first_desc{{}, 0, 4096, 4096, 0};
+    const DistributedFSDescriptor second_desc{{}, 4096, 4096, 4096, 0};
     auto write_results = backend_->BatchWrite(
         {{"same_key", first_desc, {{first_value.data(), first_value.size()}}},
          {"other_key",
@@ -2552,7 +2633,7 @@ TEST_F(DfsBackendTest, BatchReadPreservesPerKeyErrors) {
     std::vector<DfsWriteRequest> writes;
     for (size_t i = 0; i < 4; ++i) {
         writes.push_back({"key_" + std::to_string(i),
-                          {ShardPath(0), i * 4096, 4096, 4096, 0},
+                          {{}, i * 4096, 4096, 4096, 0},
                           {{write_buf.data(), write_buf.size()}}});
     }
     auto write_results = backend->BatchWrite(writes);
@@ -2588,7 +2669,7 @@ TEST_F(DfsBackendTest, RangeReadRejectsTruncatedObjectWithoutReadingTail) {
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
     write_buf.Fill('T');
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto write_results = backend_->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(write_results.size(), 1);
@@ -2605,7 +2686,7 @@ TEST_F(DfsBackendTest, RangeReadRejectsTruncatedObjectWithoutReadingTail) {
 
     // The requested 512 bytes are still present. The object is not.
     std::error_code ec;
-    std::filesystem::resize_file(desc.file_path,
+    std::filesystem::resize_file(ShardPath(0),
                                  desc.offset + desc.object_size / 2, ec);
     ASSERT_FALSE(ec) << ec.message();
     window.Fill('Z');
@@ -2628,7 +2709,7 @@ TEST_F(DfsBackendTest, WriteReopensStaleDescriptorAndSucceeds) {
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
     write_buf.Fill('W');
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto results = backend->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(results.size(), 1);
@@ -2656,7 +2737,7 @@ TEST_F(DfsBackendTest, ReadReopensStaleDescriptorAndSucceeds) {
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
     write_buf.Fill('R');
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto write_results = backend->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(write_results.size(), 1);
@@ -2691,7 +2772,7 @@ TEST_F(DfsBackendTest, WriteReopenExhaustedSurfacesError) {
 
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto results = backend->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(results.size(), 1);
@@ -2711,7 +2792,7 @@ TEST_F(DfsBackendTest, ReadReopenExhaustedSurfacesError) {
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
     write_buf.Fill('X');
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto write_results = backend->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(write_results.size(), 1);
@@ -2744,7 +2825,7 @@ TEST_F(DfsBackendTest, WriteSkipsReopenWhenAdapterOptsOut) {
 
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto results = backend->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(results.size(), 1);
@@ -2763,7 +2844,7 @@ TEST_F(DfsBackendTest, ReadSkipsReopenWhenAdapterOptsOut) {
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
     write_buf.Fill('N');
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto write_results = backend->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(write_results.size(), 1);
@@ -2799,7 +2880,7 @@ TEST_F(DfsBackendTest, ReopenOpenFailureLeavesShardReopenable) {
     AlignedBuffer write_buf(4096);
     ASSERT_NE(write_buf.data(), nullptr);
     write_buf.Fill('Z');
-    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor desc{{}, 0, 4096, 4096, 0};
     auto first = backend->BatchWrite(
         {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
     ASSERT_EQ(first.size(), 1);
@@ -2848,8 +2929,11 @@ TEST_F(DfsBackendTest, ConcurrentWritesWithReopenPreserveData) {
     std::atomic<int> failures{0};
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&, i]() {
-            const DistributedFSDescriptor desc{ShardPath(0), i * kBlock, kBlock,
-                                               kBlock, 0};
+            const DistributedFSDescriptor desc{{},
+                                               i * kBlock,
+                                               kBlock,
+                                               kBlock,
+                                               0};
             auto results = backend->BatchWrite(
                 {{"key_" + std::to_string(i),
                   desc,
@@ -2867,8 +2951,7 @@ TEST_F(DfsBackendTest, ConcurrentWritesWithReopenPreserveData) {
     for (int i = 0; i < kThreads; ++i) {
         AlignedBuffer read_buf(kBlock);
         ASSERT_NE(read_buf.data(), nullptr);
-        const DistributedFSDescriptor desc{ShardPath(0), i * kBlock, kBlock,
-                                           kBlock, 0};
+        const DistributedFSDescriptor desc{{}, i * kBlock, kBlock, kBlock, 0};
         auto read_results =
             backend->BatchRead({{"key_" + std::to_string(i),
                                  desc,
@@ -2907,17 +2990,16 @@ TEST_F(DfsBackendTest, RejectsInvalidDescriptorRangesBeforeIo) {
 
     std::vector<DfsWriteRequest> requests{
         {"past_capacity",
-         {ShardPath(0), kShardCapacity, 4096, 4096, 0},
+         {{}, kShardCapacity, 4096, 4096, 0},
          {{small_buf.data(), small_buf.size()}}},
         {"object_exceeds_allocation",
-         {ShardPath(0), 0, 8192, 4096, 0},
+         {{}, 0, 8192, 4096, 0},
          {{large_buf.data(), large_buf.size()}}},
         {"overflow",
-         {ShardPath(0), std::numeric_limits<uint64_t>::max() - 4095, 4096, 4096,
-          0},
+         {{}, std::numeric_limits<uint64_t>::max() - 4095, 4096, 4096, 0},
          {{small_buf.data(), small_buf.size()}}},
         {"unaligned_offset",
-         {ShardPath(0), 1, 4096, 4096, 0},
+         {{}, 1, 4096, 4096, 0},
          {{small_buf.data(), small_buf.size()}}},
     };
 
@@ -2983,8 +3065,7 @@ TEST_F(DfsBackendTest, BatchReadAndWriteAcceptUnalignedBuffers) {
         write_ptr[i] = static_cast<char>('a' + (i % 26));
     }
 
-    const DistributedFSDescriptor descriptor{ShardPath(0), 0, kObjectSize, 4096,
-                                             0};
+    const DistributedFSDescriptor descriptor{{}, 0, kObjectSize, 4096, 0};
     auto write_results = backend_->BatchWrite(
         {{"unaligned", descriptor, {{write_ptr, kObjectSize}}}});
     ASSERT_EQ(write_results.size(), 1);
@@ -3007,9 +3088,9 @@ TEST_F(DfsBackendTest, MultipleKeysAcrossShards) {
     key2.Fill('C');
 
     const std::vector<DistributedFSDescriptor> descriptors{
-        {ShardPath(0), 0, key0.size(), key0.size(), 0},
-        {ShardPath(0), 4096, key1.size(), key1.size(), 0},
-        {ShardPath(1), 0, key2.size(), key2.size(), 1},
+        {{}, 0, key0.size(), key0.size(), 0},
+        {{}, 4096, key1.size(), key1.size(), 0},
+        {{}, 0, key2.size(), key2.size(), 1},
     };
     auto write_results = backend_->BatchWrite(
         {{"key0", descriptors[0], {{key0.data(), key0.size()}}},
@@ -3042,7 +3123,7 @@ TEST_F(DfsBackendTest, LargeObject) {
     AlignedBuffer write_buf(kLargeSize);
     ASSERT_NE(write_buf.data(), nullptr);
     write_buf.Fill('L');
-    const DistributedFSDescriptor descriptor{ShardPath(2), 0, write_buf.size(),
+    const DistributedFSDescriptor descriptor{{}, 0, write_buf.size(),
                                              write_buf.size(), 2};
     auto write_results = backend_->BatchWrite(
         {{"large", descriptor, {{write_buf.data(), write_buf.size()}}}});
@@ -3075,6 +3156,7 @@ TEST_F(DfsBackendTest, FailurePaths) {
 TEST(DfsStorageFactoryTest, CreatesDistributedBackendWithPosixAdapter) {
     EnvGuard env;
     ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
     TempDir tmp("dfs_factory");
     ASSERT_TRUE(WriteTestDfsRootIdentity(tmp.path()));
     env.Set("MOONCAKE_DFS_ROOT_DIR", tmp.path().c_str());

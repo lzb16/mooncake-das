@@ -32,6 +32,40 @@ bool IsValidAllocation(const LiveAllocation& allocation,
 
 }  // namespace
 
+struct SegmentLifetime::State {
+    explicit State(ClientSessionSharedPtr owner) : session(std::move(owner)) {}
+
+    std::atomic<bool> valid{true};
+    // Retained directly by State and immutable from construction, so serving
+    // and affiliation checks need neither an atomic shared_ptr load nor a
+    // reference-count increment.
+    const ClientSessionSharedPtr session;
+};
+
+SegmentLifetime::SegmentLifetime(ClientSessionSharedPtr session)
+    : state_(std::make_shared<State>(std::move(session))) {}
+
+bool SegmentLifetime::isValid() const noexcept {
+    return !state_ || state_->valid.load(std::memory_order_acquire);
+}
+
+bool SegmentLifetime::isServing() const noexcept {
+    return isValid() &&
+           (!state_ || !state_->session || state_->session->IsServing());
+}
+
+const ClientSessionSharedPtr& SegmentLifetime::getClientSession()
+    const noexcept {
+    static const ClientSessionSharedPtr kNoSession;
+    return state_ ? state_->session : kNoSession;
+}
+
+void SegmentLifetime::Invalidate() noexcept {
+    if (state_) {
+        state_->valid.store(false, std::memory_order_release);
+    }
+}
+
 void BufferAllocatorBase::AttachUsageTracker(
     const std::shared_ptr<StorageUsageTracker>& usage_tracker) {
     if (!usage_tracker || usage_registration_) {
@@ -74,28 +108,46 @@ AllocatedBuffer::~AllocatedBuffer() {
     }
 }
 
+AllocatedBuffer::AllocatedBuffer(
+    std::shared_ptr<BufferAllocatorBase> allocator, void* buffer_ptr,
+    std::size_t size,
+    std::optional<offset_allocator::OffsetAllocationHandle>&& offset_handle)
+    : allocator_(std::move(allocator)),
+      buffer_ptr_(buffer_ptr),
+      size_(size),
+      offset_handle_(std::move(offset_handle)) {}
+
 AllocatedBuffer::AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
                                  const AllocatedBuffer::Descriptor& descriptor)
-    : allocator_(std::move(allocator)),
+    : allocator_(allocator),
       buffer_ptr_(reinterpret_cast<void*>(descriptor.buffer_address_)),
-      size_(descriptor.size_),
-      protocol(descriptor.protocol_) {
-    if (protocol == "cxl") {
-        segment_name_ = descriptor.transport_endpoint_;
+      size_(descriptor.size_) {
+    const std::string allocator_protocol =
+        allocator ? allocator->getTransportProtocol() : std::string();
+    if (descriptor.protocol_ == "cxl") {
+        protocol_ = std::make_unique<ProtocolState>(ProtocolState{
+            BufferProtocol::kCxl, descriptor.transport_endpoint_});
+    } else if (descriptor.protocol_ != allocator_protocol) {
+        // Keep any restored protocol that differs from the allocator's own
+        // protocol (for example DummyBufferAllocator during standby restore)
+        // so the descriptor round-trips unchanged.
+        protocol_ = std::make_unique<ProtocolState>(
+            ProtocolState{BufferProtocol::kOther, descriptor.protocol_});
     }
 }
 
-bool AllocatedBuffer::copyTransferProtocolFrom(const AllocatedBuffer& source) {
-    if (protocol == "cxl" || source.protocol == "cxl") {
-        return false;
+std::string AllocatedBuffer::resolveProtocol(
+    const BufferAllocatorBase* alloc) const {
+    if (protocol_) {
+        return protocol_->kind == BufferProtocol::kCxl ? std::string("cxl")
+                                                       : protocol_->value;
     }
-    protocol = source.protocol;
-    return true;
+    return alloc ? alloc->getTransportProtocol() : std::string();
 }
 
-std::string AllocatedBuffer::getTransportEndpoint(
+std::string AllocatedBuffer::resolveEndpoint(
+    const std::shared_ptr<BufferAllocatorBase>& alloc,
     std::optional<SegmentLocality>* locality) const {
-    auto alloc = allocator_.lock();
     std::string endpoint;
     if (alloc) {
         endpoint = alloc->getTransportEndpoint();
@@ -104,25 +156,38 @@ std::string AllocatedBuffer::getTransportEndpoint(
         LOG(ERROR) << "allocator=expired_or_null in getTransportEndpoint";
     }
 
-    if (this->protocol == "cxl") {
-        endpoint = this->segment_name_;
+    if (isCxlOffset()) {
+        endpoint = protocol_->value;
     }
     return endpoint;
+}
+
+std::string AllocatedBuffer::getTransportEndpoint(
+    std::optional<SegmentLocality>* locality) const {
+    return resolveEndpoint(allocator_.lock(), locality);
 }
 
 // Implementation of get_descriptor
 AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor(
     std::optional<SegmentLocality>* locality) const {
+    const auto alloc = allocator_.lock();
     return {static_cast<uint64_t>(size()),
-            reinterpret_cast<uintptr_t>(buffer_ptr_), this->protocol,
-            getTransportEndpoint(locality)};
+            reinterpret_cast<uintptr_t>(buffer_ptr_),
+            resolveProtocol(alloc.get()), resolveEndpoint(alloc, locality)};
 }
 
 void AllocatedBuffer::change_to_cxl(std::string client_segment_name) {
+    // Reuse any existing override state; otherwise allocate before converting
+    // the address so unwinding cannot free an offset as a host address (see
+    // CachelibBufferAllocator::deallocate). The remaining steps are noexcept.
+    auto state =
+        protocol_ ? std::move(protocol_) : std::make_unique<ProtocolState>();
+    state->kind = BufferProtocol::kCxl;
+    state->value = std::move(client_segment_name);
+
     uint64_t offset_raw = reinterpret_cast<uintptr_t>(buffer_ptr_);
     buffer_ptr_ = reinterpret_cast<void*>(offset_raw - DEFAULT_CXL_BASE);
-    protocol = "cxl";
-    segment_name_ = client_segment_name;
+    protocol_ = std::move(state);
 }
 
 void* AllocatedBuffer::get_vaddr_from_cxl() {
@@ -145,6 +210,7 @@ std::ostream& operator<<(std::ostream& os, const AllocatedBuffer& buffer) {
 tl::expected<std::shared_ptr<CachelibBufferAllocator>, ErrorCode>
 CachelibBufferAllocator::Create(std::string segment_name, size_t base,
                                 size_t size, std::string transport_endpoint,
+                                std::string transport_protocol,
                                 ReplicaType replica_type) {
     if (!IsValidCachelibLayout(base, size)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -155,19 +221,21 @@ CachelibBufferAllocator::Create(std::string segment_name, size_t base,
     // exhaustion follows the process-level fail-fast policy.
     return std::shared_ptr<CachelibBufferAllocator>(new CachelibBufferAllocator(
         std::move(segment_name), base, size, std::move(transport_endpoint),
-        replica_type));
+        std::move(transport_protocol), replica_type));
 }
 
 tl::expected<std::shared_ptr<BufferAllocatorBase>, ErrorCode>
 CreateBufferAllocator(BufferAllocatorType allocator_type,
                       std::string segment_name, size_t base, size_t size,
                       std::string transport_endpoint,
+                      std::string transport_protocol,
                       ReplicaType replica_type) {
     switch (allocator_type) {
         case BufferAllocatorType::CACHELIB: {
             auto allocator = CachelibBufferAllocator::Create(
                 std::move(segment_name), base, size,
-                std::move(transport_endpoint), replica_type);
+                std::move(transport_endpoint), std::move(transport_protocol),
+                replica_type);
             if (!allocator) {
                 return tl::make_unexpected(allocator.error());
             }
@@ -179,7 +247,8 @@ CreateBufferAllocator(BufferAllocatorType allocator_type,
             return std::shared_ptr<BufferAllocatorBase>(
                 std::make_shared<OffsetBufferAllocator>(
                     std::move(segment_name), base, size,
-                    std::move(transport_endpoint), replica_type));
+                    std::move(transport_endpoint),
+                    std::move(transport_protocol), replica_type));
         default:
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -188,11 +257,13 @@ CreateBufferAllocator(BufferAllocatorType allocator_type,
 CachelibBufferAllocator::CachelibBufferAllocator(std::string segment_name,
                                                  size_t base, size_t size,
                                                  std::string transport_endpoint,
+                                                 std::string transport_protocol,
                                                  ReplicaType replica_type)
     : segment_name_(segment_name),
       base_(base),
       total_size_(size),
       transport_endpoint_(std::move(transport_endpoint)),
+      transport_protocol_(std::move(transport_protocol)),
       replica_type_(replica_type) {
     VLOG(1) << "initializing_buffer_allocator segment_name=" << segment_name
             << " base_address=" << reinterpret_cast<void*>(base)
@@ -270,9 +341,8 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
 
 void CachelibBufferAllocator::deallocate(AllocatedBuffer* handle) {
     try {
-        void* buffer = handle->get_descriptor().protocol_ == "cxl"
-                           ? handle->get_vaddr_from_cxl()
-                           : handle->buffer_ptr_;
+        void* buffer = handle->isCxlOffset() ? handle->get_vaddr_from_cxl()
+                                             : handle->buffer_ptr_;
         // Deallocate memory using CacheLib.
         memory_allocator_->free(buffer);
         size_t freed_size =
@@ -312,7 +382,7 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::adoptImportedBuffer(
 
 std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
     std::string segment_name, size_t base, size_t size,
-    std::string transport_endpoint,
+    std::string transport_endpoint, std::string transport_protocol,
     const std::vector<LiveAllocation>& allocations, ReplicaType replica_type) {
     if (replica_type != ReplicaType::MEMORY ||
         !IsValidCachelibLayout(base, size)) {
@@ -332,7 +402,8 @@ std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
     }
 
     auto created = CachelibBufferAllocator::Create(
-        std::move(segment_name), base, size, transport_endpoint, replica_type);
+        std::move(segment_name), base, size, std::move(transport_endpoint),
+        std::move(transport_protocol), replica_type);
     if (!created) {
         return std::nullopt;
     }
@@ -355,11 +426,13 @@ std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
 OffsetBufferAllocator::OffsetBufferAllocator(std::string segment_name,
                                              size_t base, size_t size,
                                              std::string transport_endpoint,
+                                             std::string transport_protocol,
                                              ReplicaType replica_type)
     : segment_name_(segment_name),
       base_(base),
       total_size_(size),
       transport_endpoint_(std::move(transport_endpoint)),
+      transport_protocol_(std::move(transport_protocol)),
       replica_type_(replica_type) {
     VLOG(1) << "initializing_offset_buffer_allocator segment_name="
             << segment_name << " base_address=" << reinterpret_cast<void*>(base)
@@ -494,14 +567,15 @@ size_t OffsetBufferAllocator::getLargestFreeRegion() const {
 
 std::optional<RestoredOffsetBufferAllocator> ImportOffsetBufferAllocator(
     std::string segment_name, size_t base, size_t size,
-    std::string transport_endpoint,
+    std::string transport_endpoint, std::string transport_protocol,
     const std::vector<LiveAllocation>& allocations, ReplicaType replica_type) {
     if (base > std::numeric_limits<size_t>::max() - size) {
         return std::nullopt;
     }
     const size_t end = base + size;
     auto allocator = std::make_shared<OffsetBufferAllocator>(
-        std::move(segment_name), base, size, transport_endpoint, replica_type);
+        std::move(segment_name), base, size, std::move(transport_endpoint),
+        std::move(transport_protocol), replica_type);
     const auto offset_allocator = allocator->getOffsetAllocator();
 
     std::vector<size_t> order(allocations.size());

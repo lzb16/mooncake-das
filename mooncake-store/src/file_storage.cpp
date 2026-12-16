@@ -15,8 +15,8 @@
 #include "common/client_buffer_allocation.h"
 #include "device/accelerator_registry.h"
 #include "prepared_unified_buffer.h"
-#include "environment_variables.h"
 #include "environ.h"
+#include "ext/ahe_loader.h"
 #ifdef USE_URING
 #include "file_interface.h"
 #endif
@@ -27,10 +27,56 @@ namespace {
 
 bool UseMappedPinnedRestoreArena() {
 #if defined(USE_HIP)
-    return true;
+    // The unified buffer wants a device-visible alias, which only the
+    // accelerator extension produces. Without it, ask for plain pinned memory
+    // so the arena is not pinned twice and no failure is reported.
+    return ext::AheProvider::Instance().mapped_available();
 #else
     return false;
 #endif
+}
+
+struct DfsBufferPolicyQuery {
+    uint64_t capacity_bytes = 0;
+    uint64_t read_chunk_bytes = 0;
+    uint64_t write_chunk_bytes = 0;
+};
+
+struct DfsBufferPolicy {
+    uint64_t read_min_protection_bytes = 0;
+    uint64_t write_min_protection_bytes = 0;
+    uint64_t prefetch_limit_bytes = 0;
+    uint32_t high_watermark_numerator = 8;
+    uint32_t high_watermark_denominator = 10;
+};
+
+// Baseline unified-buffer policy. The budget is configured by the public
+// FileStorageConfig, independently of optional private providers.
+DfsBufferPolicy PublicDfsBufferPolicy(
+    const DfsBufferPolicyQuery& query,
+    int64_t read_protection_chunks,
+    int64_t write_protection_chunks,
+    double prefetch_capacity_ratio) {
+    // Validation rejects non-positive counts, so 0 never reaches here (the
+    // clamp would also turn it into 1, silently changing the policy).
+    const uint64_t read_chunks = static_cast<uint64_t>(read_protection_chunks);
+    const uint64_t write_chunks =
+        static_cast<uint64_t>(write_protection_chunks);
+    const auto scaled = [](uint64_t bytes, uint64_t count) {
+        return bytes > std::numeric_limits<uint64_t>::max() / count
+                   ? std::numeric_limits<uint64_t>::max()
+                   : bytes * count;
+    };
+    DfsBufferPolicy policy{};
+    policy.read_min_protection_bytes = std::min(
+        scaled(query.read_chunk_bytes, read_chunks), query.capacity_bytes / 2);
+    policy.write_min_protection_bytes =
+        scaled(query.write_chunk_bytes, write_chunks);
+    policy.prefetch_limit_bytes = static_cast<uint64_t>(
+        static_cast<double>(query.capacity_bytes) * prefetch_capacity_ratio);
+    policy.high_watermark_numerator = 8;
+    policy.high_watermark_denominator = 10;
+    return policy;
 }
 
 std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
@@ -49,14 +95,12 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
     return tasks;
 }
 
-// Resolved once at construction so the read hot path does not re-parse the
-// environment on every staging allocation.
-std::chrono::milliseconds ResolveReadArenaWait() {
-    constexpr int64_t kDefaultWaitMs = 10000;
-    const auto configured = Environ::Read(
-        FileStorageEnvironmentVariables::MC_STORE_DFS_READ_ARENA_WAIT_MS);
-    return std::chrono::milliseconds(std::max<int64_t>(
-        configured.value_or(kDefaultWaitMs), 0));
+size_t ResolveDfsAlignment(const FileStorageConfig& config) {
+    if (config.distributed_storage_config)
+        return config.distributed_storage_config->alignment;
+    if (config.storage_backend_type != StorageBackendType::kDistributed)
+        return kDefaultDfsAlignment;
+    return GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", kDefaultDfsAlignment);
 }
 
 }  // namespace
@@ -74,7 +118,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
               : 0)),
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
-      read_arena_wait_(ResolveReadArenaWait()),
+      dfs_alignment_(ResolveDfsAlignment(config)),
+      read_arena_wait_(config.dfs_read_arena_wait_ms),
       client_buffer_allocator_(AlignedClientBufferAllocator::create(
           config.local_buffer_size, client ? client->GetProtocol() : "")) {
     if (!config_.Validate()) {
@@ -98,6 +143,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                              distributed_backend_->UsesKvcs();
     }
 
+    // A zero-sized unified buffer is a supported configuration
+    // (MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES=0): DFS is on but has no staging
+    // space. Reads and writes still work for host data, while every path that
+    // needs a unified allocation degrades -- async DFS writes keep only the
+    // memory replica and a synchronous write of an object holding GPU slices
+    // loses its DFS replica. Startup stays quiet about it because the setting
+    // is deliberate, and the degraded paths report themselves when they are
+    // actually taken.
     if (config_.enable_dfs && config_.unified_buffer_size > 0) {
         const size_t arena_size =
             static_cast<size_t>(config_.unified_buffer_size);
@@ -108,12 +161,9 @@ FileStorage::FileStorage(const FileStorageConfig& config,
             // A buffer prepared before the model loaded is the one that got
             // huge pages; take it instead of allocating into a full node. The
             // current device is the one the caller prepared for.
-            auto runtime_accelerator =
-                device::GetAcceleratorRegistry().RuntimeAccelerators();
-            auto accelerators = runtime_accelerator.Devices();
-            const int32_t device_id = accelerators.empty()
-                                          ? -1
-                                          : accelerators.front()->CurrentDeviceId();
+            const auto* hip = device::GetAcceleratorRegistry().GetDevice(
+                device::AcceleratorVendor::kHip);
+            const int32_t device_id = hip ? hip->CurrentDeviceId() : -1;
             auto prepared =
                 PreparedUnifiedBuffer::Claim(device_id, arena_size);
             if (prepared) {
@@ -148,8 +198,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                 client ? client->GetProtocol() : "",
                 pinned_restore_arena_->device_data, pinned_restore_arena_,
                 usage_tracker_, DfsBufferUsageKind::kRead);
-            const auto dfs_alignment =
-                GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", 4096);
+            const auto dfs_alignment = dfs_alignment_;
             const auto read_chunk_allocation_bytes =
                 pinned_restore_arena_allocator_->allocation_size_for_aligned_request(
                     static_cast<size_t>(std::max<int64_t>(
@@ -160,78 +209,42 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                     static_cast<size_t>(std::max<int64_t>(
                         config_.write_chunk_size, 0)),
                     dfs_alignment);
-            // Reserve room for several concurrent reads
-            // (MC_STORE_DFS_READ_PROTECTION_CHUNKS, default 4). A single
-            // chunk only protects one read; further concurrent reads then
-            // compete with prefetch and write staging for the shared headroom
-            // and fail whenever that headroom is fragmented or already taken.
-            const auto read_protection_chunks = static_cast<size_t>(
-                std::max<int64_t>(config_.read_protection_chunks, 1));
-            const auto desired_read_protection =
-                read_chunk_allocation_bytes >
-                        std::numeric_limits<size_t>::max() /
-                            read_protection_chunks
-                    ? std::numeric_limits<size_t>::max()
-                    : read_chunk_allocation_bytes * read_protection_chunks;
-            const auto read_min_protection_bytes = std::min(
-                desired_read_protection,
-                pinned_restore_arena_->capacity / 2);
-            if (desired_read_protection > read_min_protection_bytes) {
-                LOG(WARNING)
-                    << "DFS read protection was clamped to half of the "
-                       "unified buffer: requested_read_protection_bytes="
-                    << desired_read_protection
-                    << ", effective_read_protection_bytes="
-                    << read_min_protection_bytes
-                    << ", read_protection_chunks=" << read_protection_chunks
-                    << ", unified_capacity_bytes="
-                    << pinned_restore_arena_->capacity;
-            }
-            // Carve room for write chunks out of the prefetch budget so
-            // prefetch can never fill the whole non-read region and leave DFS
-            // write staging without space
-            // (MC_STORE_DFS_WRITE_PROTECTION_CHUNKS, default 1). This is a
-            // configuration-time reservation only: writes wait for space
-            // (bounded by MC_STORE_DFS_WRITE_ARENA_WAIT_MS, default 10s)
-            // instead of failing immediately, so once reads release memory the
-            // write proceeds. No per-request write protection is therefore
-            // needed in the admission path.
-            const auto write_protection_chunks = static_cast<size_t>(
-                std::max<int64_t>(config_.write_protection_chunks, 1));
-            const auto desired_write_protection =
-                write_chunk_allocation_bytes >
-                        std::numeric_limits<size_t>::max() /
-                            write_protection_chunks
-                    ? std::numeric_limits<size_t>::max()
-                    : write_chunk_allocation_bytes * write_protection_chunks;
-            const auto write_min_protection_bytes = std::min(
-                desired_write_protection,
-                pinned_restore_arena_->capacity - read_min_protection_bytes);
-            if (desired_write_protection > write_min_protection_bytes) {
+            DfsBufferPolicyQuery policy_query{};
+            policy_query.capacity_bytes = pinned_restore_arena_->capacity;
+            policy_query.read_chunk_bytes = read_chunk_allocation_bytes;
+            policy_query.write_chunk_bytes = write_chunk_allocation_bytes;
+            DfsBufferPolicy policy = PublicDfsBufferPolicy(
+                policy_query, config_.read_protection_chunks,
+                config_.write_protection_chunks,
+                config_.prefetch_capacity_ratio);
+            usage_tracker_->ConfigureHighWatermark(
+                policy.high_watermark_numerator,
+                policy.high_watermark_denominator);
+            const auto admission_limits = usage_tracker_->ConfigureAdmission(
+                policy.read_min_protection_bytes,
+                policy.write_min_protection_bytes,
+                policy.prefetch_limit_bytes);
+            const auto read_min_protection_bytes =
+                admission_limits.read_min_protection_bytes;
+            if (policy.write_min_protection_bytes >
+                admission_limits.write_min_protection_bytes) {
                 LOG(WARNING)
                     << "DFS write protection was clamped to the space left "
                        "after the read protection: "
                        "requested_write_protection_bytes="
-                    << desired_write_protection
+                    << policy.write_min_protection_bytes
                     << ", effective_write_protection_bytes="
-                    << write_min_protection_bytes
-                    << ", write_protection_chunks=" << write_protection_chunks
+                    << admission_limits.write_min_protection_bytes
                     << ", unified_capacity_bytes="
                     << pinned_restore_arena_->capacity;
             }
-            const auto prefetch_limit_bytes = static_cast<uint64_t>(
-                static_cast<double>(pinned_restore_arena_->capacity) *
-                config_.prefetch_capacity_ratio);
-            const auto admission_limits = usage_tracker_->ConfigureAdmission(
-                read_min_protection_bytes, write_min_protection_bytes,
-                prefetch_limit_bytes);
-            if (prefetch_limit_bytes >
+            if (policy.prefetch_limit_bytes >
                 admission_limits.prefetch_limit_bytes) {
                 LOG(WARNING)
                     << "DFS prefetch capacity was truncated to leave room for "
                        "the read and write protections: "
                        "requested_prefetch_limit_bytes="
-                    << prefetch_limit_bytes
+                    << policy.prefetch_limit_bytes
                     << ", effective_prefetch_limit_bytes="
                     << admission_limits.prefetch_limit_bytes
                     << ", read_min_protection_bytes="
@@ -293,18 +306,6 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                 "Unified DFS buffer allocation failed while "
                 "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES is non-zero");
         }
-    } else if (config_.enable_dfs && config_.unified_buffer_size == 0) {
-        // DFS is on but has no staging space. Reads and writes still work for
-        // host data, but every path that needs a unified allocation degrades:
-        // async DFS writes keep only the memory replica, and a synchronous
-        // write of an object holding GPU slices loses its DFS replica. Warn
-        // because the configuration looks valid yet silently weakens DFS.
-        LOG(WARNING) << "Unified DFS buffer disabled by configuration "
-                        "(MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES=0): DFS "
-                        "writes have no staging space, so async DFS writes "
-                        "keep only memory replicas and GPU-slice synchronous "
-                        "writes lose their DFS replica; only host-only "
-                        "synchronous writes still reach DFS";
     }
 
     if (auto distributed_backend = distributed_backend_) {
@@ -320,7 +321,13 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                     return client->FetchDfsRootIdentity();
                 });
             if (config_.enable_dfs) {
-                client_->SetDfsStorageBackend(distributed_backend);
+                if (config_.distributed_storage_config) {
+                    client_->SetDfsWriteAlignment(dfs_alignment_);
+                    client_->SetDfsBatchTimeoutFixedMs(
+                        config_.distributed_storage_config
+                            ->batch_timeout_fixed_ms);
+                }
+                client_->SetDfsStorageBackend(distributed_backend_);
             }
         }
     }
@@ -348,7 +355,22 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 }
 
 FileStorage::~FileStorage() {
+    if (!Shutdown())
+        LOG(ERROR) << "FileStorage shutdown retained a registered arena";
+}
+
+tl::expected<void, ErrorCode> FileStorage::Shutdown() {
+    std::lock_guard lock(shutdown_mutex_);
     LOG(INFO) << "Shutdown FileStorage...";
+    {
+        std::lock_guard snapshot_lock(dfs_snapshot_mutex_);
+        // Close admission and discard queued work before any blocking join.
+        // A callback that already took its snapshot may finish normally.
+        dfs_snapshot_stopping_ = true;
+        dfs_heartbeat_running_ = false;
+        pending_dfs_snapshot_.reset();
+    }
+    dfs_snapshot_cv_.notify_all();
     heartbeat_running_ = false;
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
@@ -357,10 +379,39 @@ FileStorage::~FileStorage() {
     if (client_buffer_gc_thread_.joinable()) {
         client_buffer_gc_thread_.join();
     }
-    dfs_heartbeat_running_ = false;
     if (dfs_heartbeat_thread_.joinable()) {
         dfs_heartbeat_thread_.join();
     }
+    // Join the active callback before releasing Client/backend resources.
+    // Callbacks still queued in BackgroundWorker observe the stop latch.
+    dfs_snapshot_worker_.Stop();
+    // A metadata rescan can still be reading through the storage backend.
+    if (rescan_future_.valid()) rescan_future_.wait();
+#ifdef USE_URING
+    if (config_.use_uring && client_buffer_allocator_ &&
+        client_buffer_allocator_->getBase()) {
+        UringFile::unregister_global_buffer(
+            client_buffer_allocator_->getBase());
+    }
+#endif
+    if (staging_registered_) {
+        auto result = client_->unregisterLocalMemory(
+            client_buffer_allocator_->getBase(), true);
+        if (!result && result.error() != ErrorCode::NOT_REGISTERED) {
+            shutdown_error_ = result.error();
+            LOG(ERROR) << "Retaining FileStorage staging arena after "
+                          "unregister failure";
+            (void)new std::shared_ptr<ClientBufferAllocator>(
+                std::move(client_buffer_allocator_));
+        }
+        staging_registered_ = false;
+    }
+    // All owned workers have stopped. Release this strong owner while the
+    // staging allocator is still alive, so Client's destructor can drain TE.
+    client_.reset();
+    if (shutdown_error_ != ErrorCode::OK)
+        return tl::unexpected(shutdown_error_);
+    return {};
 }
 
 std::optional<BufferHandle> FileStorage::AllocatePinnedStagingBuffer(
@@ -441,6 +492,7 @@ std::string FileStorage::UnifiedBufferDiagnostics() const {
 tl::expected<void, ErrorCode> FileStorage::InitDfs() {
     dfs_heartbeat_interval_seconds_.store(30, std::memory_order_release);
     LOG(INFO) << "DFS storage mode enabled; starting DFS heartbeat thread";
+    dfs_snapshot_worker_.Start();
     dfs_heartbeat_running_.store(true);
     dfs_heartbeat_thread_ =
         std::thread(&FileStorage::DfsHeartbeatThreadFunc, this);
@@ -460,7 +512,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     }
     auto init_storage_backend_result = storage_backend_->Init();
     if (!init_storage_backend_result) {
-        if (!distributed_backend_) {
+        if (!distributed_backend_ ||
+            init_storage_backend_result.error() == ErrorCode::INVALID_PARAMS) {
             LOG(ERROR) << "Failed to init storage backend: "
                        << init_storage_backend_result.error();
             return init_storage_backend_result;
@@ -1752,6 +1805,7 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
         LOG(ERROR) << "Failed to register local memory: " << error_code.error();
         return error_code;
     }
+    staging_registered_ = true;
     return {};
 }
 
@@ -1832,13 +1886,104 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
     return result;
 }
 
-void FileStorage::DfsHeartbeatThreadFunc() {
-    const auto initial_delay_seconds = generate_uuid().first % 6;
-    for (uint64_t elapsed = 0;
-         elapsed < initial_delay_seconds && dfs_heartbeat_running_.load();
-         ++elapsed) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+void FileStorage::SubmitDfsSnapshot(DfsBucketSnapshotResponse snapshot) {
+    {
+        std::lock_guard lock(dfs_snapshot_mutex_);
+        if (dfs_snapshot_stopping_) return;
+        // One pending snapshot is enough: a full snapshot supersedes all
+        // earlier lists. The cursor only advances after processing succeeds,
+        // so unchanged replies cannot replace an unprocessed newer list.
+        pending_dfs_snapshot_ = std::move(snapshot);
     }
+    dfs_snapshot_worker_.Schedule();
+}
+
+void FileStorage::ProcessDfsSnapshot() {
+    std::optional<DfsBucketSnapshotResponse> snapshot;
+    {
+        std::lock_guard lock(dfs_snapshot_mutex_);
+        if (dfs_snapshot_stopping_) return;
+        snapshot.swap(pending_dfs_snapshot_);
+    }
+    if (!snapshot || !distributed_backend_) return;
+
+    // Keep the epoch guard through cleanup: bucket IDs can be reused after
+    // a Master restart. Never apply an old list to a different generation.
+    auto epoch_guard =
+        distributed_backend_->AcquireBucketEpoch(snapshot->epoch);
+    if (!epoch_guard) {
+        LOG(WARNING) << "Ignoring DFS snapshot from an unavailable "
+                        "or superseded Master epoch: "
+                     << epoch_guard.error();
+        return;
+    }
+    client_->SetDfsBatchTimeoutFixedMs(snapshot->batch_timeout_fixed_ms);
+    if (!snapshot->unchanged) {
+        auto result =
+            distributed_backend_->CleanupStaleBucketFds(snapshot->bucket_ids);
+        if (!result) {
+            LOG(WARNING) << "DFS FD cleanup failed: " << result.error();
+            return;
+        }
+        if (*result > 0) {
+            LOG(INFO) << "DFS FD cleanup removed " << *result
+                      << " stale bucket handles";
+        }
+    }
+    {
+        std::lock_guard lock(dfs_snapshot_mutex_);
+        dfs_snapshot_epoch_ = snapshot->epoch;
+        dfs_snapshot_version_ = snapshot->version;
+    }
+    dfs_snapshot_cv_.notify_all();
+}
+
+void FileStorage::UpdateDfsHeartbeatInterval(uint32_t seconds) {
+    const uint32_t interval = std::max<uint32_t>(seconds, 1);
+    uint32_t previous;
+    {
+        std::lock_guard lock(dfs_snapshot_mutex_);
+        previous = dfs_heartbeat_interval_seconds_.exchange(
+            interval, std::memory_order_acq_rel);
+    }
+    if (previous != interval) {
+        // Wake before cleanup, which can block on filesystem operations.
+        dfs_snapshot_cv_.notify_all();
+        LOG(INFO) << "Updated DFS heartbeat interval from " << previous
+                  << "s to " << interval << "s";
+    }
+}
+
+bool FileStorage::WaitForDfsHeartbeat(
+    std::chrono::steady_clock::time_point last_heartbeat) {
+    std::unique_lock lock(dfs_snapshot_mutex_);
+    while (dfs_heartbeat_running_.load()) {
+        const uint32_t interval =
+            dfs_heartbeat_interval_seconds_.load(std::memory_order_acquire);
+        // Rebase on the last heartbeat, rather than extending the delay from
+        // the notification time. A shortened, already-expired period fires now.
+        const auto deadline = last_heartbeat + std::chrono::seconds(interval);
+        if (!dfs_snapshot_cv_.wait_until(lock, deadline, [this, interval] {
+                return !dfs_heartbeat_running_.load() ||
+                       dfs_heartbeat_interval_seconds_.load(
+                           std::memory_order_acquire) != interval;
+            })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void FileStorage::DfsHeartbeatThreadFunc() {
+    // All filesystem access and epoch confirmation runs on the maintenance
+    // worker. Never hold the snapshot mutex across an RPC or backend call.
+    auto wait_for_stop = [this](std::chrono::seconds delay) {
+        std::unique_lock lock(dfs_snapshot_mutex_);
+        return dfs_snapshot_cv_.wait_for(
+            lock, delay, [this] { return !dfs_heartbeat_running_.load(); });
+    };
+    const auto initial_delay_seconds = generate_uuid().first % 6;
+    if (wait_for_stop(std::chrono::seconds(initial_delay_seconds))) return;
 
     LOG(INFO) << "Starting DFS heartbeat thread with interval="
               << dfs_heartbeat_interval_seconds_.load(
@@ -1846,56 +1991,26 @@ void FileStorage::DfsHeartbeatThreadFunc() {
               << "s";
     while (dfs_heartbeat_running_.load()) {
         if (distributed_backend_) {
-            auto snapshot = client_->GetDfsBucketSnapshot(
-                dfs_snapshot_epoch_, dfs_snapshot_version_);
+            UUID epoch;
+            uint64_t version;
+            {
+                std::lock_guard lock(dfs_snapshot_mutex_);
+                epoch = dfs_snapshot_epoch_;
+                version = dfs_snapshot_version_;
+            }
+            auto snapshot = client_->GetDfsBucketSnapshot(epoch, version);
             if (!snapshot) {
                 LOG(WARNING) << "DFS bucket snapshot request failed: "
                              << snapshot.error();
-            } else {
-                auto epoch_guard =
-                    distributed_backend_->AcquireBucketEpoch(snapshot->epoch);
-                if (!epoch_guard) {
-                    LOG(WARNING) << "Ignoring DFS snapshot from an unavailable "
-                                    "or superseded Master epoch: "
-                                 << epoch_guard.error();
-                } else {
-                    client_->SetDfsBatchTimeoutFixedMs(
-                        snapshot->batch_timeout_fixed_ms);
-                    const uint32_t heartbeat_interval = std::max<uint32_t>(
-                        snapshot->heartbeat_interval_seconds, 1);
-                    const uint32_t previous_interval =
-                        dfs_heartbeat_interval_seconds_.exchange(
-                            heartbeat_interval, std::memory_order_acq_rel);
-                    if (previous_interval != heartbeat_interval) {
-                        LOG(INFO) << "Updated DFS heartbeat interval from "
-                                  << previous_interval << "s to "
-                                  << heartbeat_interval << "s";
-                    }
-                    if (!snapshot->unchanged) {
-                        dfs_snapshot_epoch_ = snapshot->epoch;
-                        dfs_snapshot_version_ = snapshot->version;
-                        auto result =
-                            distributed_backend_->CleanupStaleBucketFds(
-                                snapshot->bucket_ids);
-                        if (!result) {
-                            LOG(WARNING)
-                                << "DFS FD cleanup failed: " << result.error();
-                        } else if (*result > 0) {
-                            LOG(INFO) << "DFS FD cleanup removed " << *result
-                                      << " stale bucket handles";
-                        }
-                    }
-                }
+            } else if (dfs_heartbeat_running_.load()) {
+                // Apply this memory-only setting before asynchronous work:
+                // epoch confirmation and filesystem cleanup may block.
+                UpdateDfsHeartbeatInterval(
+                    snapshot->heartbeat_interval_seconds);
+                SubmitDfsSnapshot(std::move(*snapshot));
             }
         }
-        const uint32_t heartbeat_interval = std::max<uint32_t>(
-            dfs_heartbeat_interval_seconds_.load(std::memory_order_acquire), 1);
-        for (uint32_t elapsed = 0;
-             elapsed < heartbeat_interval &&
-             dfs_heartbeat_running_.load();
-             ++elapsed) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        if (WaitForDfsHeartbeat(std::chrono::steady_clock::now())) return;
     }
 }
 

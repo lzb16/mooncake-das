@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <vector>
 
 #include "pinned_host_buffer.h"
 
@@ -69,14 +68,11 @@ class AcceleratorDevice {
         (void)stream;
         return Copy(dst, src, size, CopyDirection::kHostToDevice);
     }
-    // Submit a set of independent host-to-device copies on one stream. The
-    // default implementation deliberately keeps the old semantics; backends
-    // with a native scatter-copy primitive or a suitable batch kernel can
-    // override it to reduce host submission overhead.
+    // Submit a set of independent host-to-device copies on one stream. Backends
+    // with a native scatter-copy primitive can override it to reduce host
+    // submission overhead.
     virtual bool CopyFromHostBatchAsync(std::span<const HostCopyRange> ranges,
-                                        void* stream,
-                                        bool* used_batch_kernel = nullptr) const {
-        if (used_batch_kernel) *used_batch_kernel = false;
+                                        void* stream) const {
         bool success = true;
         for (const auto& range : ranges) {
             // Keep attempting the remaining ranges. A backend failure for one
@@ -100,21 +96,9 @@ class AcceleratorDevice {
 
     // Allocate host memory with a device-visible mapping when supported. This
     // is separate from ordinary pinned memory because mapped host access is
-    // only needed by the DFS scatter-kernel path.
+    // only needed by callers that copy straight from the host buffer.
     virtual PinnedHostBuffer AllocateMappedPinnedHost(size_t size) const {
         return AllocatePinnedHost(size);
-    }
-
-    // Pay the one-off costs of the mapped-host H2D path up front: stream and
-    // sync-worker creation, the scatter kernel module load and descriptor
-    // arenas. Each carries a GTT or module-load cost that would otherwise land
-    // on the first business batch. `streams` are the streams later used for
-    // H2D; an empty set means "create nothing, only warm the kernel". Returns
-    // false when a backend step failed; callers may continue without warming.
-    virtual bool WarmMappedHostCopyPath(
-        const std::vector<void*>& /*streams*/, void* /*host_buffer*/,
-        void* /*host_device_alias*/, size_t /*buffer_size*/) const {
-        return true;
     }
 };
 

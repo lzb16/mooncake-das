@@ -54,10 +54,6 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar shard_count{"MOONCAKE_DFS_SHARD_COUNT"};
     ScopedEnvVar shard_capacity{"MOONCAKE_DFS_SHARD_CAPACITY"};
     ScopedEnvVar alignment{"MOONCAKE_DFS_ALIGNMENT"};
-    ScopedEnvVar bucket_batch_alignment{
-        "MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT"};
-    ScopedEnvVar posix_write_context{
-        "MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED"};
     ScopedEnvVar single_tenant{"MOONCAKE_DFS_SINGLE_TENANT"};
     ScopedEnvVar eviction_enabled{"MOONCAKE_DFS_EVICTION_ENABLED"};
     ScopedEnvVar eviction_high_watermark{
@@ -80,9 +76,10 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar ready_bucket_count{"MOONCAKE_DFS_READY_BUCKET_COUNT"};
     ScopedEnvVar bucket_create_concurrency{
         "MOONCAKE_DFS_BUCKET_CREATE_CONCURRENCY"};
-    ScopedEnvVar batch_read_threads{"MOONCAKE_DFS_BATCH_READ_THREADS"};
-    ScopedEnvVar batch_read_merge{"MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED"};
+    ScopedEnvVar bucket_allocation_timeout{
+        "MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS"};
     ScopedEnvVar direct_read{"MOONCAKE_DFS_DIRECT_READ_ENABLED"};
+    ScopedEnvVar direct_write{"MOONCAKE_DFS_DIRECT_WRITE_ENABLED"};
     ScopedEnvVar batch_get_timeout{"MOONCAKE_DFS_BATCH_GET_TIMEOUT_MS"};
     ScopedEnvVar batch_timeout_fixed{"MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS"};
     ScopedEnvVar max_inflight_batches{
@@ -99,14 +96,14 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_EQ(config.shard_count, 64);
     EXPECT_EQ(config.shard_capacity, 4ULL * 1024 * 1024 * 1024);
     EXPECT_EQ(config.alignment, 4096);
-    EXPECT_EQ(config.bucket_batch_alignment, 512 * 1024);
-    EXPECT_TRUE(config.posix_write_context_enabled);
     EXPECT_TRUE(config.single_tenant);
     EXPECT_TRUE(config.eviction_enabled);
     EXPECT_DOUBLE_EQ(config.eviction_high_watermark, 0.9);
     EXPECT_DOUBLE_EQ(config.eviction_low_watermark, 0.7);
     EXPECT_EQ(config.deferred_free_duration, std::chrono::seconds(30));
     EXPECT_EQ(config.eviction_check_interval, std::chrono::seconds(5));
+    EXPECT_TRUE(config.direct_read_enabled);
+    EXPECT_TRUE(config.direct_write_enabled);
     EXPECT_TRUE(config.object_storage_config_path.empty());
     EXPECT_FALSE(config.UsesKvcs());
 }
@@ -140,9 +137,9 @@ TEST_F(DistributedStorageConfigTest, ReadsL4SettingsThroughTypedEnvironment) {
     env.bucket_recovery.Set("true");
     env.ready_bucket_count.Set("6");
     env.bucket_create_concurrency.Set("3");
-    env.batch_read_threads.Set("16");
-    env.batch_read_merge.Set("true");
+    env.bucket_allocation_timeout.Set("750");
     env.direct_read.Set("false");
+    env.direct_write.Set("false");
     env.batch_get_timeout.Set("20000");
     env.batch_timeout_fixed.Set("700");
     env.max_inflight_batches.Set("4");
@@ -157,9 +154,11 @@ TEST_F(DistributedStorageConfigTest, ReadsL4SettingsThroughTypedEnvironment) {
     EXPECT_TRUE(config.bucket_recovery_enabled);
     EXPECT_EQ(config.ready_bucket_target, 6);
     EXPECT_EQ(config.bucket_create_concurrency, 3);
-    EXPECT_EQ(config.batch_read_threads, 16);
-    EXPECT_TRUE(config.batch_read_merge_enabled);
+    EXPECT_EQ(config.bucket_allocation_timeout_ms, 750);
+    EXPECT_NE(config.FormatStr().find("bucket_allocation_timeout_ms=750"),
+              std::string::npos);
     EXPECT_FALSE(config.direct_read_enabled);
+    EXPECT_FALSE(config.direct_write_enabled);
     EXPECT_EQ(config.batch_get_timeout_ms, 20000U);
     EXPECT_EQ(config.batch_timeout_fixed_ms, 700U);
     EXPECT_EQ(config.batch_get_max_inflight_batches, 4U);
@@ -173,6 +172,7 @@ TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation)
     env.low_utilization_attempts.Set("0");
     env.bucket_recovery.Set("invalid");
     env.ready_bucket_count.Set("not-an-int");
+    env.bucket_allocation_timeout.Set("not-an-int");
     env.batch_get_timeout.Set("-1");
     env.max_inflight_bytes.Set("18446744073709551616");
     env.force_replica.Set("invalid");
@@ -184,6 +184,8 @@ TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation)
     EXPECT_EQ(config.low_utilization_eviction_attempts_per_tick, 8);
     EXPECT_FALSE(config.bucket_recovery_enabled);
     EXPECT_EQ(config.ready_bucket_target, defaults.ready_bucket_target);
+    EXPECT_EQ(config.bucket_allocation_timeout_ms,
+              defaults.bucket_allocation_timeout_ms);
     EXPECT_EQ(config.batch_get_timeout_ms, defaults.batch_get_timeout_ms);
     EXPECT_EQ(config.batch_get_max_inflight_bytes,
               defaults.batch_get_max_inflight_bytes);

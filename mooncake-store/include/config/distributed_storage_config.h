@@ -9,20 +9,25 @@
 
 namespace mooncake {
 
+// Upper bounds accepted by the runtime tuning endpoint. Startup configuration
+// is only required to be positive; these caps exist because the values feed
+// steady_clock deadline arithmetic (a huge value overflows) and because an
+// unbounded wait budget or maintenance interval is not a useful operating
+// point. The admin handler and the allocator both validate against these, so
+// keep them in one place instead of duplicating literals.
+inline constexpr int64_t kMaxDfsRuntimeBucketAllocationTimeoutMs =
+    10 * 60 * 1000;
+inline constexpr int64_t kMaxDfsRuntimeEvictionIntervalSeconds = 60 * 60;
+
+inline constexpr uint64_t kDefaultDfsAlignment = 4096;
+
 struct DistributedStorageConfig {
     std::string fsdir = "/mnt/3fs/mooncake";
     std::string fs_adapter_type = "hf3fs";
     bool enable_health_check = false;
     int shard_count = 64;
     uint64_t shard_capacity = 4ULL * 1024 * 1024 * 1024;
-    uint64_t alignment = 4096;
-    // BUCKET mode only: align the first allocation of each BatchPutStart
-    // segment to this boundary. The same rule also applies to single-key
-    // PutStart allocations because they use BatchAllocate internally. Zero
-    // preserves the existing per-key allocation behavior. Padding before the
-    // boundary is reserved space, so nonzero values can reduce usable capacity
-    // by up to one boundary per bucket segment.
-    uint64_t bucket_batch_alignment = 512 * 1024;
+    uint64_t alignment = kDefaultDfsAlignment;
     bool single_tenant = true;
     bool eviction_enabled = true;
     double eviction_high_watermark = 0.9;
@@ -55,18 +60,26 @@ struct DistributedStorageConfig {
     int ready_bucket_target = 4;
     // BUCKET mode only: maximum number of concurrent bucket preallocations.
     int bucket_create_concurrency = 2;
-    // BUCKET mode only: number of threads for parallel batch reads across
-    // buckets. Set to 1 to disable parallelism. Must be in
-    // [1, kMaxBatchReadThreads].
-    int batch_read_threads = 128;
-    // When true, BatchRead keeps the legacy flow that groups reads by bucket
-    // and merges contiguous entries. When false (default), every key is read
-    // directly on its own with batch_read_threads concurrency.
-    bool batch_read_merge_enabled = false;
+    // BUCKET mode only: number of background workers for asynchronous bucket
+    // deletion. Zero disables background workers and deletes synchronously.
+    int bucket_delete_concurrency = 8;
+    // BUCKET mode only: number of worker threads for parallel per-key
+    // validation and metadata erasure during DFS bucket eviction. Set to 1
+    // to execute inline on the calling thread.
+    int eviction_concurrency = 8;
+    // Shared wait budget for one BatchAllocate, not a filesystem I/O timeout.
+    // Tune against healthy pool-wait/create latency; must be positive. Direct
+    // synchronous creation (ready_bucket_target == 0) is not interruptible.
+    int bucket_allocation_timeout_ms = 25000;
     // When true (default), BatchRead reads through dedicated direct handles
     // (page-cache-bypassing where the adapter supports it, e.g. O_DIRECT on
     // POSIX). When false, reads go through the regular cached handles.
     bool direct_read_enabled = true;
+    // When true (default), POSIX bucket writes use O_DIRECT handles so a
+    // returned write cannot sit in the page cache that a node restart would
+    // drop. If direct I/O is unsupported, the write fails and the log
+    // instructs the operator to set this to false and restart the client.
+    bool direct_write_enabled = true;
     // Baseline for the size-scaled DFS BatchGet deadline. Zero disables it.
     uint64_t batch_get_timeout_ms = 10000;
     // Fixed budget added after size scaling. Shared with BatchPut through
@@ -82,13 +95,6 @@ struct DistributedStorageConfig {
     bool allocator_type_valid = true;
 
     std::string object_storage_config_path;
-
-    // POSIX adapter only: when enabled, bucket write handles skip per-write
-    // mtime updates while retaining range locks. File size remains maintained
-    // by the storage stack, and the master refreshes bucket mtime at seal time.
-    // Requires a filesystem that implements the write-context ioctl; otherwise
-    // writes keep the previous behavior. Enabled by default for POSIX buckets.
-    bool posix_write_context_enabled = true;
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||

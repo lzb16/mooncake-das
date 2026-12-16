@@ -111,7 +111,8 @@ std::optional<PinnedBufferPool::Buffer> PreparedUnifiedBuffer::Claim(
 
 int PrepareDfsUnifiedBuffer(int32_t device_id, int64_t size_bytes) {
     const auto file_storage_config = FileStorageConfig::FromEnvironment();
-    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
+    const auto distributed_config =
+        DistributedStorageConfig::FromEnvironment();
     const bool distributed_dfs =
         file_storage_config.storage_backend_type ==
             StorageBackendType::kDistributed &&
@@ -128,8 +129,8 @@ int PrepareDfsUnifiedBuffer(int32_t device_id, int64_t size_bytes) {
     if (size_bytes > 0) {
         request = static_cast<size_t>(size_bytes);
     } else {
-        request = static_cast<size_t>(
-            FileStorageConfig::FromEnvironment().unified_buffer_size);
+        if (file_storage_config.unified_buffer_size < 0) return -1;
+        request = static_cast<size_t>(file_storage_config.unified_buffer_size);
     }
     if (request == 0) {
         LOG(INFO) << "prepare_dfs_unified_buffer: unified buffer is disabled "
@@ -137,22 +138,15 @@ int PrepareDfsUnifiedBuffer(int32_t device_id, int64_t size_bytes) {
         return 0;
     }
 
-    // Make the requested card current before allocating: the NUMA policy is
-    // derived from the current device.
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators(true);
-    auto accelerators = runtime_accelerator.Devices();
-    for (auto *accelerator : accelerators) {
-        if (accelerator != nullptr && device_id >= 0) {
-            accelerator->SetContext(device_id);
-        }
-    }
+    // A failed device switch must not cache a mapping under the wrong key.
+    const auto *hip = device::GetAcceleratorRegistry().GetDevice(
+        device::AcceleratorVendor::kHip);
+    if (!hip || !hip->Available(true)) return -1;
     if (device_id < 0) {
-        for (auto *accelerator : accelerators) {
-            if (accelerator == nullptr) continue;
-            device_id = accelerator->CurrentDeviceId();
-            if (device_id >= 0) break;
-        }
+        device_id = hip->CurrentDeviceId();
+    } else {
+        hip->SetContext(device_id);
+        if (hip->CurrentDeviceId() != device_id) return -1;
     }
     return PreparedUnifiedBuffer::Prepare(device_id, request);
 }

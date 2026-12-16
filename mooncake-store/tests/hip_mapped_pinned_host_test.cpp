@@ -28,7 +28,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <mutex>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -39,7 +39,7 @@
 #include "pinned_buffer_pool.h"
 #include "prepared_unified_buffer.h"
 #include "real_client.h"
-#include "runtime_log_config.h"
+#include "ext/ahe_loader.h"
 #include "shared_segment/host_memfd.h"
 
 namespace mooncake {
@@ -60,6 +60,8 @@ const device::AcceleratorDevice* RegisteredHip() {
 // not registered, e.g. because a static link dropped its object file.
 #define GET_HIP_OR_SKIP(var)                                     \
     if (!HaveDcu()) GTEST_SKIP() << "no DCU";                    \
+    if (!ext::AheProvider::Instance().mapped_available())        \
+        GTEST_SKIP() << "no mapped AHE provider";                \
     const device::AcceleratorDevice* var = RegisteredHip();      \
     ASSERT_NE(var, nullptr) << "a DCU is present but no HIP "    \
                                "accelerator is registered"
@@ -99,15 +101,12 @@ int DeviceNumaNode(int device) {
     return node;
 }
 
-// The scatter kernel the HIP device loads, by the same rule.
-std::string KernelPath() {
-    const char* dir = std::getenv("MC_COPY_KERNEL_PATH");
-    if (dir != nullptr && *dir != '\0') {
-        return std::string(dir) + "/mc_copy_kernel.co";
+struct DestroyHandle {
+    void operator()(void* handle) const {
+        ext::AheProvider::Instance().Destroy(handle);
     }
-    return "/usr/local/lib/python3.10/dist-packages/mooncake/"
-           "mc_copy_kernel.co";
-}
+};
+using Handle = std::unique_ptr<void, DestroyHandle>;
 
 // One H2D batch of n ranges out of a mapped buffer. The sources start just
 // before a huge-page boundary and cross it, destinations run in reverse
@@ -131,33 +130,26 @@ void CheckH2dBatch(const device::AcceleratorDevice* hip, size_t n,
               hipSuccess);
     ASSERT_EQ(hipMemset(dev, 0, dev_size), hipSuccess);
     std::vector<char> expected(dev_size, 0);
-    std::vector<device::HostCopyRange> ranges;
+    std::vector<mooncake_ahe_copy_range> ranges;
     for (size_t r = 0; r < n; ++r) {
         const bool odd = r % 5 == 4;
         const size_t size = kSlot / 2 + (odd ? 13 : 0);
         const size_t src = kHostHead + r * kSlot + (odd ? 3 : 0);
         const size_t dst = kDevHead + (n - 1 - r) * kSlot + (odd ? 3 : 0);
-        ranges.push_back({dev + dst, buf.data + src, size,
-                          static_cast<char*>(buf.device_data) + src});
+        ranges.push_back({buf.data + src,
+                          static_cast<char*>(buf.device_data) + src,
+                          reinterpret_cast<uint64_t>(dev + dst), size});
         std::memcpy(expected.data() + dst, host_before.data() + src, size);
     }
 
-    void* stream = nullptr;
-    ASSERT_TRUE(hip->CreateStream(&stream));
-    bool used_kernel = false;
-    ASSERT_TRUE(hip->CopyFromHostBatchAsync(ranges, stream, &used_kernel));
-    ASSERT_TRUE(hip->SynchronizeStream(stream));
-    hip->DestroyStream(stream);
-    std::cout << n << " ranges: used_batch_kernel=" << used_kernel
-              << std::endl;
-    if (!expect_kernel) {
-        EXPECT_FALSE(used_kernel) << "fewer than 32 ranges must use DMA";
-    } else if (std::ifstream(KernelPath()).good()) {
-        EXPECT_TRUE(used_kernel) << "the scatter kernel did not run";
-    } else {
-        std::cout << KernelPath() << " is missing: the batch may use DMA"
-                  << std::endl;
+    auto& ahe = ext::AheProvider::Instance();
+    Handle handle(ahe.Create(hip->CurrentDeviceId(), 1));
+    ASSERT_TRUE(handle);
+    if (expect_kernel) {
+        ASSERT_TRUE(ahe.Warmup(handle.get(), buf.device_data, buf.capacity));
     }
+    ASSERT_TRUE(ahe.Submit(handle.get(), ranges.data(), ranges.size(), 0));
+    ASSERT_TRUE(ahe.Sync(handle.get()));
 
     std::vector<char> got(dev_size);
     ASSERT_EQ(hipMemcpy(got.data(), dev, dev_size, hipMemcpyDeviceToHost),
@@ -214,7 +206,7 @@ TEST(HipMappedPinnedHostTest, ClientPreparationBeforeSetupHasNoFileStorage) {
     EXPECT_EQ(client.prepare_dfs_unified_buffer(hip->CurrentDeviceId(),
                                                 16 * 1024 * 1024),
               0);
-    // A DFS-enabled caller prepares a buffer; take it so this test releases it.
+    // Release any buffer prepared when DFS was enabled.
     auto buffer =
         PreparedUnifiedBuffer::Claim(hip->CurrentDeviceId(), 16 * 1024 * 1024);
 }
@@ -226,67 +218,19 @@ TEST(HipMappedPinnedHostTest, ScatterKernelBatchCarriesExactBytes) {
 
 TEST(HipMappedPinnedHostTest, WarmupLaunchesOnEveryStreamFromLoadThread) {
     GET_HIP_OR_SKIP(hip);
-    ASSERT_TRUE(std::ifstream(KernelPath()).good());
     auto buffer = PinnedBufferPool::AllocatePinned(2 * 1024 * 1024, true);
-    ASSERT_NE(buffer.data, nullptr);
-
-    struct Streams {
-        const device::AcceleratorDevice* device;
-        std::vector<void*> values;
-        ~Streams() {
-            for (void* stream : values) {
-                device->SynchronizeStream(stream);
-                device->DestroyStream(stream);
-            }
-        }
-    } streams{hip, {}};
-    for (int i = 0; i < 4; ++i) {
-        void* stream = nullptr;
-        ASSERT_TRUE(hip->CreateStream(&stream));
-        streams.values.push_back(stream);
-    }
-    struct SubmitLogSink : google::LogSink {
-        bool previous_trace = GetDfsReadTraceEnabled();
-        std::mutex mutex;
-        std::vector<std::string> submissions;
-        SubmitLogSink() {
-            SetDfsReadTraceEnabled(true);
-            google::AddLogSink(this);
-        }
-        ~SubmitLogSink() override {
-            google::RemoveLogSink(this);
-            SetDfsReadTraceEnabled(previous_trace);
-        }
-        void send(google::LogSeverity, const char*, const char*, int,
-                  const struct tm*, const char* message,
-                  size_t length) override {
-            std::string text(message, length);
-            if (text.find("DFS H2D batch submit:") == std::string::npos) return;
-            std::lock_guard<std::mutex> lock(mutex);
-            submissions.push_back(std::move(text));
-        }
-    } sink;
-    bool warmed = false;
+    ASSERT_NE(buffer.device_data, nullptr);
+    auto& ahe = ext::AheProvider::Instance();
+    Handle handle(ahe.Create(hip->CurrentDeviceId(), 4));
+    ASSERT_TRUE(handle);
+    auto* alias = buffer.device_data;
+    EXPECT_FALSE(ahe.Warmup(handle.get(), nullptr, buffer.capacity));
+    EXPECT_FALSE(ahe.Warmup(handle.get(), alias, 0));
+    ASSERT_TRUE(ahe.Warmup(handle.get(), alias, buffer.capacity));
     std::thread worker([&] {
-        hip->SetContext(0);
-        warmed = hip->WarmMappedHostCopyPath(
-            streams.values, buffer.data, buffer.device_data, buffer.capacity);
+        EXPECT_TRUE(ahe.Warmup(handle.get(), alias, buffer.capacity));
     });
     worker.join();
-    EXPECT_TRUE(warmed);
-    ASSERT_EQ(sink.submissions.size(), streams.values.size());
-    for (void* stream : streams.values) {
-        std::ostringstream expected;
-        expected << " stream=" << stream << " ";
-        EXPECT_EQ(std::count_if(
-                      sink.submissions.begin(), sink.submissions.end(),
-                      [&](const auto& text) {
-                          return text.find(expected.str()) !=
-                                     std::string::npos &&
-                                 text.find("hip_status=0") != std::string::npos;
-                      }),
-                  1);
-    }
 }
 
 TEST(HipMappedPinnedHostTest, DmaBatchCarriesExactBytes) {

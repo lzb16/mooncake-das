@@ -19,9 +19,7 @@ namespace mooncake {
 //   PreparedUnifiedBuffer::Prepare() allocates and registers, keeping the
 //                                   buffer in a process-wide table keyed by
 //                                   device id.
-//   PreparedUnifiedBuffer::Claim()   hands ownership to FileStorage, which owns
-//                                   it through its pinned_restore_arena_ from
-//                                   then on.
+//   PreparedUnifiedBuffer::Claim()   transfers ownership to FileStorage.
 // A buffer that is never claimed is freed when the process exits.
 class PreparedUnifiedBuffer {
    public:
@@ -39,9 +37,8 @@ class PreparedUnifiedBuffer {
 };
 
 // Process-level entry point for callers that run before any Mooncake client
-// exists (the model loader does). Prepares the buffer for `device_id` and,
-// best effort, loads the H2D scatter kernel so the first business batch does
-// not pay for it. size_bytes <= 0 reads MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES.
+// exists. Setup claims the buffer and warms the client's AHE streams.
+// size_bytes <= 0 reads MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES.
 // Returns 0 on success, -1 on failure.
 int PrepareDfsUnifiedBuffer(int32_t device_id, int64_t size_bytes);
 

@@ -33,6 +33,15 @@ def _run_python(
 
 
 _CPP_PUBLIC_NAMES = {
+    "check_dfs_mount",
+    "DfsOptions",
+    "ClientOptions",
+    "TransferEngineOptions",
+    "get_dfs_read_trace",
+    "set_dfs_read_trace",
+    "DistributedStorageConfig",
+    "DfsAllocatorType",
+    "StorageBackendType",
     "RangedReadSnapshot",
     "ReadKeyMapping",
     "ReadComponent",
@@ -124,7 +133,9 @@ assert "_serialize_tensor" not in store.__all__
     )
 
 
-@pytest.mark.parametrize("backend", [None, "cpp"], ids=["default", "explicit-cpp"])
+@pytest.mark.parametrize(
+    "backend", [None, "cpp"], ids=["default", "explicit-cpp"]
+)
 def test_cpp_exports_dfs_buffer_preparation(
     tmp_path: Path, backend: str | None
 ) -> None:
@@ -135,7 +146,9 @@ import sys
 import types
 
 native = types.ModuleType("mooncake._store")
-native.prepare_dfs_unified_buffer = lambda device_id, size_bytes=0: (device_id, size_bytes)
+native.prepare_dfs_unified_buffer = lambda device_id, size_bytes=0: (
+    device_id, size_bytes
+)
 sys.modules[native.__name__] = native
 
 from mooncake.store import prepare_dfs_unified_buffer
@@ -309,4 +322,27 @@ assert "mooncake._store" not in sys.modules
 assert "mooncake._store_rs" not in sys.modules
 """,
         backend="rs",
+    )
+
+
+def test_cpp_exports_mount_check_without_a_store_instance(tmp_path: Path) -> None:
+    _run_python(
+        tmp_path,
+        """
+import importlib
+import sys
+import types
+
+native = types.ModuleType("mooncake._store")
+def check(root):
+    assert root == "/dfs/path"
+    return ("PRESENT", "native result")
+native.check_dfs_mount = check
+sys.modules[native.__name__] = native
+store = importlib.import_module("mooncake.store")
+assert "check_dfs_mount" in store.__all__
+assert store.check_dfs_mount is check
+assert store.check_dfs_mount("/dfs/path") == ("PRESENT", "native result")
+""",
+        backend="cpp",
     )
