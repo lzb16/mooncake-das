@@ -10132,6 +10132,73 @@ TEST_F(MasterServiceTest, DfsBucketEvictionCountsEmptyTombstonedBucket) {
     std::filesystem::remove_all(root, ec);
 }
 
+TEST_F(MasterServiceTest, PreservedRootCanInvalidateMissingBucket) {
+    for (const char* enabled : {"false", "true"}) {
+        SCOPED_TRACE(enabled);
+        const auto root = MakeDfsTestRoot("preserved_missing");
+        const auto old = root + "_old";
+        ScopedBucketDfsEnv env(root, "1048576", "8");
+        ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", enabled);
+        ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+        {
+            MasterService service;
+            MasterServiceTestPeer::StopEviction(service);
+            const auto context = PrepareSimpleSegment(service);
+            const auto tenant = TenantId::Default();
+            const auto epoch = service.GetDfsMasterEpoch();
+            auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
+            const auto before = allocator.GetUsedBytes();
+            ReplicateConfig config;
+            config.dfs_replica_num = 1;
+            config.replica_num = 1;
+            auto mixed = service.PutStart(context.client_id, "mixed", tenant,
+                                          4096, config);
+            ASSERT_TRUE(mixed);
+            ASSERT_NE(FindDfsDescriptor(*mixed), nullptr);
+            const auto desc = FindDfsDescriptor(*mixed)->get_dfs_descriptor();
+            ASSERT_TRUE(service.PutEnd(context.client_id, "mixed", tenant,
+                                       ReplicaType::ALL));
+            config.replica_num = 0;
+            auto only = service.PutStart(context.client_id, "only", tenant,
+                                         4096, config);
+            ASSERT_TRUE(only);
+            ASSERT_NE(FindDfsDescriptor(*only), nullptr);
+            ASSERT_EQ(FindDfsDescriptor(*only)->get_dfs_descriptor().shard_idx,
+                      desc.shard_idx);
+            ASSERT_TRUE(service.PutEnd(context.client_id, "only", tenant,
+                                       ReplicaType::DFS));
+
+            std::filesystem::rename(root, old);
+            std::filesystem::copy(old, root,
+                                  std::filesystem::copy_options::recursive);
+            MasterServiceTestPeer::ReconcileDfsRootFiles(service);
+            ASSERT_NE(service.GetDfsMasterEpoch(), UUID{});
+            ASSERT_NE(service.GetDfsMasterEpoch(), epoch);
+            ASSERT_EQ(&allocator, &MasterServiceTestPeer::BucketAllocator(service));
+            ASSERT_TRUE(service.ExistKey("only", tenant).value_or(false));
+            ASSERT_TRUE(std::filesystem::remove(BucketPath(root, desc)));
+            const auto report = service.BatchInvalidateDfsBuckets(
+                context.client_id, {{desc.shard_idx}}, tenant);
+            ASSERT_EQ(report.size(), 1u);
+            ASSERT_TRUE(report.front());
+            service.ProcessInvalidatedDfsBucketsForTesting();
+            EXPECT_FALSE(service.GetReplicaList("only", tenant));
+            EXPECT_FALSE(service.ExistKey("only", tenant).value_or(true));
+            const auto batch = service.BatchGetReplicaList(
+                {"only", "mixed"}, tenant);
+            ASSERT_EQ(batch.size(), 2u);
+            EXPECT_FALSE(batch[0]);
+            ASSERT_TRUE(batch[1]);
+            ASSERT_EQ(batch[1]->replicas.size(), 1u);
+            EXPECT_TRUE(batch[1]->replicas.front().is_memory_replica());
+            EXPECT_EQ(allocator.GetUsedBytes(), before);
+            EXPECT_TRUE(std::filesystem::exists(BucketPath(old, desc)));
+        }
+        std::filesystem::remove_all(root);
+        std::filesystem::remove_all(old);
+    }
+}
+
 TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
     const auto root = MakeDfsTestRoot("missing_protected_bucket");
     ScopedBucketDfsEnv env(root, "1048576", "4");
@@ -10153,6 +10220,17 @@ TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
                                    TenantId::Default(), ReplicaType::ALL));
 
         auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
+        ReplicateConfig dfs_only = config;
+        dfs_only.replica_num = 0;
+        const auto tenant = TenantId::Default();
+        const auto original = service.PutStart(context.client_id, "withdrawn",
+                                               tenant, 4096, dfs_only);
+        ASSERT_TRUE(original);
+        ASSERT_NE(FindDfsDescriptor(*original), nullptr);
+        ASSERT_EQ(FindDfsDescriptor(*original)->get_dfs_descriptor().shard_idx,
+                  descriptor.shard_idx);
+        ASSERT_TRUE(service.PutEnd(context.client_id, "withdrawn", tenant,
+                                   ReplicaType::DFS));
         const auto pending = allocator.Allocate("skipped", 4096);
         ASSERT_TRUE(pending);
         ASSERT_EQ(pending->shard_idx, descriptor.shard_idx);
@@ -10176,6 +10254,56 @@ TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
         EXPECT_TRUE(replicas->replicas.front().is_memory_replica());
         EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
         EXPECT_TRUE(allocator.HasBucket(descriptor.shard_idx));
+        const auto check_rewrites = [&] {
+            ASSERT_FALSE(service.ExistKey("withdrawn", tenant).value_or(true));
+            for (const auto& policy : {dfs_only, config}) {
+                const auto single = service.PutStart(
+                    context.client_id, "withdrawn", tenant, 4096, policy);
+                ASSERT_FALSE(single);
+                EXPECT_EQ(single.error(), ErrorCode::REPLICA_IS_NOT_READY);
+                const auto batch = service.BatchPutStart(
+                    context.client_id, {"withdrawn"}, tenant, {4096}, policy);
+                ASSERT_EQ(batch.size(), 1u);
+                ASSERT_FALSE(batch.front());
+                EXPECT_EQ(batch.front().error(), ErrorCode::REPLICA_IS_NOT_READY);
+            }
+            EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
+        };
+        check_rewrites();
+        // Force both the tombstone write and retirement commit to fail.
+        auto meta = std::filesystem::path(BucketPath(root, descriptor));
+        meta.replace_extension(".meta");
+        const auto manifest_tmp = std::filesystem::path(root) /
+                                  ".mooncake_dfs_retired_buckets.tmp";
+        ASSERT_TRUE(std::filesystem::create_directory(meta));
+        ASSERT_TRUE(std::filesystem::create_directory(manifest_tmp));
+        for (int i = 0; i < 3; ++i) allocator.FlushDirtyMetadata();
+        check_rewrites();
+        // A returned file does not republish the withdrawn object.
+        std::ofstream(BucketPath(root, descriptor)).close();
+        const auto retry = [&] {
+            ASSERT_TRUE(MasterServiceTestPeer::HasPendingDfsInvalidation(
+                service, descriptor.shard_idx));
+            MasterServiceTestPeer::ExpireDfsInvalidationRetry(
+                service, descriptor.shard_idx);
+            service.ProcessInvalidatedDfsBucketsForTesting();
+        };
+        retry();
+        check_rewrites();
+        const auto existing = service.PutStart(context.client_id, "published",
+                                               tenant, 4096, config);
+        ASSERT_FALSE(existing);
+        EXPECT_EQ(existing.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+        ASSERT_TRUE(std::filesystem::remove(meta));
+        ASSERT_TRUE(std::filesystem::remove(manifest_tmp));
+        ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);
+        retry();
+        EXPECT_FALSE(allocator.GetBucketIdForKey("withdrawn"));
+        ASSERT_TRUE(service.PutStart(context.client_id, "withdrawn", tenant,
+                                     4096, dfs_only));
+        ASSERT_TRUE(service.PutEnd(context.client_id, "withdrawn", tenant,
+                                   ReplicaType::DFS));
+        EXPECT_TRUE(service.ExistKey("withdrawn", tenant).value_or(false));
     }
     std::filesystem::remove_all(root);
 }

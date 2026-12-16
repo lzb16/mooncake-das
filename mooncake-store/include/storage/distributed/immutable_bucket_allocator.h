@@ -478,6 +478,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     tl::expected<bool, ErrorCode> IsBucketDataFilePresent(
         int64_t bucket_id, bool verify_recovery_root = false) const;
 
+    // Called with DFS access gated, before publishing the replacement epoch.
+    bool RebindRecoveryRoot(uint64_t device, uint64_t inode);
+    bool MissingReplicasUnpublished(int64_t bucket_id) const;
+
     class EvictedBucket {
        public:
         EvictedBucket() = default;
@@ -769,7 +773,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // disabled-recovery scan. Their ids are all below `next_bucket_id_`, so no
     // bucket this process creates reuses a name in the list. Joined by
     // StopBucketWorkers() before the fs adapter shuts down.
-    void LegacyCleanupWorker(std::vector<int64_t> bucket_ids);
+    void LegacyCleanupWorker(std::vector<int64_t> bucket_ids, uint64_t device,
+                             uint64_t inode);
     std::vector<int64_t> DetachReadyBucketsLocked();
     void UpdateBucketPoolMetricsLocked() const;
 
@@ -900,6 +905,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
     bool retirement_manifest_read_failed_ = false;
+    // After initialization, access under metadata_io_root_mutex_.
+    bool MatchesRecoveryRoot() const;
     uint64_t recovery_root_device_ = 0;
     uint64_t recovery_root_inode_ = 0;
     size_t bucket_recovery_read_threads_ = 0;
@@ -907,7 +914,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Level 1: Serializes `.meta` writes and eviction deletion per bucket stripe
     // while allowing retirement to take an exclusive root barrier.
     static constexpr size_t kMetadataIoStripeCount = 64;
-    std::shared_mutex metadata_io_root_mutex_;
+    mutable std::shared_mutex metadata_io_root_mutex_;
     std::array<std::mutex, kMetadataIoStripeCount> metadata_io_stripes_;
     const std::weak_ptr<BackgroundWorker> metadata_flush_worker_;
     std::atomic<bool> metadata_flush_all_requested_{false};

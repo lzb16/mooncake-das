@@ -5756,6 +5756,14 @@ auto MasterService::AllocateReplicas(const std::string& key,
         } else {
             auto alloc = dfs_allocator_->Allocate(key, value_length);
             if (!alloc) {
+                // PutStart already checked the object under its key lock.
+                // A bucket index alone (e.g. after metadata-only invalidation)
+                // is not an idempotent success. Batch collisions also retry
+                // through PutStart. Leave real object duplicates unchanged.
+                if (bucket_allocator_ &&
+                    alloc.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                    return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+                }
                 // NO_AVAILABLE_HANDLE is a capacity failure that can repeat
                 // for every PutStart and is returned to the caller, so log it
                 // like memory exhaustion above.

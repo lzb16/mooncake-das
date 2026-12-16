@@ -1318,14 +1318,18 @@ void ImmutableBucketAllocator::WaitForPendingAsyncDeletes() {
 }
 
 void ImmutableBucketAllocator::LegacyCleanupWorker(
-    std::vector<int64_t> bucket_ids) {
-    // Deleting these files needs no allocator lock: every id is below
-    // next_bucket_id_, so no bucket this process creates or evicts reuses a
-    // name in this list, and DeleteBucketFiles() touches only the fs adapter.
+    std::vector<int64_t> bucket_ids, uint64_t device, uint64_t inode) {
+    // The sweep belongs to the directory scanned at startup, not a later
+    // replacement that happens to reuse the same path.
     // DeleteBucketFiles() tolerates an already-absent `.meta` or `.data`, so an
     // id that was recorded from only one of the two files - or whose file was
     // removed before the sweep reached it - is not a failure.
     for (const int64_t bucket_id : bucket_ids) {
+        std::shared_lock root_lock(metadata_io_root_mutex_);
+        if (device != recovery_root_device_ || inode != recovery_root_inode_ ||
+            !MatchesRecoveryRoot()) {
+            return;
+        }
         if (!ReclaimRecoveryBucket(bucket_id, /*legacy=*/true)) {
             QueueRecoveryCleanup(bucket_id, /*legacy=*/true);
         }
@@ -3501,7 +3505,7 @@ void ImmutableBucketAllocator::RetryRecoveryCleanup() {
     }
     for (size_t i = 0; i < pending; ++i) {
         std::shared_lock root_lock(metadata_io_root_mutex_, std::try_to_lock);
-        if (!root_lock || !IsInitialized()) return;
+        if (!root_lock || !IsInitialized() || !MatchesRecoveryRoot()) return;
         RecoveryCleanupItem item;
         {
             std::lock_guard lock(recovery_cleanup_mutex_);
@@ -3544,6 +3548,77 @@ bool ImmutableBucketAllocator::IsBucketEvicting(int64_t bucket_id) const {
     return bucket && bucket->evicting.load(std::memory_order_acquire);
 }
 
+bool ImmutableBucketAllocator::MatchesRecoveryRoot() const {
+    struct stat root{};
+    return ::stat(fsdir_.c_str(), &root) == 0 && S_ISDIR(root.st_mode) &&
+           static_cast<uint64_t>(root.st_dev) == recovery_root_device_ &&
+           static_cast<uint64_t>(root.st_ino) == recovery_root_inode_;
+}
+
+bool ImmutableBucketAllocator::RebindRecoveryRoot(uint64_t device,
+                                                  uint64_t inode) {
+    std::unique_lock root_lock(metadata_io_root_mutex_);
+    struct stat current{};
+    if (!IsInitialized() || ::stat(fsdir_.c_str(), &current) != 0 ||
+        !S_ISDIR(current.st_mode) ||
+        static_cast<uint64_t>(current.st_dev) != device ||
+        static_cast<uint64_t>(current.st_ino) != inode) {
+        return false;
+    }
+    if (device != recovery_root_device_ || inode != recovery_root_inode_) {
+        // Old cleanup requests identify files by name only. Rebuild pending
+        // retirement accounting from this root, never replay an unrelated
+        // orphan/legacy deletion against a replacement directory.
+        std::unordered_set<int64_t> pending;
+        std::deque<RecoveryCleanupItem> cleanup;
+        if (pending_retired_bucket_count_.load(std::memory_order_acquire)) {
+            std::unordered_set<int64_t> previous;
+            {
+                std::lock_guard lock(pool_mutex_);
+                previous = pending_retired_bucket_ids_;
+            }
+            auto files = ScanRecoveryFiles();
+            if (!files || files->root_device != device ||
+                files->root_inode != inode) {
+                return false;
+            }
+            const auto collect = [&](int64_t id) {
+                if (files->retired_ids.contains(id) && previous.contains(id) &&
+                    pending.insert(id).second) {
+                    cleanup.push_back({id, false});
+                }
+            };
+            for (auto id : files->meta_ids) collect(id);
+            for (auto id : files->data_ids) collect(id);
+            if (::stat(fsdir_.c_str(), &current) != 0 ||
+                static_cast<uint64_t>(current.st_dev) != device ||
+                static_cast<uint64_t>(current.st_ino) != inode) {
+                return false;
+            }
+        }
+        std::lock_guard pool_lock(pool_mutex_);
+        std::lock_guard cleanup_lock(recovery_cleanup_mutex_);
+        pending_retired_bucket_ids_.swap(pending);
+        pending_retired_bucket_count_.store(pending_retired_bucket_ids_.size(),
+                                            std::memory_order_release);
+        recovery_cleanup_queue_.swap(cleanup);
+        recovery_cleanup_retry_at_ = {};
+        legacy_retirement_cleanup_.reset();
+        UpdateBucketPoolMetricsLocked();
+        recovery_root_device_ = device;
+        recovery_root_inode_ = inode;
+    }
+    return true;
+}
+
+bool ImmutableBucketAllocator::MissingReplicasUnpublished(
+    int64_t bucket_id) const {
+    const auto bucket = FindBucket(bucket_id);
+    if (!bucket) return false;
+    std::shared_lock lock(bucket->mutex);
+    return bucket->missing_replicas_unpublished;
+}
+
 tl::expected<bool, ErrorCode> ImmutableBucketAllocator::IsBucketDataFilePresent(
     int64_t bucket_id, bool verify_recovery_root) const {
     if (bucket_id < 0) {
@@ -3560,13 +3635,10 @@ tl::expected<bool, ErrorCode> ImmutableBucketAllocator::IsBucketDataFilePresent(
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
     auto present = fs_adapter_->FileExists(BucketDataPath(bucket_id));
-    if (verify_recovery_root && present && !*present) {
-        struct stat root{};
-        if (::stat(fsdir_.c_str(), &root) != 0 ||
-            static_cast<uint64_t>(root.st_dev) != recovery_root_device_ ||
-            static_cast<uint64_t>(root.st_ino) != recovery_root_inode_) {
-            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-        }
+    if (verify_recovery_root && present &&
+        (!*present || MissingReplicasUnpublished(bucket_id)) &&
+        !MatchesRecoveryRoot()) {
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     return present;
 }
@@ -4766,11 +4838,13 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             // `sweep` is passed by value so the catch block below can still
             // reclaim the files if the worker thread cannot be started.
             legacy_cleanup_worker_ = std::thread(
-                &ImmutableBucketAllocator::LegacyCleanupWorker, this, sweep);
+                &ImmutableBucketAllocator::LegacyCleanupWorker, this, sweep,
+                files.root_device, files.root_inode);
         } catch (const std::system_error& e) {
             LOG(WARNING) << "Failed to start DFS legacy bucket cleanup worker: "
                          << e.what() << ", deleting synchronously";
-            LegacyCleanupWorker(std::move(sweep));
+            LegacyCleanupWorker(std::move(sweep), files.root_device,
+                                files.root_inode);
         }
         return {};
     }

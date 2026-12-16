@@ -540,7 +540,11 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         }
         return false;
     }
-    if (!ValidateDfsRootFilesystem(root)) return false;
+    struct stat inspected_root{};
+    if (::stat(root.c_str(), &inspected_root) != 0 ||
+        !S_ISDIR(inspected_root.st_mode) || !ValidateDfsRootFilesystem(root)) {
+        return false;
+    }
 
     // Everything through allocator construction and guard publication is
     // deliberately outside master_state_mutex_. DFS publication is gated by
@@ -719,6 +723,17 @@ bool MasterService::RecoverDfsRootAfterReplacement(
     const UUID* new_epoch = &pending_epoch.front();
     if (dfs_root_recovery_before_commit_hook_) {
         dfs_root_recovery_before_commit_hook_();
+    }
+
+    // A copied root can retain the bucket generation but change device/inode.
+    // Recheck after the last hook, outside the global metadata barrier.
+    if (!replacement_allocator && current_allocator &&
+        current_allocator->IsInitialized() &&
+        !current_allocator->RebindRecoveryRoot(inspected_root.st_dev,
+                                               inspected_root.st_ino)) {
+        // InitializeDfsRootGuard cleared this flag; retry before enabling DFS.
+        dfs_root_recovery_needed_.store(true, std::memory_order_release);
+        return false;
     }
 
     size_t removed_replicas = 0;
@@ -1373,10 +1388,15 @@ void MasterService::ProcessInvalidatedDfsBuckets() {
                 task.retired ? tl::expected<bool, ErrorCode>(false)
                              : allocator->IsBucketDataFilePresent(
                                    bucket_id, /*verify_recovery_root=*/true);
-            finished = file_present &&
-                       (*file_present || RunBucketDfsEvictionInternal(
-                                             false, bucket_id, -1.0, -1, -1,
-                                             allocator, task.retired));
+            // A returned file cannot restore descriptors already withdrawn.
+            // Finish logical eviction once outstanding discards are durable.
+            if (file_present) {
+                finished = (*file_present &&
+                            !allocator->MissingReplicasUnpublished(bucket_id)) ||
+                           RunBucketDfsEvictionInternal(
+                               false, bucket_id, -1.0, -1, -1, allocator,
+                               task.retired || *file_present);
+            }
         }
         if (finished) {
             std::lock_guard lock(invalidated_dfs_buckets_mutex_);
