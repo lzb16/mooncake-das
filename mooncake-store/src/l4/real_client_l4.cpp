@@ -73,6 +73,8 @@
 
 #include "l4/dfs_h2d_stream_pool.h"
 #include "l4/real_client_read_internal.h"
+#include "l4/storage/dfs_backend_l4_extension.h"
+#include "storage/distributed/distributed_storage_backend.h"
 
 namespace mooncake {
 
@@ -220,11 +222,13 @@ using l4::AlignUp;
 using l4::CompatibleSessionCacheRefresh;
 using l4::DetachPrefetchedSessionBuffer;
 using l4::DirectSourceForReplica;
+using l4::DfsH2dStreamPool;
 using l4::FilterQueryResult;
 using l4::NextDfsReadTraceId;
+using l4::RealClientL4Extension;
 using l4::SameGetSessionSnapshot;
 
-class RealClient::DfsAsyncScatterContext {
+class RealClientL4Extension::DfsAsyncScatterContext {
    private:
     struct Target {
         const device::AcceleratorDevice *device = nullptr;
@@ -583,7 +587,7 @@ class RealClient::DfsAsyncScatterContext {
 
 
 void RealClient::SetDfsReadChunkSize(size_t chunk_size) {
-    dfs_read_chunk_size_ = chunk_size;
+    l4_ext_->SetDfsReadChunkSize(chunk_size);
 }
 
 std::vector<int> RealClient::probe_dfs_health() {
@@ -639,9 +643,6 @@ int RealClient::set_service_endpoint(const std::string& endpoint) {
 
 std::vector<int> RealClient::batch_get_session_refresh(
     const std::vector<std::string> &keys, ReadSourcePolicy policy) {
-    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionRefresh()) {
-        return l4_ext_->BatchGetSessionRefresh(keys, policy);
-    }
     return batch_get_session_refresh_internal(keys, policy);
 }
 
@@ -687,9 +688,8 @@ std::vector<int> RealClient::batch_get_session_refresh_internal(
                 // Do not leave an orphaned pinned object if the session was
                 // already retired by a concurrent expiry/end path.
                 if (prefetch_cache_enabled) {
-                    DetachPrefetchedSessionBuffer(
-                        get_session_prefetch_cache_, keys[i],
-                        detached_prefetch_buffers);
+                    l4_ext_->DetachSessionPrefetchBuffers(
+                        {keys[i]}, detached_prefetch_buffers);
                 }
                 continue;
             }
@@ -749,29 +749,20 @@ std::vector<int> RealClient::batch_get_session_refresh_internal(
                 refresh_error = ErrorCode::SESSION_REFRESH_COMMIT_LEASE_EXPIRED;
             }
 
-            if (prefetch_cache_enabled) {
-                auto cache_it = get_session_prefetch_cache_.find(entry.key);
-                if (refresh_error == ErrorCode::OK &&
-                    cache_it != get_session_prefetch_cache_.end()) {
-                    const auto &cached = cache_it->second;
-                    if (!cached.buffer_handle || !cached.buffer_handle->ptr() ||
-                        cached.total_size > cached.buffer_handle->size() ||
-                        !CompatibleSessionCacheRefresh(current->second,
-                                                       *refreshed_session)) {
-                        // Prefetched host bytes belong to the old exact replica
-                        // generation. Fail closed instead of pairing them with a
-                        // new replica or an unverifiable descriptor.
-                        refresh_error = ErrorCode::INVALID_REPLICA;
-                    }
-                }
+            if (prefetch_cache_enabled && refresh_error == ErrorCode::OK &&
+                !l4_ext_->PrefetchedSessionBufferCompatible(
+                    entry.key, current->second, *refreshed_session)) {
+                // Prefetched host bytes belong to the old exact replica
+                // generation. Fail closed instead of pairing them with a
+                // new replica or an unverifiable descriptor.
+                refresh_error = ErrorCode::INVALID_REPLICA;
             }
 
             if (refresh_error != ErrorCode::OK) {
                 get_sessions_.erase(current);
                 if (prefetch_cache_enabled) {
-                    DetachPrefetchedSessionBuffer(
-                        get_session_prefetch_cache_, entry.key,
-                        detached_prefetch_buffers);
+                    l4_ext_->DetachSessionPrefetchBuffers(
+                        {entry.key}, detached_prefetch_buffers);
                 }
                 get_session_access_records_.erase(entry.key);
                 results[entry.result_index] =
@@ -800,22 +791,11 @@ std::vector<int> RealClient::batch_get_session_refresh_internal(
 }
 
 bool RealClient::dfs_prefetch_arena_available() const {
-    return prefetch_arena_available_.load(std::memory_order_acquire);
+    return l4_ext_->PrefetchArenaAvailable();
 }
 
 bool RealClient::disable_dfs_prefetch() {
-    std::unique_lock<std::shared_mutex> dfs_read_lock(
-        dfs_read_lifecycle_mutex_);
-    {
-        std::lock_guard<std::mutex> session_lock(session_mutex_);
-        if (!get_sessions_.empty() || !get_session_access_records_.empty() ||
-            !get_session_prefetch_cache_.empty() || !put_sessions_.empty()) {
-            return false;
-        }
-    }
-
-    prefetch_arena_available_.store(false, std::memory_order_release);
-    return true;
+    return l4_ext_->DisablePrefetch();
 }
 
 std::string RealClient::dfs_prefetch_arena_status() const {
@@ -828,21 +808,21 @@ std::string RealClient::dfs_prefetch_arena_status() const {
     if (file_storage_->UnifiedPrefetchLimitBytes() == 0) {
         return "disabled: prefetch limit is zero after read/write protection";
     }
-    return prefetch_arena_available_.load(std::memory_order_acquire)
-               ? "ready"
-               : "disabled";
+    return l4_ext_->PrefetchArenaAvailable() ? "ready" : "disabled";
 }
 
-std::shared_ptr<BufferHandle> RealClient::AllocatePrefetchArenaRegion(
-    size_t size, size_t alignment) {
-    if (!dfs_prefetch_arena_available() || !file_storage_) return nullptr;
-    auto allocation = file_storage_->AllocatePinnedPrefetchBuffer(size, alignment);
+std::shared_ptr<BufferHandle>
+RealClientL4Extension::AllocatePrefetchArenaRegion(size_t size,
+                                                   size_t alignment) {
+    if (!PrefetchArenaAvailable() || !client_->file_storage_) return nullptr;
+    auto allocation =
+        client_->file_storage_->AllocatePinnedPrefetchBuffer(size, alignment);
     if (!allocation) {
         // AllocatePinnedPrefetchBuffer already logged the failure with the full
         // unified-buffer state; only the metric is owed here. Logging again
         // would double every prefetch failure under load.
-        if (client_) {
-            client_->ObserveUnifiedDfsBufferAllocationFailure(
+        if (client_->client_) {
+            client_->client_->ObserveUnifiedDfsBufferAllocationFailure(
                 DfsBufferUsageKind::kPrefetch);
         }
         return nullptr;
@@ -852,22 +832,16 @@ std::shared_ptr<BufferHandle> RealClient::AllocatePrefetchArenaRegion(
 
 std::vector<int> RealClient::batch_get_session_prefetch(
     const std::vector<std::string> &keys) {
-    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionPrefetch()) {
-        return l4_ext_->BatchGetSessionPrefetch(keys);
-    }
-    return PrefetchSessionKeys<false>(keys, nullptr);
+    return l4_ext_->PrefetchSessionKeys<false>(keys, nullptr);
 }
 
 std::vector<std::vector<int>> RealClient::batch_get_session_prefetch_batch(
     const std::vector<std::vector<std::string>> &requests) {
-    if (l4_ext_ && l4_ext_->ShouldHandleBatchGetSessionPrefetchBatch()) {
-        return l4_ext_->BatchGetSessionPrefetchBatch(requests);
-    }
-    return BatchGetSessionPrefetchBatchInternal(requests);
+    return l4_ext_->BatchGetSessionPrefetchBatchInternal(requests);
 }
 
 std::vector<std::vector<int>>
-RealClient::BatchGetSessionPrefetchBatchInternal(
+RealClientL4Extension::BatchGetSessionPrefetchBatchInternal(
     const std::vector<std::vector<std::string>> &requests) {
     std::vector<std::string> keys;
     std::vector<size_t> request_ids;
@@ -887,12 +861,12 @@ RealClient::BatchGetSessionPrefetchBatchInternal(
 }
 
 template <bool Grouped>
-std::vector<int> RealClient::PrefetchSessionKeys(
+std::vector<int> RealClientL4Extension::PrefetchSessionKeys(
     const std::vector<std::string> &keys,
     const std::vector<size_t> *request_ids) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!client_) {
+    if (!client_->client_) {
         LOG(ERROR) << "Client is not initialized";
         return results;
     }
@@ -908,7 +882,7 @@ std::vector<int> RealClient::PrefetchSessionKeys(
     first_index_by_key.reserve(keys.size());
 
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(client_->session_mutex_);
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto [first_it, inserted] =
                 first_index_by_key.emplace(keys[i], i);
@@ -919,12 +893,12 @@ std::vector<int> RealClient::PrefetchSessionKeys(
 
             if constexpr (Grouped) duplicate_of[i] = i;
 
-            auto session_it = get_sessions_.find(keys[i]);
-            if (session_it == get_sessions_.end()) continue;
+            auto session_it = client_->get_sessions_.find(keys[i]);
+            if (session_it == client_->get_sessions_.end()) continue;
             if (session_it->second.IsLeaseExpired(now)) {
                 results[i] = static_cast<int>(
                     toInt(ErrorCode::SESSION_PREFETCH_LEASE_EXPIRED));
-                get_sessions_.erase(session_it);
+                client_->get_sessions_.erase(session_it);
                 DetachPrefetchedSessionBuffer(
                     get_session_prefetch_cache_, keys[i],
                     detached_prefetch_buffers);
@@ -966,7 +940,7 @@ std::vector<int> RealClient::PrefetchSessionKeys(
             dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
         if constexpr (Grouped) {
             std::shared_lock lock(dfs_read_lifecycle_mutex_);
-            if (closed_.load(std::memory_order_acquire) ||
+            if (client_->closed_.load(std::memory_order_acquire) ||
                 dfs_read_shutting_down_ || !dfs_h2d_stream_pool_) {
                 for (const auto *entry : dfs_entries) {
                     results[entry->original_idx] =
@@ -978,8 +952,7 @@ std::vector<int> RealClient::PrefetchSessionKeys(
                     request_ids, &duplicate_of);
             }
         } else {
-            process_session_disk_dfs_reads(dfs_entries, results, trace_id,
-                                           /*prefetch_only=*/true);
+            ProcessSessionDiskDfsReads(dfs_entries, results);
         }
     }
 
@@ -987,13 +960,13 @@ std::vector<int> RealClient::PrefetchSessionKeys(
     // the DFS read is in progress. Never report READY unless the session
     // still owns a complete object view when this method returns.
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(client_->session_mutex_);
         for (const auto &entry : entries) {
             const size_t i = entry.original_idx;
             if (results[i] != 0) continue;
 
-            auto session_it = get_sessions_.find(entry.key);
-            if (session_it == get_sessions_.end()) {
+            auto session_it = client_->get_sessions_.find(entry.key);
+            if (session_it == client_->get_sessions_.end()) {
                 results[i] =
                     static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
                 continue;
@@ -1037,9 +1010,9 @@ std::vector<int> RealClient::PrefetchSessionKeys(
     return results;
 }
 
-template std::vector<int> RealClient::PrefetchSessionKeys<false>(
+template std::vector<int> RealClientL4Extension::PrefetchSessionKeys<false>(
     const std::vector<std::string>&, const std::vector<size_t>*);
-template std::vector<int> RealClient::PrefetchSessionKeys<true>(
+template std::vector<int> RealClientL4Extension::PrefetchSessionKeys<true>(
     const std::vector<std::string>&, const std::vector<size_t>*);
 
 void RealClient::record_prefetched_tokens(uint64_t tokens) {
@@ -1157,12 +1130,29 @@ void RealClient::trace_session_range_reads(
 }
 
 template <bool Grouped>
-ErrorCode RealClient::execute_session_dfs_range_reads_batch(
+ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
     std::vector<SessionRangeReadRequest *> &entries, std::vector<int> &results,
     uint64_t trace_id, bool prefetch_only, size_t chunk_index,
     size_t chunk_count, size_t chunk_limit_bytes, size_t request_planned_bytes,
     const std::vector<size_t> *request_ids,
     const std::vector<size_t> *key_indices) {
+    // Client::BatchGet gated every DFS read on the access policy and on the
+    // backend being present before touching the file system. The kernel
+    // reads the backend directly, so restore and prefetch apply that gate
+    // here; nothing is cached on this path because no I/O was performed.
+    if (!client_->client_->DfsReadAllowed() ||
+        !client_->client_->GetDfsStorageBackend()) {
+        for (const auto *entry : entries) {
+            client_->client_->RecordServiceReadFailure(ReplicaType::DFS);
+            if (auto *dfs_metric = client_->client_->GetDfsMetricPtr()) {
+                dfs_metric->RecordReadErrors(
+                    toString(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+            }
+            results[entry->original_idx] = static_cast<int>(
+                toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        }
+        return ErrorCode::DFS_SERVICE_UNAVAILABLE;
+    }
     const auto timing_start = std::chrono::steady_clock::now();
     const auto chunk_entries = entries;
     const bool trace_enabled = trace_id != 0;
@@ -1172,7 +1162,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     uint64_t prefetch_h2d_bytes = 0;
     size_t fallback_dfs_h2d_entries = 0;
     uint64_t fallback_dfs_h2d_bytes = 0;
-    const bool prefetch_cache_enabled = dfs_prefetch_arena_available();
+    const bool prefetch_cache_enabled = PrefetchArenaAvailable();
     std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
     if (prefetch_cache_enabled) {
         detached_prefetch_buffers.reserve(entries.size());
@@ -1198,7 +1188,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     std::vector<std::shared_ptr<BufferHandle>> inflight_handles;
     inflight_handles.reserve(entries.size());
     uint64_t scatter_bytes = 0;
-    DfsAsyncScatterContext async_scatter(*this, *dfs_h2d_stream_pool_,
+    DfsAsyncScatterContext async_scatter(*client_, *dfs_h2d_stream_pool_,
                                          trace_enabled);
 
     auto valid_source_handle = [](const SessionRangeReadRequest *entry,
@@ -1261,8 +1251,9 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             const std::shared_ptr<BufferHandle> &handle) {
         bool buffered_for_session = false;
         if (prefetch_only) {
-            std::lock_guard<std::mutex> lock(session_mutex_);
-            if (get_sessions_.find(entry->key) != get_sessions_.end()) {
+            std::lock_guard<std::mutex> lock(client_->session_mutex_);
+            if (client_->get_sessions_.find(entry->key) !=
+                client_->get_sessions_.end()) {
                 auto cache_it = get_session_prefetch_cache_.find(entry->key);
                 if (cache_it != get_session_prefetch_cache_.end()) {
                     // Move the old handle out before replacing it so a
@@ -1297,18 +1288,18 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         for (auto *entry : entries) {
             std::shared_ptr<BufferHandle> cached_handle;
             if (entry->replica.is_dfs_replica()) {
-                std::lock_guard<std::mutex> lock(session_mutex_);
+                std::lock_guard<std::mutex> lock(client_->session_mutex_);
                 auto prefetch_it = get_session_prefetch_cache_.find(entry->key);
                 if (prefetch_it != get_session_prefetch_cache_.end()) {
                     cached_handle = prefetch_it->second.buffer_handle;
                 }
             }
             if (!cached_handle) {
-                client_->ObserveDirectSessionCache(false);
+                client_->client_->ObserveDirectSessionCache(false);
                 miss_entries.push_back(entry);
                 continue;
             }
-            client_->ObserveDirectSessionCache(true);
+            client_->client_->ObserveDirectSessionCache(true);
             if (results[entry->original_idx] == 0) {
                 if (valid_source_handle(entry, cached_handle)) {
                     ++prefetch_cache_hits;
@@ -1319,7 +1310,8 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
                                   "replica, key: "
                                << entry->key;
                     {
-                        std::lock_guard<std::mutex> lock(session_mutex_);
+                        std::lock_guard<std::mutex> lock(
+                            client_->session_mutex_);
                         DetachPrefetchedSessionBuffer(
                             get_session_prefetch_cache_, entry->key,
                             detached_prefetch_buffers);
@@ -1334,7 +1326,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
 
     // 2. Cache miss: allocate + BatchGet
     std::vector<std::string> disk_batch_keys;
-    std::vector<QueryResult> disk_batch_qrs;
+    std::vector<DistributedFSDescriptor> disk_batch_descriptors;
     std::vector<std::vector<Slice>> disk_batch_slices;
     std::vector<std::shared_ptr<BufferHandle>> disk_temp_handles;
 
@@ -1357,12 +1349,12 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     std::conditional_t<Grouped, std::map<size_t, Arena>, NoGroups> arenas;
     const uint64_t admission_limit = [&] {
         if constexpr (Grouped)
-            return client_->GetDfsBatchReadAdmissionByteLimit();
+            return client_->client_->GetDfsBatchReadAdmissionByteLimit();
         else
             return std::numeric_limits<uint64_t>::max();
     }();
 
-    const size_t dfs_alignment = client_->GetDfsWriteAlignment();
+    const size_t dfs_alignment = client_->client_->GetDfsWriteAlignment();
     std::vector<ArenaView> arena_views;
     arena_views.reserve(entries.size());
     size_t arena_size = 0;
@@ -1515,26 +1507,29 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
                 prefetch_arena_alloc_fail = arena == nullptr;
             } else {
                 std::optional<BufferHandle> allocation;
-                if (file_storage_) {
+                if (client_->file_storage_) {
                     // Wait briefly for another holder to release; reads never
                     // wait on their own, so this bounded wait is what keeps a
                     // transient peak from dropping the read onto pageable
                     // memory.
-                    allocation = file_storage_->AllocatePinnedStagingBuffer(
+                    allocation = client_->file_storage_
+                                     ->AllocatePinnedStagingBuffer(
                         arena_size, dfs_alignment,
-                        file_storage_->ReadArenaWait());
+                        client_->file_storage_->ReadArenaWait());
                     pinned_restore_arena_used = allocation.has_value();
                 }
-                // Fall back to client_buffer_allocator_ when the unified buffer
+                // Fall back to client_->client_buffer_allocator_ when the
+                // unified buffer
                 // refused. That pool is sized by the local_buffer_size argument
                 // of setup(), independent of the unified buffer, so the
                 // fallback is not bounded by the admission budgets and only
                 // fails when that buffer is exhausted too. Writes and prefetch
                 // never take this path: they wait within their own budget or
                 // fail, so they cannot silently exceed the unified buffer.
-                if (!allocation && client_buffer_allocator_) {
-                    allocation = client_buffer_allocator_->allocate_aligned(
-                        arena_size, dfs_alignment);
+                if (!allocation && client_->client_buffer_allocator_) {
+                    allocation =
+                        client_->client_buffer_allocator_->allocate_aligned(
+                            arena_size, dfs_alignment);
                 }
                 if (allocation) {
                     arena =
@@ -1551,14 +1546,16 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
                 // fallback failed too, which is what makes the read itself
                 // fail.
                 if (!prefetch_only) {
-                    if (client_) {
-                        client_->ObserveUnifiedDfsBufferAllocationFailure(
-                            DfsBufferUsageKind::kRead);
+                    if (client_->client_) {
+                        client_->client_
+                            ->ObserveUnifiedDfsBufferAllocationFailure(
+                                DfsBufferUsageKind::kRead);
                     }
                     LOG(ERROR) << "DFS staging arena allocation failed, size="
                                << arena_size << ", pinned_restore_available="
-                               << (file_storage_ &&
-                                   file_storage_->HasPinnedRestoreArena())
+                               << (client_->file_storage_ &&
+                                   client_->file_storage_
+                                       ->HasPinnedRestoreArena())
                                << ", generic_buffer_fallback_failed=1";
                 }
                 for (const auto &view : arena_views) {
@@ -1591,8 +1588,10 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         allocateSlices(disk_slices, view.entry->replica, handle->ptr());
 
         disk_batch_keys.push_back(view.entry->key);
-        disk_batch_qrs.push_back(
-            FilterQueryResult(view.entry->query_result, view.entry->replica));
+        // Each view is already pinned to its selected replica; the bucket
+        // kernel hands the descriptor straight to the DFS backend.
+        disk_batch_descriptors.push_back(
+            view.entry->replica.get_dfs_descriptor());
         // A key can appear in multiple range requests with different targets.
         // Keep each arena view aligned with its own read and completion.
         disk_batch_slices.push_back(std::move(disk_slices));
@@ -1623,42 +1622,53 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         std::vector<std::shared_ptr<void>> disk_buffer_owners(
             disk_temp_handles.begin(), disk_temp_handles.end());
         const auto io_start = std::chrono::steady_clock::now();
+        // The bucket kernel reads straight from the DFS backend: every
+        // arena view is already pinned to its selected replica, so no
+        // Client::BatchGet replica selection is needed. disk_buffer_owners
+        // keeps each destination alive for the duration of the read.
+        auto *read_metric = client_->client_->GetDfsMetricPtr();
+        auto submit = [&](size_t begin, size_t end) {
+            std::vector<DfsReadRequest> requests;
+            requests.reserve(end - begin);
+            for (size_t i = begin; i < end; ++i) {
+                requests.push_back(
+                    DfsReadRequest{disk_batch_keys[i],
+                                   disk_batch_descriptors[i],
+                                   disk_batch_slices[i],
+                                   disk_buffer_owners[i]});
+            }
+            const auto submit_start = std::chrono::steady_clock::now();
+            auto submitted = client_->client_->GetDfsStorageBackend()
+                                 ->GetL4Extension()
+                                 .BucketBatchRead(requests);
+            // Client::BatchGet recorded one DFS read observation per actual
+            // batch, with the logical object sizes of the delivered keys.
+            if (read_metric) {
+                size_t delivered_keys = 0;
+                uint64_t delivered_bytes = 0;
+                for (size_t i = begin; i < end && i - begin < submitted.size();
+                     ++i) {
+                    if (!submitted[i - begin]) continue;
+                    ++delivered_keys;
+                    delivered_bytes += disk_batch_descriptors[i].object_size;
+                }
+                if (delivered_keys > 0) {
+                    read_metric->ObserveRead(
+                        static_cast<int64_t>(delivered_keys),
+                        static_cast<int64_t>(delivered_bytes),
+                        std::chrono::duration_cast<
+                            std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - submit_start)
+                            .count());
+                }
+            }
+            return submitted;
+        };
         auto read_batch = [&] {
             if constexpr (Grouped) {
                 std::vector<tl::expected<void, ErrorCode>> combined;
                 size_t batch_begin = 0;
                 uint64_t batch_bytes = 0;
-                auto submit = [&](size_t end) {
-                    if (batch_begin == 0 && end == disk_batch_keys.size()) {
-                        combined = client_->BatchGet(
-                            disk_batch_keys, disk_batch_qrs, disk_batch_slices,
-                            false, &disk_buffer_owners);
-                    } else {
-                        std::vector<std::string> keys(
-                            disk_batch_keys.begin() + batch_begin,
-                            disk_batch_keys.begin() + end);
-                        std::vector<QueryResult> queries(
-                            disk_batch_qrs.begin() + batch_begin,
-                            disk_batch_qrs.begin() + end);
-                        std::vector<std::vector<Slice>> slices(
-                            disk_batch_slices.begin() + batch_begin,
-                            disk_batch_slices.begin() + end);
-                        std::vector<std::shared_ptr<void>> owners(
-                            disk_buffer_owners.begin() + batch_begin,
-                            disk_buffer_owners.begin() + end);
-                        auto part = client_->BatchGet(keys, queries, slices,
-                                                      false, &owners);
-                        if (part.size() != end - batch_begin) {
-                            part.assign(
-                                end - batch_begin,
-                                tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
-                        }
-                        combined.insert(combined.end(), part.begin(),
-                                        part.end());
-                    }
-                    batch_begin = end;
-                    batch_bytes = 0;
-                };
                 for (size_t first = 0; first < arena_views.size();) {
                     size_t end = first;
                     const uint64_t bytes =
@@ -1669,22 +1679,58 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
                     }
                     if (first != batch_begin &&
                         batch_bytes > admission_limit - bytes) {
-                        submit(first);
+                        auto part = submit(batch_begin, first);
+                        if (part.size() != first - batch_begin) {
+                            part.assign(
+                                first - batch_begin,
+                                tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+                        }
+                        combined.insert(combined.end(), part.begin(),
+                                        part.end());
+                        batch_begin = first;
+                        batch_bytes = 0;
                     }
                     batch_bytes += bytes;
                     first = end;
                 }
                 if (batch_begin < disk_batch_keys.size()) {
-                    submit(disk_batch_keys.size());
+                    auto part = submit(batch_begin, disk_batch_keys.size());
+                    if (part.size() != disk_batch_keys.size() - batch_begin) {
+                        part.assign(
+                            disk_batch_keys.size() - batch_begin,
+                            tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+                    }
+                    combined.insert(combined.end(), part.begin(), part.end());
                 }
                 return combined;
             } else {
-                return client_->BatchGet(disk_batch_keys, disk_batch_qrs,
-                                         disk_batch_slices, false,
-                                         &disk_buffer_owners);
+                return submit(0, disk_batch_keys.size());
             }
         };
         auto disk_results = read_batch();
+        // Client::BatchGet folded checksum failures into its results before
+        // the kernel accounted for them. Keep that order so every metric and
+        // the trace below observe the effective (I/O + checksum) outcome.
+        std::vector<bool> checksum_failed(disk_batch_keys.size(), false);
+        if (disk_results.size() == disk_batch_keys.size()) {
+            for (size_t i = 0; i < disk_results.size(); ++i) {
+                if (!disk_results[i]) continue;
+                auto checksum_result = client_->client_->VerifyObjectChecksum(
+                    disk_batch_keys[i], disk_batch_slices[i],
+                    disk_batch_descriptors[i].object_size,
+                    arena_views[i].entry->query_result.object_checksum);
+                if (checksum_result) continue;
+                // Same failure accounting Client::BatchGet performed for a
+                // rejected payload; the result loop must not record it again.
+                client_->client_->RecordServiceReadFailure(ReplicaType::DFS);
+                if (auto *dfs_metric = client_->client_->GetDfsMetricPtr()) {
+                    dfs_metric->RecordReadErrors(
+                        toString(checksum_result.error()));
+                }
+                disk_results[i] = tl::make_unexpected(checksum_result.error());
+                checksum_failed[i] = true;
+            }
+        }
         const double io_duration =
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                           io_start)
@@ -1703,16 +1749,17 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
         }
         t_io_done = std::chrono::steady_clock::now();
-        client_->ObserveDirectIo(
+        client_->client_->ObserveDirectIo(
             "read", DirectStorageMetricSource(ReplicaType::DFS),
             dfs_read_success,
             dfs_read_bytes, io_duration);
-        client_->ObserveL4Read(prefetch_only, dfs_read_success, dfs_read_bytes,
-                               io_duration);
+        client_->client_->ObserveL4Read(prefetch_only, dfs_read_success,
+                                         dfs_read_bytes, io_duration);
 
         // Build a copy plan before submitting any DMA. Destination pointers are
         // resolved once, adjacent compatible ranges are merged, and operations
         // are grouped by accelerator and physical device.
+        std::vector<DfsMissingBucketReport> missing_bucket_reports;
         for (size_t di = 0; di < disk_batch_keys.size(); ++di) {
             const auto &key = disk_batch_keys[di];
             auto *entry = arena_views[di].entry;
@@ -1726,8 +1773,26 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
 
             if (!disk_results[di]) {
+                const auto disk_error = disk_results[di].error();
                 results[entry->original_idx] =
-                    static_cast<int>(toInt(disk_results[di].error()));
+                    static_cast<int>(toInt(disk_error));
+                if (checksum_failed[di]) continue;  // recorded above
+                // Same failure accounting Client::BatchGet performed on behalf
+                // of the kernel before it read from the backend directly.
+                client_->client_->RecordServiceReadFailure(ReplicaType::DFS);
+                if (disk_error == ErrorCode::FILE_NOT_FOUND) {
+                    missing_bucket_reports.push_back(DfsMissingBucketReport{
+                        disk_batch_descriptors[di].shard_idx});
+                }
+                LOG(WARNING) << "DFS read failed, action=batch_read, key="
+                             << key << ", offset="
+                             << disk_batch_descriptors[di].offset
+                             << ", size="
+                             << disk_batch_descriptors[di].object_size
+                             << ", error=" << disk_error;
+                if (auto *dfs_metric = client_->client_->GetDfsMetricPtr()) {
+                    dfs_metric->RecordReadErrors(toString(disk_error));
+                }
                 continue;
             }
 
@@ -1742,6 +1807,8 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
             queue_loaded_object(entry, handle);
         }
+        client_->client_->ReportDfsMissingBuckets(
+            std::move(missing_bucket_reports));
     }
 
     t_scatter_plan_done = std::chrono::steady_clock::now();
@@ -1774,7 +1841,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         // Count useful payload only after the scatter has completed. Host
         // prefetch alone never reaches this point or counts as a restore.
         if (pending.entry->replica.is_dfs_replica()) {
-            client_->ObserveL4Restore(pending.from_prefetch_cache,
+            client_->client_->ObserveL4Restore(pending.from_prefetch_cache,
                                       pending.entry->sizes.size(),
                                       pending.transferred);
         }
@@ -1880,10 +1947,10 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     return chunk_error;
 }
 
-void RealClient::DetachDfsPrefetchBuffers(
+void RealClientL4Extension::DetachDfsPrefetchBuffers(
     std::vector<std::shared_ptr<BufferHandle>> &detached_prefetch_buffers) {
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(client_->session_mutex_);
         if (prefetch_arena_available_.load(std::memory_order_acquire)) {
             detached_prefetch_buffers.reserve(
                 get_session_prefetch_cache_.size());
@@ -1897,7 +1964,7 @@ void RealClient::DetachDfsPrefetchBuffers(
     }
 }
 
-void RealClient::CollectOrphanedDfsPrefetchBuffers(
+void RealClientL4Extension::CollectOrphanedDfsPrefetchBuffers(
     bool prefetch_cache_enabled, SessionRangeReadContext &context,
     std::vector<std::shared_ptr<BufferHandle>> &detached_prefetch_buffers) {
     // Retire orphaned prefetch buffers if an exceptional session path skipped
@@ -1905,9 +1972,10 @@ void RealClient::CollectOrphanedDfsPrefetchBuffers(
     if (prefetch_cache_enabled) {
         for (auto it = get_session_prefetch_cache_.begin();
              it != get_session_prefetch_cache_.end();) {
-            if (get_sessions_.find(it->first) == get_sessions_.end()) {
+            if (client_->get_sessions_.find(it->first) ==
+                client_->get_sessions_.end()) {
                 ++context.cache_evicted_count;
-                client_->ObserveDirectSessionCacheEviction();
+                client_->client_->ObserveDirectSessionCacheEviction();
                 detached_prefetch_buffers.push_back(
                     std::move(it->second.buffer_handle));
                 it = get_session_prefetch_cache_.erase(it);
@@ -1919,12 +1987,12 @@ void RealClient::CollectOrphanedDfsPrefetchBuffers(
 }
 
 std::vector<std::vector<SessionRangeReadRequest *>>
-RealClient::PlanDfsReadChunks(
+RealClientL4Extension::PlanDfsReadChunks(
     const std::vector<SessionRangeReadRequest *> &entries,
     size_t chunk_limit_bytes, size_t &request_planned_bytes) {
     // Match the full-object layout used below: DFS objects read aligned_size
     // (including padding), with an alignment gap between staging slots.
-    const size_t dfs_alignment = client_->GetDfsWriteAlignment();
+    const size_t dfs_alignment = client_->client_->GetDfsWriteAlignment();
     auto get_staging_size = [&](SessionRangeReadRequest *entry,
                                 size_t *staging_size) {
         const uint64_t total_size = calculate_total_size(entry->replica);
@@ -2002,8 +2070,194 @@ RealClient::PlanDfsReadChunks(
     return chunks;
 }
 
+// ---- Lifecycle hooks ----
+
+void RealClientL4Extension::OnRealClientSetup(int dfs_h2d_streams) {
+    prefetch_arena_available_.store(false, std::memory_order_release);
+    {
+        std::unique_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
+        dfs_read_shutting_down_ = false;
+        dfs_h2d_stream_pool_ =
+            std::make_unique<DfsH2dStreamPool>(dfs_h2d_streams);
+    }
+    // A re-setup can only follow a completed teardown, so the buffers it
+    // detached are no longer referenced.
+}
+
+void RealClientL4Extension::OnFileStorageConfigured(bool enable_dfs_prefetch,
+                                                    uint64_t read_chunk_size) {
+    dfs_read_chunk_size_ = static_cast<size_t>(read_chunk_size);
+    prefetch_arena_available_.store(
+        enable_dfs_prefetch &&
+            client_->file_storage_->HasPinnedRestoreArena() &&
+            client_->file_storage_->UnifiedPrefetchLimitBytes() > 0,
+        std::memory_order_release);
+}
+
+std::unique_lock<std::shared_mutex>
+RealClientL4Extension::BeginDfsReadShutdown(
+    std::vector<std::shared_ptr<BufferHandle>> &detached) {
+    std::unique_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
+    dfs_read_shutting_down_ = true;
+
+    dfs_h2d_stream_pool_.reset();
+
+    // The detached buffers stay pinned in the caller's vector until it
+    // releases the returned lock and finishes teardown.
+    DetachDfsPrefetchBuffers(detached);
+    return lock;
+}
+
+std::shared_mutex& RealClientL4Extension::DfsReadLifecycleMutex() {
+    return dfs_read_lifecycle_mutex_;
+}
+
+bool RealClientL4Extension::DfsReadShuttingDown() const {
+    return dfs_read_shutting_down_;
+}
+
+void RealClientL4Extension::SetDfsReadChunkSize(size_t chunk_size) {
+    dfs_read_chunk_size_ = chunk_size;
+}
+
+bool RealClientL4Extension::PrefetchArenaAvailable() const {
+    return prefetch_arena_available_.load(std::memory_order_acquire);
+}
+
+bool RealClientL4Extension::DisablePrefetch() {
+    std::unique_lock<std::shared_mutex> dfs_read_lock(
+        dfs_read_lifecycle_mutex_);
+    {
+        std::lock_guard<std::mutex> session_lock(client_->session_mutex_);
+        if (!client_->get_sessions_.empty() ||
+            !client_->get_session_access_records_.empty() ||
+            !get_session_prefetch_cache_.empty() ||
+            !client_->put_sessions_.empty()) {
+            return false;
+        }
+    }
+
+    prefetch_arena_available_.store(false, std::memory_order_release);
+    return true;
+}
+
+std::unordered_map<std::string, PrefetchedSessionBuffer>&
+RealClientL4Extension::prefetch_cache() {
+    return get_session_prefetch_cache_;
+}
+
+bool RealClientL4Extension::PrefetchedSessionBufferCompatible(
+    const std::string& key, const QueryResult& current_session,
+    const QueryResult& refreshed_session) {
+    auto cache_it = get_session_prefetch_cache_.find(key);
+    if (cache_it == get_session_prefetch_cache_.end()) return true;
+    const auto &cached = cache_it->second;
+    return cached.buffer_handle && cached.buffer_handle->ptr() &&
+           cached.total_size <= cached.buffer_handle->size() &&
+           CompatibleSessionCacheRefresh(current_session, refreshed_session);
+}
+
+// ---- Session prefetch buffer hooks (session_mutex_ held by caller) ----
+
+void RealClientL4Extension::DetachSessionPrefetchBuffers(
+    const std::vector<std::string>& keys,
+    std::vector<std::shared_ptr<BufferHandle>>& detached) {
+    if (!PrefetchArenaAvailable()) return;
+    for (const auto& key : keys) {
+        DetachPrefetchedSessionBuffer(get_session_prefetch_cache_, key,
+                                      detached);
+    }
+}
+
+void RealClientL4Extension::CollectOrphanedSessionPrefetchBuffers(
+    SessionRangeReadContext& context,
+    std::vector<std::shared_ptr<BufferHandle>>& detached) {
+    CollectOrphanedDfsPrefetchBuffers(PrefetchArenaAvailable(), context,
+                                      detached);
+}
+
+// ---- Bucket DFS read entry ----
+
+void RealClientL4Extension::BucketDfsReadHandler(
+    const std::vector<SessionRangeReadRequest>& requests,
+    std::vector<int>& results) {
+    if (requests.empty()) return;
+
+    // The caller's vector may reference session state that this read can
+    // retire; operate on an owned copy so chunk processing stays stable.
+    std::vector<SessionRangeReadRequest> owned(requests.begin(),
+                                               requests.end());
+    std::vector<SessionRangeReadRequest *> entries;
+    entries.reserve(owned.size());
+    for (auto &request : owned) entries.push_back(&request);
+
+    // The caller (RealClient::execute_session_dfs_range_reads) holds the
+    // read lifecycle lock and has already rejected closed or shutting-down
+    // clients, so the chunk loop below may touch client state directly.
+
+    const uint64_t trace_id =
+        dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
+    const size_t chunk_limit_bytes = dfs_read_chunk_size_;
+
+    size_t request_planned_bytes = 0;
+    auto chunks = PlanDfsReadChunks(entries, chunk_limit_bytes,
+                                    request_planned_bytes);
+
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const ErrorCode chunk_error =
+            execute_session_dfs_range_reads_batch<false>(
+                chunks[i], results, trace_id, false, i + 1, chunks.size(),
+                chunk_limit_bytes, request_planned_bytes);
+        if (chunk_error != ErrorCode::DFS_BATCH_GET_TIMEOUT &&
+            chunk_error != ErrorCode::DFS_BATCH_GET_ADMISSION_TIMEOUT) {
+            continue;
+        }
+
+        size_t skipped_entries = 0;
+        for (size_t remaining = i + 1; remaining < chunks.size(); ++remaining) {
+            for (const auto *entry : chunks[remaining]) {
+                results[entry->original_idx] =
+                    static_cast<int>(toInt(chunk_error));
+                ++skipped_entries;
+            }
+        }
+        LOG(ERROR) << "Stopping chunked DFS restore after timeout: trace_id="
+                   << trace_id << ", failed_chunk=" << i + 1 << "/"
+                   << chunks.size() << ", skipped_chunks="
+                   << chunks.size() - i - 1
+                   << ", skipped_entries=" << skipped_entries
+                   << ", error=" << toString(chunk_error) << " ("
+                   << toInt(chunk_error) << ")";
+        break;
+    }
+}
+
+void RealClientL4Extension::ProcessSessionDiskDfsReads(
+    const std::vector<SessionRangeReadRequest*>& entries,
+    std::vector<int>& results) {
+    std::shared_lock<std::shared_mutex> dfs_read_lock(
+        dfs_read_lifecycle_mutex_);
+    if (client_->closed_.load(std::memory_order_acquire) ||
+        dfs_read_shutting_down_ || !dfs_h2d_stream_pool_) {
+        for (const auto *entry : entries) {
+            results[entry->original_idx] =
+                static_cast<int>(toInt(ErrorCode::TRANSFER_FAIL));
+        }
+        return;
+    }
+    const uint64_t trace_id =
+        dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
+    // The caller holds the session state for these entries; the kernel takes
+    // non-const pointers, so hand it a copy of the entry pointer list.
+    std::vector<SessionRangeReadRequest *> mutable_entries(entries.begin(),
+                                                           entries.end());
+    execute_session_dfs_range_reads_batch<false>(mutable_entries, results,
+                                                 trace_id, true, 1, 1, 0, 0);
+}
+
 // Restore callers in real_client.cpp use the scalar specialization.
-template ErrorCode RealClient::execute_session_dfs_range_reads_batch<false>(
+template ErrorCode
+RealClientL4Extension::execute_session_dfs_range_reads_batch<false>(
     std::vector<SessionRangeReadRequest *> &, std::vector<int> &, uint64_t,
     bool, size_t, size_t, size_t, size_t, const std::vector<size_t> *,
     const std::vector<size_t> *);

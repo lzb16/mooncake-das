@@ -79,27 +79,6 @@ class ClientL4Extension {
             const std::vector<Slice>&)>& stager,
         bool group_by_target);
 
-    /**
-     * @brief Returns true if L4 owns this BatchGet call (DFS bucket mode).
-     *
-     * Returns whether the extension should handle the request; future implementations
-     * evaluate dfs_replica_num > 0 && bucket allocator conditions here.
-     */
-    bool ShouldHandleBatchGet() const;
-    bool ShouldHandleGet() const;
-
-    tl::expected<void, ErrorCode> Get(
-        const std::string& object_key, const QueryResult& query_result,
-        std::vector<Slice>& slices);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchGet(
-        const std::vector<std::string>& object_keys,
-        const std::vector<QueryResult>& query_results,
-        std::vector<std::vector<Slice>>& batched_slices,
-        bool prefer_alloc_in_same_node,
-        const std::vector<std::shared_ptr<void>>* dfs_buffer_owners,
-        bool group_by_target);
-
    private:
     Client* client_;  // non-owning
 };

@@ -1043,6 +1043,13 @@ class Client {
         return metrics_ ? &metrics_->dfs_metric : nullptr;
     }
 
+    /**
+     * @brief Reports DFS buckets whose files are missing so the master can
+     * invalidate them. Reports are deduplicated by bucket id; an empty list is
+     * a no-op.
+     */
+    void ReportDfsMissingBuckets(std::vector<DfsMissingBucketReport> reports);
+
     [[nodiscard]] std::string GetTransportEndpoint() {
         return transfer_engine_->getLocalIpAndPort();
     }
@@ -1203,6 +1210,9 @@ class Client {
         const std::vector<Replica::Descriptor>& replicas,
         const std::vector<Slice>& windows,
         const std::vector<uint64_t>& value_offsets);
+
+    // DFS storage backend owned by this client. Null until DFS is set up.
+    std::shared_ptr<DistributedStorageBackend> GetDfsStorageBackend() const;
 
    protected:
     /**

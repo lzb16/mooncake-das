@@ -69,8 +69,10 @@ struct SessionRangeReadPlan {
 
 struct SessionRangeReadContext {
     bool record_access{false};
-    uint64_t trace_id{0};
     size_t cache_evicted_count{0};
+    // Diagnostic id of the summary trace line; the L4 DFS handler mints its
+    // own id for the per-chunk logs.
+    uint64_t trace_id{0};
     std::vector<std::string> access_sources;
     std::chrono::steady_clock::time_point timing_start;
     std::chrono::steady_clock::time_point cache_gc_done;
@@ -367,6 +369,11 @@ class RealClient : public PyClient {
     // would fail.
     void SetDfsReadChunkSize(size_t chunk_size);
     bool dfs_prefetch_arena_available() const override;
+    // True when the client's DFS storage backend uses the bucket allocator.
+    // This is the single routing predicate for the session DFS read path.
+    [[nodiscard]] bool IsBucketDfsMode() const;
+    // Access to the L4 companion that owns the bucket DFS read pipeline.
+    l4::RealClientL4Extension& GetL4Extension();
 
     // Startup-only. The caller must serialize this with request/session
     // creation and call it before request traffic begins. Returns false if a
@@ -426,15 +433,30 @@ class RealClient : public PyClient {
         const std::vector<SessionRangeReadRequest> &requests,
         std::vector<int> &results);
 
-    void process_session_disk_dfs_reads(std::vector<NonMemReadEntry *> &entries,
-                                        std::vector<int> &results,
-                                        uint64_t trace_id,
-                                        bool prefetch_only = false);
-
     void execute_session_dfs_range_reads(
         std::vector<SessionRangeReadRequest> &requests,
-        std::vector<int> &results, uint64_t trace_id,
-        bool prefetch_only = false);
+        std::vector<int> &results);
+
+    struct DfsSessionStagingArena {
+        std::shared_ptr<BufferHandle> staging_buffer;
+        std::unordered_map<std::string, size_t> object_offsets;
+        std::unordered_map<std::string, uint64_t> window_offsets;
+        std::unordered_map<std::string, uint64_t> window_lengths;
+        std::unordered_map<std::string, std::vector<Slice>> object_slices;
+        std::vector<std::string> object_keys;
+    };
+
+    DfsSessionStagingArena build_dfs_session_staging_arena(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
+    bool session_range_requests_target_device(
+        const std::vector<SessionRangeReadRequest> &requests) const;
+
+    // v0.3.14 DFS range read path, used when the DFS allocator is not the
+    // bucket allocator.
+    void execute_shard_dfs_range_reads(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
 
     void record_session_range_accesses(
         const std::vector<std::string> &keys,
@@ -1469,21 +1491,6 @@ class RealClient : public PyClient {
     std::unordered_map<std::string, GetSessionAccessRecord>
         get_session_access_records_;
     std::unordered_map<std::string, PutSessionEntry> put_sessions_;
-
-    // Per-key full-object buffers populated only by waiting-queue prefetch.
-    // Consumed by the admitted request's DFS range-get and released at the
-    // get session's end.
-    std::unordered_map<std::string, PrefetchedSessionBuffer>
-        get_session_prefetch_cache_;
-    std::atomic<bool> prefetch_arena_available_{false};
-    size_t dfs_read_chunk_size_ = size_t{1} << 30;
-    class DfsH2dStreamPool;
-    class DfsAsyncScatterContext;
-    mutable std::shared_mutex dfs_read_lifecycle_mutex_;
-    bool dfs_read_shutting_down_ = false;
-    std::shared_ptr<BufferHandle> AllocatePrefetchArenaRegion(size_t size,
-                                                              size_t alignment);
-    std::unique_ptr<DfsH2dStreamPool> dfs_h2d_stream_pool_;
     void wait_session_put_idle(std::unique_lock<std::mutex> &lock,
                                const std::vector<std::string> &keys);
 
@@ -1580,12 +1587,6 @@ class RealClient : public PyClient {
         size_t local_buffer_size);
 
    private:
-    template <bool Grouped>
-    std::vector<int> PrefetchSessionKeys(
-        const std::vector<std::string> &keys,
-        const std::vector<size_t> *request_ids);
-    std::vector<std::vector<int>> BatchGetSessionPrefetchBatchInternal(
-        const std::vector<std::vector<std::string>> &requests);
     std::vector<tl::expected<bool, ErrorCode>> batchIsExistWithPolicy_internal(
         const std::vector<std::string> &keys, ReadSourcePolicy source_policy);
     GetSessionStartResult StartGetSessions(
@@ -1595,23 +1596,6 @@ class RealClient : public PyClient {
         const std::vector<Replica::Descriptor> &replicas,
         const std::unordered_set<std::string> &local_endpoints,
         ReadSourcePolicy source_policy) const;
-    // Called while session_mutex_ is held; detached owners stay in the caller.
-    void CollectOrphanedDfsPrefetchBuffers(
-        bool prefetch_cache_enabled, SessionRangeReadContext &context,
-        std::vector<std::shared_ptr<BufferHandle>> &detached_prefetch_buffers);
-    void DetachDfsPrefetchBuffers(
-        std::vector<std::shared_ptr<BufferHandle>> &detached_prefetch_buffers);
-    std::vector<std::vector<SessionRangeReadRequest *>> PlanDfsReadChunks(
-        const std::vector<SessionRangeReadRequest *> &entries,
-        size_t chunk_limit_bytes, size_t &request_planned_bytes);
-    template <bool Grouped = false>
-    ErrorCode execute_session_dfs_range_reads_batch(
-        std::vector<SessionRangeReadRequest *> &entries,
-        std::vector<int> &results, uint64_t trace_id, bool prefetch_only,
-        size_t chunk_index, size_t chunk_count, size_t chunk_limit_bytes,
-        size_t request_planned_bytes,
-        const std::vector<size_t> *request_ids = nullptr,
-        const std::vector<size_t> *key_indices = nullptr);
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 

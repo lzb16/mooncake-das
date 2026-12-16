@@ -40,6 +40,7 @@
 #include "read_plan.h"
 #include "pinned_buffer_pool.h"
 #include "real_client.h"
+#include "l4/client/real_client_l4_extension.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #include "storage/distributed/dfs_filesystem.h"
@@ -1002,9 +1003,9 @@ TEST_F(RealClientLeasePrefetchTest,
               std::vector<int>{0});
     ASSERT_EQ(py_client_->get_sessions_.count(keys[0]), 1u);
     EXPECT_TRUE(py_client_->get_sessions_.at(keys[0]).IsLeaseExpired());
-    ASSERT_EQ(py_client_->get_session_prefetch_cache_.count(keys[0]), 1u);
+    ASSERT_EQ(py_client_->GetL4Extension().prefetch_cache().count(keys[0]), 1u);
     auto handle =
-        py_client_->get_session_prefetch_cache_.at(keys[0]).buffer_handle;
+        py_client_->GetL4Extension().prefetch_cache().at(keys[0]).buffer_handle;
     ASSERT_TRUE(handle && handle->ptr());
     EXPECT_EQ(
         std::memcmp(handle->ptr(), sources_[0].data(), sources_[0].size()), 0);
@@ -1012,12 +1013,13 @@ TEST_F(RealClientLeasePrefetchTest,
     // Existing range-entry expiry remains enforced; refresh first to reuse
     // bytes.
     ASSERT_EQ(py_client_->batch_get_session_refresh(keys), std::vector<int>{0});
-    EXPECT_EQ(py_client_->get_session_prefetch_cache_.at(keys[0]).buffer_handle,
-              handle);
+    EXPECT_EQ(
+        py_client_->GetL4Extension().prefetch_cache().at(keys[0]).buffer_handle,
+        handle);
     ExpectRead(keys[0], 0, 128, /*cache_only=*/true);
     handle.reset();
     EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
-    EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+    EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
     ExpectArenaReleased();
 }
 
@@ -1055,7 +1057,7 @@ TEST_F(RealClientLeasePrefetchTest,
         EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
                   std::vector<int>{toInt(retire ? ErrorCode::INVALID_PARAMS
                                                 : ErrorCode::INVALID_REPLICA)});
-        EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+        EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
         EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
         ExpectArenaReleased();
     }
@@ -1078,17 +1080,18 @@ TEST_F(RealClientLeasePrefetchTest,
         py_client_->batch_get_session_prefetch(keys),
         std::vector<int>{toInt(ErrorCode::SESSION_PREFETCH_LEASE_EXPIRED)});
     EXPECT_TRUE(py_client_->get_sessions_.empty());
-    EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+    EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
     ExpectArenaReleased();
 
     ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
-    auto invalid = py_client_->AllocatePrefetchArenaRegion(1024, 4096);
+    auto invalid =
+        py_client_->GetL4Extension().AllocatePrefetchArenaRegion(1024, 4096);
     ASSERT_TRUE(invalid);
-    py_client_->get_session_prefetch_cache_.emplace(
+    py_client_->GetL4Extension().prefetch_cache().emplace(
         keys[0], PrefetchedSessionBuffer{std::move(invalid), 4096});
     EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
               std::vector<int>{NoAvailableHandle()});
-    EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+    EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
     EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
 }
 
@@ -1444,7 +1447,7 @@ TEST_F(RealClientDfsPrefetchTest, UsesDedicatedArenaAndFailsPerKeyWhenFull) {
     // prefetch below would already fail. Assert the assumption so a misaligned
     // base is reported as such.
     const auto& first_handle =
-        py_client_->get_session_prefetch_cache_.at(keys[0]).buffer_handle;
+        py_client_->GetL4Extension().prefetch_cache().at(keys[0]).buffer_handle;
     ASSERT_TRUE(first_handle && first_handle->ptr());
     ASSERT_EQ(reinterpret_cast<uintptr_t>(first_handle->ptr()) % 4096,
               uintptr_t{0});
@@ -1634,15 +1637,16 @@ TEST_F(RealClientLeasePrefetchTest,
         EXPECT_EQ(py_client_->batch_get_session_prefetch_batch(requests),
                   expected);
         EXPECT_EQ(py_client_->get_sessions_.size(), keys.size());
-        ASSERT_EQ(py_client_->get_session_prefetch_cache_.size(), 1u);
-        ASSERT_EQ(py_client_->get_session_prefetch_cache_.count(keys[0]), 1u);
+        ASSERT_EQ(py_client_->GetL4Extension().prefetch_cache().size(), 1u);
+        ASSERT_EQ(
+            py_client_->GetL4Extension().prefetch_cache().count(keys[0]), 1u);
         EXPECT_EQ(py_client_->batch_get_session_end({keys[1], keys[2]}), 0);
         for (size_t offset = 0; offset < kDfsPrefetchObjectSize;
              offset += 1024) {
             ExpectRead(keys[0], 0, offset, /*cache_only=*/true);
         }
         EXPECT_EQ(py_client_->batch_get_session_end({keys[0]}), 0);
-        EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+        EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
         ExpectArenaReleased();
     }
 }
@@ -1694,7 +1698,7 @@ TEST_F(RealClientLeasePrefetchTest,
             // the first fitting peer needs both it and its private suffix.
             ASSERT_EQ(py_client_->batch_get_session_prefetch_batch(requests),
                       expected);
-            ASSERT_EQ(py_client_->get_session_prefetch_cache_.size(), 2u);
+            ASSERT_EQ(py_client_->GetL4Extension().prefetch_cache().size(), 2u);
             const size_t successful_suffix = reverse ? 4 : 3;
             const size_t failed_suffix = reverse ? 3 : 4;
             // Native sessions are keyed by unique key, not request refcounts.
@@ -1710,7 +1714,7 @@ TEST_F(RealClientLeasePrefetchTest,
             EXPECT_EQ(py_client_->batch_get_session_end(
                           {keys[0], keys[successful_suffix]}),
                       0);
-            EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+            EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
             ExpectArenaReleased();
         }
     }
@@ -1754,7 +1758,7 @@ TEST_F(RealClientLeasePrefetchTest,
         // These count submitted positional reads, not BatchGet calls. Even
         // NO_AVAILABLE_HANDLE from I/O must not trigger another rescue pass.
         EXPECT_EQ(reads->load(), 2u);
-        EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+        EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
         EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
         ExpectArenaReleased();
     }
@@ -1783,7 +1787,7 @@ TEST_F(RealClientLeasePrefetchTest,
                   {expired, 0}, {expired, expired}, {expired, 0}}));
     EXPECT_EQ(reads->load(), 1u);
     EXPECT_EQ(py_client_->get_sessions_.count(keys[0]), 0u);
-    EXPECT_EQ(py_client_->get_session_prefetch_cache_.count(keys[0]), 0u);
+    EXPECT_EQ(py_client_->GetL4Extension().prefetch_cache().count(keys[0]), 0u);
     ExpectRead(keys[1], 1, 1024, /*cache_only=*/true);
     EXPECT_EQ(reads->load(), 1u);
     EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
@@ -1839,7 +1843,7 @@ TEST_F(RealClientLeasePrefetchTest,
     EXPECT_EQ(metrics->dfs_read_ops.value() - before_keys, 3);
     EXPECT_EQ(metrics->dfs_read_bytes.value() - before_bytes,
               3 * kDfsPrefetchObjectSize);
-    ASSERT_EQ(py_client_->get_session_prefetch_cache_.size(), 3u);
+    ASSERT_EQ(py_client_->GetL4Extension().prefetch_cache().size(), 3u);
     const auto free_before_reuse =
         py_client_->file_storage_->UnifiedBufferReport().totalFreeSpace;
     EXPECT_EQ(py_client_->batch_get_session_prefetch_batch(requests), expected);
@@ -1988,7 +1992,7 @@ TEST_F(RealClientLeasePrefetchTest,
                               : std::vector<std::vector<std::string>>{oversized,
                                                                       fitting}),
                   expected);
-        EXPECT_EQ(py_client_->get_session_prefetch_cache_.size(), 2u);
+        EXPECT_EQ(py_client_->GetL4Extension().prefetch_cache().size(), 2u);
         ExpectRead(keys[5], 5, 1024, /*cache_only=*/true);
         ExpectRead(keys[6], 6, 2048, /*cache_only=*/true);
         EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
@@ -2028,7 +2032,7 @@ TEST_F(RealClientLeasePrefetchTest,
                   {keys, {keys[0]}, {keys[0]}}),
               (std::vector<std::vector<int>>{
                   {rejected, rejected, rejected}, {rejected}, {rejected}}));
-    EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+    EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
     EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
     ExpectArenaReleased();
 }
@@ -2080,13 +2084,13 @@ TEST_F(RealClientLeasePrefetchTest,
         EXPECT_EQ(
             py_client_->batch_get_session_prefetch_batch({first, second}),
             std::vector<std::vector<int>>(2, std::vector<int>(per_request, 0)));
-        EXPECT_EQ(py_client_->get_session_prefetch_cache_.size(),
+        EXPECT_EQ(py_client_->GetL4Extension().prefetch_cache().size(),
                   2 * per_request);
         for (size_t i = 0; i < 2 * per_request; ++i) {
             ExpectRead(keys[i], i, 1024, /*cache_only=*/true);
         }
         EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
-        EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+        EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
         ExpectArenaReleased();
     }
 }
@@ -2126,11 +2130,11 @@ TEST_F(RealClientLeasePrefetchTest,
         EXPECT_EQ(py_client_->batch_get_session_prefetch_batch(requests),
                   expected);
         EXPECT_EQ(py_client_->get_sessions_.size(), keys.size());
-        ASSERT_EQ(py_client_->get_session_prefetch_cache_.size(), 1u);
+        ASSERT_EQ(py_client_->GetL4Extension().prefetch_cache().size(), 1u);
         EXPECT_EQ(py_client_->batch_get_session_end(oversized), 0);
         ExpectRead(keys.back(), keys.size() - 1, 2048, /*cache_only=*/true);
         EXPECT_EQ(py_client_->batch_get_session_end({keys.back()}), 0);
-        EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+        EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
         ExpectArenaReleased();
     }
 }

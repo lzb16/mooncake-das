@@ -146,11 +146,10 @@ DistributedStorageBackend::DistributedStorageBackend(
     std::string expected_root_identity)
     : StorageBackendInterface(file_storage_config),
       l4_ext_(std::make_unique<l4::storage::DistributedStorageBackendL4Extension>(
-          this)),
+          this, distributed_config.batch_timeout_fixed_ms)),
       fs_adapter_(std::move(fs_adapter)),
       object_storage_adapter_(std::move(object_storage_adapter)),
       distributed_config_(distributed_config),
-      batch_timeout_fixed_ms_(distributed_config.batch_timeout_fixed_ms),
       root_binding_(std::make_shared<const DfsRootBinding>(
           DfsRootBinding{std::move(expected_root_identity), {}})),
       root_dir_(distributed_config.fsdir),
@@ -742,7 +741,19 @@ DistributedStorageBackend::BatchWriteShard(
     return results;
 }
 
-std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchReadShard(
+std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
+    const std::vector<DfsReadRequest>& requests) {
+    // Single bucket guard for the public read entry: object storage and
+    // bucket replicas run the L4 pipeline (admission, timeout latch, bucket
+    // I/O); plain shard replicas use the v0.3.14 implementation below.
+    if (UsesObjectStorage() || IsBucketMode()) {
+        return l4_ext_->BucketBatchRead(requests);
+    }
+    return BatchReadShard(requests);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+DistributedStorageBackend::BatchReadShard(
     const std::vector<DfsReadRequest>& requests) {
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
 
@@ -881,199 +892,12 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchReadS
     return results;
 }
 
-std::vector<tl::expected<void, ErrorCode>>
-DistributedStorageBackend::BatchReadBlocking(
-    const std::vector<DfsReadRequest>& requests) {
-    const auto timing_start = std::chrono::steady_clock::now();
-    std::vector<tl::expected<void, ErrorCode>> results(
-        requests.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
-    if (!initialized_.load(std::memory_order_acquire)) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            requests.size(), tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
-    }
-    if (UsesObjectStorage()) {
-        results.assign(requests.size(), tl::expected<void, ErrorCode>{});
-        std::vector<ObjectGetRequest> object_requests;
-        std::vector<std::vector<char>> staging_buffers;
-        std::vector<size_t> staging_request_positions;
-        std::vector<size_t> request_indices;
-        object_requests.reserve(requests.size());
-        staging_buffers.reserve(requests.size());
-        staging_request_positions.reserve(requests.size());
-        request_indices.reserve(requests.size());
-        for (size_t index = 0; index < requests.size(); ++index) {
-            const auto& request = requests[index];
-            const auto& desc = request.descriptor;
-            auto capacity = CalculateSliceBytes(request.slices);
-            if (request.slices.empty() || !capacity ||
-                desc.object_size > std::numeric_limits<size_t>::max() ||
-                desc.object_size == 0 || *capacity < desc.object_size) {
-                results[index] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
-            void* buffer = request.slices.front().ptr;
-            size_t staging_position = std::numeric_limits<size_t>::max();
-            if (request.slices.size() > 1) {
-                staging_position = staging_buffers.size();
-                staging_buffers.emplace_back(
-                    static_cast<size_t>(desc.object_size));
-                buffer = staging_buffers.back().data();
-            }
-            object_requests.push_back(
-                {request.key, buffer, static_cast<size_t>(desc.object_size)});
-            staging_request_positions.push_back(staging_position);
-            request_indices.push_back(index);
-        }
-
-        auto object_results =
-            object_storage_adapter_->GetBatch(object_requests);
-        if (object_results.size() != object_requests.size()) {
-            for (size_t index : request_indices) {
-                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-            }
-            return results;
-        }
-        for (size_t i = 0; i < object_results.size(); ++i) {
-            const size_t request_index = request_indices[i];
-            if (!object_results[i]) {
-                results[request_index] =
-                    tl::make_unexpected(object_results[i].error());
-                continue;
-            }
-            if (*object_results[i] != object_requests[i].size) {
-                results[request_index] =
-                    tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-                continue;
-            }
-            const size_t staging_position = staging_request_positions[i];
-            if (staging_position != std::numeric_limits<size_t>::max()) {
-                const auto& buffer = staging_buffers[staging_position];
-                size_t offset = 0;
-                for (const auto& slice : requests[request_index].slices) {
-                    if (offset == buffer.size()) break;
-                    const size_t length =
-                        std::min(slice.size, buffer.size() - offset);
-                    std::memcpy(slice.ptr, buffer.data() + offset, length);
-                    offset += length;
-                }
-            }
-            results[request_index] = {};
-        }
-        return results;
-    }
-
-    if (!initialized_.load(std::memory_order_acquire)) {
-        std::fill(results.begin(), results.end(),
-                  tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
-        return results;
-    }
-    if (!IsBucketMode()) {
-        auto validated = ValidateRootIdentity();
-        if (!validated) {
-            std::fill(results.begin(), results.end(),
-                      tl::make_unexpected(validated.error()));
-            return results;
-        }
-        return BatchReadShard(requests);
-    }
-
-    BatchReadBucket(requests, results, timing_start);
-    return results;
+void DistributedStorageBackend::SetBatchTimeoutFixedMs(uint64_t timeout_ms) {
+    l4_ext_->SetBatchTimeoutFixedMs(timeout_ms);
 }
 
-std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
-    const std::vector<DfsReadRequest>& requests) {
-    if (l4_ext_ && l4_ext_->ShouldHandleBatchRead()) {
-        return l4_ext_->BatchRead(requests);
-    }
-    return BatchReadInternal(requests);
-}
-
-std::vector<tl::expected<void, ErrorCode>>
-DistributedStorageBackend::BatchReadInternal(
-    const std::vector<DfsReadRequest>& requests) {
-    if (UsesObjectStorage()) return BatchReadBlocking(requests);
-    if (requests.empty()) return {};
-    const auto request_start = std::chrono::steady_clock::now();
-    uint64_t total_bytes = 0;
-    uint64_t inflight_bytes = 0;
-    bool all_buffers_owned = true;
-    for (const auto& request : requests) {
-        if (!request.range_read) {
-            SaturatingAddBytes(request.descriptor.object_size, &total_bytes);
-        }
-        for (const auto& slice : request.slices) {
-            SaturatingAddBytes(slice.size, &inflight_bytes);
-            if (request.range_read) SaturatingAddBytes(slice.size, &total_bytes);
-            if (slice.size != 0 && !request.buffer_owner) {
-                all_buffers_owned = false;
-            }
-        }
-    }
-    if (dfs_read_timed_out_.load(std::memory_order_acquire)) {
-        LOG_EVERY_N(WARNING, 64)
-            << "DFS BatchGet rejected by timeout latch: "
-            << "reason=previous_read_timeout_latched, requests="
-            << requests.size() << ", total_bytes=" << total_bytes
-            << ", inflight_bytes=" << inflight_bytes
-            << ", configured_timeout_ms="
-            << distributed_config_.batch_get_timeout_ms
-            << ", max_inflight_batches="
-            << distributed_config_.batch_get_max_inflight_batches
-            << ", max_inflight_bytes="
-            << distributed_config_.batch_get_max_inflight_bytes
-            << ", error=" << ErrorCode::DFS_BATCH_GET_TIMEOUT;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            requests.size(),
-            tl::make_unexpected(ErrorCode::DFS_BATCH_GET_TIMEOUT));
-    }
-    const auto base_timeout_ms = distributed_config_.batch_get_timeout_ms;
-    const auto timeout_ms = DfsBatchGetTimeoutMs(
-        base_timeout_ms, total_bytes,
-        batch_timeout_fixed_ms_.load(std::memory_order_acquire));
-    const auto admission_deadline =
-        base_timeout_ms == 0
-            ? std::chrono::steady_clock::time_point::max()
-            : DfsIoDeadlineFromNow(timeout_ms);
-    const ErrorCode admission_result =
-        AcquireInflightReadUntil(inflight_bytes, admission_deadline);
-    if (admission_result != ErrorCode::OK) {
-        LOG_EVERY_N(WARNING, 64)
-            << "DFS BatchGet admission rejected: reason="
-            << (admission_result == ErrorCode::DFS_BATCH_GET_TIMEOUT
-                    ? "dfs_read_timeout_latched"
-                    : "inflight_capacity_deadline_expired")
-            << ", request_bytes=" << inflight_bytes << ", max_batches="
-            << distributed_config_.batch_get_max_inflight_batches
-            << ", max_bytes="
-            << distributed_config_.batch_get_max_inflight_bytes
-            << ", error=" << admission_result;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            requests.size(), tl::make_unexpected(admission_result));
-    }
-
-    if (base_timeout_ms == 0 || !all_buffers_owned) {
-        if (base_timeout_ms != 0 && !all_buffers_owned) {
-            LOG_EVERY_N(WARNING, 64)
-                << "DFS BatchGet destination has no lifetime owner; using "
-                   "blocking I/O to prevent buffer reuse while preadv is "
-                   "still running";
-        }
-        try {
-            auto results = BatchReadBlocking(requests);
-            ReleaseInflightRead(inflight_bytes);
-            return results;
-        } catch (...) {
-            ReleaseInflightRead(inflight_bytes);
-            throw;
-        }
-    }
-    // Admission waiting and DFS I/O have different failure semantics. Start
-    // the I/O deadline only after capacity has been acquired so queueing behind
-    // healthy reads can never set the backend-wide DFS timeout latch.
-    const auto deadline = DfsIoDeadlineFromNow(timeout_ms);
-    return BatchReadTimed(requests, request_start, total_bytes, inflight_bytes,
-                          timeout_ms, deadline);
+uint64_t DistributedStorageBackend::GetBatchTimeoutFixedMs() const {
+    return l4_ext_->GetBatchTimeoutFixedMs();
 }
 
 tl::expected<void, ErrorCode> DistributedStorageBackend::BatchLoad(

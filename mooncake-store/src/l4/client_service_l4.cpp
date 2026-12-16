@@ -135,6 +135,43 @@ void Client::ObserveL4Read(bool prefetch, bool success, uint64_t bytes,
                               [bucket - kL4ReadLatencySecondsBuckets.begin()];
 }
 
+void Client::ReportDfsMissingBuckets(
+    std::vector<DfsMissingBucketReport> missing_bucket_reports) {
+    if (missing_bucket_reports.empty()) return;
+    std::sort(
+        missing_bucket_reports.begin(), missing_bucket_reports.end(),
+        [](const auto& lhs, const auto& rhs) {
+            return lhs.bucket_id < rhs.bucket_id;
+        });
+    missing_bucket_reports.erase(
+        std::unique(missing_bucket_reports.begin(),
+                    missing_bucket_reports.end(),
+                    [](const auto& lhs, const auto& rhs) {
+                        return lhs.bucket_id == rhs.bucket_id;
+                    }),
+        missing_bucket_reports.end());
+    const auto invalidation_results =
+        master_client_.BatchInvalidateDfsBuckets(missing_bucket_reports);
+    if (invalidation_results.size() != missing_bucket_reports.size()) {
+        LOG(WARNING)
+            << "DFS bucket invalidation response size mismatch: "
+            << "expected " << missing_bucket_reports.size()
+            << ", got "
+            << invalidation_results.size();
+    }
+    const size_t result_count = std::min(
+        invalidation_results.size(), missing_bucket_reports.size());
+    for (size_t i = 0; i < result_count; ++i) {
+        if (!invalidation_results[i]) {
+            LOG(WARNING)
+                << "Failed to invalidate missing DFS bucket: "
+                << missing_bucket_reports[i].bucket_id
+                << ", error: "
+                << toString(invalidation_results[i].error());
+        }
+    }
+}
+
 void Client::ObserveL4Restore(bool prefetched, uint64_t ranges,
                               uint64_t bytes) {
     if (metrics_ != nullptr) {

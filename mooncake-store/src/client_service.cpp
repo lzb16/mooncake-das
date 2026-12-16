@@ -2041,9 +2041,6 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
-    if (l4_ext_ && l4_ext_->ShouldHandleGet()) {
-        return l4_ext_->Get(object_key, query_result, slices);
-    }
     return GetInternal(object_key, query_result, slices);
 }
 
@@ -2401,11 +2398,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<std::vector<Slice>>& batched_slices,
     bool prefer_alloc_in_same_node,
     const std::vector<std::shared_ptr<void>>* dfs_buffer_owners, bool group_by_target) {
-    if (l4_ext_ && l4_ext_->ShouldHandleBatchGet()) {
-        return l4_ext_->BatchGet(object_keys, query_results, batched_slices,
-                                 prefer_alloc_in_same_node, dfs_buffer_owners,
-                                 group_by_target);
-    }
     return BatchGetInternal(object_keys, query_results, batched_slices,
                             prefer_alloc_in_same_node, dfs_buffer_owners,
                             group_by_target);
@@ -2762,42 +2754,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
                 }
                 results[index] = {};
             }
-            if (!missing_bucket_reports.empty()) {
-                std::sort(
-                    missing_bucket_reports.begin(), missing_bucket_reports.end(),
-                    [](const auto& lhs, const auto& rhs) {
-                        return lhs.bucket_id < rhs.bucket_id;
-                    });
-                missing_bucket_reports.erase(
-                    std::unique(missing_bucket_reports.begin(),
-                                missing_bucket_reports.end(),
-                                [](const auto& lhs, const auto& rhs) {
-                                    return lhs.bucket_id == rhs.bucket_id;
-                                }),
-                    missing_bucket_reports.end());
-                const auto invalidation_results =
-                    master_client_.BatchInvalidateDfsBuckets(
-                        missing_bucket_reports);
-                if (invalidation_results.size() !=
-                    missing_bucket_reports.size()) {
-                    LOG(WARNING)
-                        << "DFS bucket invalidation response size mismatch: "
-                        << "expected " << missing_bucket_reports.size()
-                        << ", got "
-                        << invalidation_results.size();
-                }
-                const size_t result_count = std::min(
-                    invalidation_results.size(), missing_bucket_reports.size());
-                for (size_t i = 0; i < result_count; ++i) {
-                    if (!invalidation_results[i]) {
-                        LOG(WARNING)
-                            << "Failed to invalidate missing DFS bucket: "
-                            << missing_bucket_reports[i].bucket_id
-                            << ", error: "
-                            << toString(invalidation_results[i].error());
-                    }
-                }
-            }
+            ReportDfsMissingBuckets(std::move(missing_bucket_reports));
         }
         if (dfs_metric && dfs_success_keys > 0) {
             dfs_metric->ObserveRead(dfs_success_keys,
@@ -6892,6 +6849,11 @@ void Client::ReconcileMissingKvcsReplica(
         VLOG(1) << "KVCS replica was replaced before miss reconciliation, key="
                 << key << ", replica_id=" << replica_descriptor.id;
     }
+}
+
+std::shared_ptr<DistributedStorageBackend> Client::GetDfsStorageBackend()
+    const {
+    return dfs_storage_backend_;
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(

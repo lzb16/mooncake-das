@@ -207,12 +207,13 @@ class DistributedStorageBackend
         return distributed_config_.allocator_type;
     }
 
-    void SetBatchTimeoutFixedMs(uint64_t timeout_ms) {
-        batch_timeout_fixed_ms_.store(timeout_ms, std::memory_order_release);
+    // L4 companion (bucket DFS I/O). Never null: created in the constructor.
+    l4::storage::DistributedStorageBackendL4Extension& GetL4Extension() const {
+        return *l4_ext_;
     }
-    [[nodiscard]] uint64_t GetBatchTimeoutFixedMs() const {
-        return batch_timeout_fixed_ms_.load(std::memory_order_acquire);
-    }
+
+    void SetBatchTimeoutFixedMs(uint64_t timeout_ms);
+    [[nodiscard]] uint64_t GetBatchTimeoutFixedMs() const;
 
     tl::expected<size_t, ErrorCode> InvalidateAllBucketFds();
     // Configured before I/O starts; consulted on epoch changes and cache
@@ -316,26 +317,6 @@ class DistributedStorageBackend
     std::vector<tl::expected<void, ErrorCode>> BatchWriteShard(
         const std::vector<DfsWriteRequest>& requests);
 
-    std::vector<tl::expected<void, ErrorCode>> BatchReadShard(
-        const std::vector<DfsReadRequest>& requests);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchReadBlocking(
-        const std::vector<DfsReadRequest>& requests);
-
-    void BatchReadBucket(
-        const std::vector<DfsReadRequest>& requests,
-        std::vector<tl::expected<void, ErrorCode>>& results,
-        std::chrono::steady_clock::time_point timing_start);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchReadInternal(
-        const std::vector<DfsReadRequest>& requests);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchReadTimed(
-        const std::vector<DfsReadRequest>& requests,
-        std::chrono::steady_clock::time_point request_start,
-        uint64_t total_bytes, uint64_t inflight_bytes, uint64_t timeout_ms,
-        std::chrono::steady_clock::time_point deadline);
-
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
         const std::vector<DfsWriteRequest>& requests,
         DfsWriteStageTimings* timings);
@@ -402,6 +383,10 @@ class DistributedStorageBackend
         const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results);
 
+    // Shard-replica implementation behind BatchRead(); bucket and object
+    // storage requests are routed to the L4 companion first.
+    std::vector<tl::expected<void, ErrorCode>> BatchReadShard(
+        const std::vector<DfsReadRequest>& requests);
     tl::expected<ResolvedTarget, ErrorCode> ResolveBufferedReadFallback(
         const DfsReadRequest& request);
 
@@ -422,26 +407,15 @@ class DistributedStorageBackend
         const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results);
 
-    ErrorCode AcquireInflightReadUntil(
-        uint64_t bytes, std::chrono::steady_clock::time_point deadline);
-    void ReleaseInflightRead(uint64_t bytes);
-    void SetDfsReadTimedOut(bool timed_out);
-
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
     std::unique_ptr<ObjectStorageAdapter> object_storage_adapter_;
     DistributedStorageConfig distributed_config_;
-    std::atomic<uint64_t> batch_timeout_fixed_ms_;
     std::shared_ptr<const DfsRootBinding> root_binding_;
     std::function<tl::expected<std::string, ErrorCode>()> root_identity_provider_;
     std::string root_dir_;
     std::string health_probe_path_prefix_;
     std::string active_health_probe_path_;
     uint64_t health_probe_generation_{0};
-    std::atomic<bool> dfs_read_timed_out_{false};
-    mutable std::mutex inflight_read_mutex_;
-    std::condition_variable inflight_read_cv_;
-    uint64_t inflight_read_batches_{0};
-    uint64_t inflight_read_bytes_{0};
     std::mutex health_probe_write_mutex_;
     std::string canonical_root_dir_;
     std::mutex shard_files_mutex_;
