@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <xxhash.h>
 
 namespace mooncake {
 
@@ -765,6 +766,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             dfs_bucket_recovery_.reset();
         }
         SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kInactive);
+        ReleaseDfsRecoveryWritesIfFinished();
         RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
         MasterMetricManager::instance().set_dfs_bucket_recovery_progress(0, 0);
         enable_dfs_.store(true, std::memory_order_release);
@@ -1398,15 +1400,7 @@ struct MasterService::DfsBucketRecovery {
 };
 
 void MasterService::SetDfsBucketRecoveryPhase(DfsRecoveryPhase phase) {
-    if (phase == DfsRecoveryPhase::kComplete ||
-        phase == DfsRecoveryPhase::kInactive) {
-        std::unique_lock lock(dfs_recovery_writes_mutex_);
-        dfs_recovery_phase_.store(phase, std::memory_order_release);
-        dfs_recovery_writes_.clear();
-        dfs_recovery_has_writes_.store(false, std::memory_order_release);
-    } else {
-        dfs_recovery_phase_.store(phase, std::memory_order_release);
-    }
+    dfs_recovery_phase_.store(phase, std::memory_order_release);
     MasterMetricManager::instance().set_dfs_bucket_recovery_phase(
         static_cast<uint8_t>(phase));
 }
@@ -1442,22 +1436,87 @@ bool MasterService::DfsRecoveryDiscardPending(const std::string& key) const {
     return allocator && allocator->HasPendingRecoveryDiscard(key);
 }
 
+namespace {
+
+auto DfsRecoveryWritePositions(std::string_view key, size_t bit_count) {
+    const uint64_t hash = XXH64(key.data(), key.size(), 0);
+    // Use independent halves for the starting bit and an odd stride in this
+    // power-of-two bitmap.
+    const uint64_t stride = (hash >> 32) | 1;
+    std::array<size_t, 4> positions;
+    for (size_t i = 0; i < positions.size(); ++i) {
+        positions[i] = (hash + i * stride) & (bit_count - 1);
+    }
+    return positions;
+}
+
+}  // namespace
+
 void MasterService::RecordDfsRecoveryWrite(const ObjectIdentity& object_id) {
     if (!object_id.tenant_id.IsDefault() ||
         !DfsBucketMetadataRecoveryPending()) {
         return;
     }
     std::unique_lock lock(dfs_recovery_writes_mutex_);
-    if (DfsBucketMetadataRecoveryPending()) {
-        dfs_recovery_writes_.insert(object_id.user_key);
-        dfs_recovery_has_writes_.store(true, std::memory_order_release);
+    if (!DfsBucketMetadataRecoveryPending()) return;
+    if (!dfs_recovery_write_filter_) {
+        if (dfs_recovery_has_writes_.load(std::memory_order_relaxed)) return;
+        dfs_recovery_write_filter_.reset(static_cast<uint64_t*>(
+            std::calloc(kDfsRecoveryWriteFilterBytes / sizeof(uint64_t),
+                        sizeof(uint64_t))));
+        if (!dfs_recovery_write_filter_) {
+            LOG(ERROR) << "Could not allocate DFS recovery write filter";
+            // Keep serving writes. Treat all remaining old candidates as
+            // possible conflicts for this recovery.
+            dfs_recovery_has_writes_.store(true, std::memory_order_release);
+            return;
+        }
     }
+    for (size_t bit : DfsRecoveryWritePositions(
+             object_id.user_key, kDfsRecoveryWriteFilterBytes * 8)) {
+        auto& word = dfs_recovery_write_filter_[bit / 64];
+        const uint64_t mask = uint64_t{1} << (bit % 64);
+        if ((word & mask) == 0) ++dfs_recovery_write_filter_bits_set_;
+        word |= mask;
+    }
+    dfs_recovery_has_writes_.store(true, std::memory_order_release);
 }
 
-bool MasterService::WasWrittenDuringDfsRecovery(const std::string& key) const {
+bool MasterService::MayHaveBeenWrittenDuringDfsRecovery(
+    const std::string& key) const {
     if (!dfs_recovery_has_writes_.load(std::memory_order_acquire)) return false;
     std::shared_lock lock(dfs_recovery_writes_mutex_);
-    return dfs_recovery_writes_.contains(key);
+    if (!dfs_recovery_write_filter_) {
+        return dfs_recovery_has_writes_.load(std::memory_order_relaxed);
+    }
+    for (size_t bit :
+         DfsRecoveryWritePositions(key, kDfsRecoveryWriteFilterBytes * 8)) {
+        if ((dfs_recovery_write_filter_[bit / 64] &
+             (uint64_t{1} << (bit % 64))) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void MasterService::ReleaseDfsRecoveryWritesIfFinished() {
+    decltype(dfs_recovery_write_filter_) filter(nullptr, &std::free);
+    size_t bits_set;
+    {
+        std::unique_lock lock(dfs_recovery_writes_mutex_);
+        if (DfsBucketMetadataRecoveryPending()) return;
+        dfs_recovery_has_writes_.store(false, std::memory_order_release);
+        filter.swap(dfs_recovery_write_filter_);
+        bits_set = std::exchange(dfs_recovery_write_filter_bits_set_, 0);
+    }
+    if (filter) {
+        const double fill =
+            static_cast<double>(bits_set) / (kDfsRecoveryWriteFilterBytes * 8);
+        LOG(INFO) << "DFS recovery write filter released, bytes="
+                  << kDfsRecoveryWriteFilterBytes << ", fill_ratio=" << fill
+                  << ", estimated_false_positive_rate="
+                  << fill * fill * fill * fill;
+    }
 }
 
 bool MasterService::DfsRecoveryDiscardsPending() const {
@@ -1650,6 +1709,9 @@ void MasterService::RunDfsBucketRecovery(
             }
         }
         if (prepared && !stop.stop_requested()) {
+            if (recovery->allocator->HasPendingRecoveryDiscards()) {
+                recovery->allocator->RequestMetadataFlush();
+            }
             if (rebuild_metadata) {
                 const auto skipped =
                     RegisterRecoveredDfsReplicas(*recovery, stop);
@@ -1687,7 +1749,9 @@ void MasterService::RunDfsBucketRecovery(
             recovery->allocator->RequestMetadataFlush();
         }
     }
-    if (!registered) {
+    if (registered) {
+        ReleaseDfsRecoveryWritesIfFinished();
+    } else {
         static DfsLogLimiter failure_log_limiter;
         if (auto suppressed = failure_log_limiter.ShouldLog()) {
             LOG(ERROR)
@@ -1868,7 +1932,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                     });
                 if (already_registered) return RegistrationResult::kExisting;
             }
-            if (WasWrittenDuringDfsRecovery(entry.key)) {
+            if (MayHaveBeenWrittenDuringDfsRecovery(entry.key)) {
                 allocator.DiscardUnregisteredRecoveredReplicas(
                     std::span(&entry, 1));
                 return RegistrationResult::kDiscarded;

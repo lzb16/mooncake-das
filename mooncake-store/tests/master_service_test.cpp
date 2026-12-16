@@ -8102,6 +8102,8 @@ TEST_F(MasterServiceTest, DfsRecoveryDoesNotRestoreReplacedAndEvictedKeys) {
         replicas.replica_num = 1;
         replicas.preferred_segment = "evicted_writer";
         PutCompletedObject(service, memory.client_id, evicted_key, replicas);
+        EXPECT_EQ(MasterServiceTestPeer::DfsRecoveryWriteFilterBytes(service),
+                  128u * 1024u * 1024u);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         MasterServiceTestPeer(service).RunBatchEvictForTesting(1.0, 1.0);
         EXPECT_FALSE(MasterServiceTestPeer::ReadObject(
@@ -8121,6 +8123,10 @@ TEST_F(MasterServiceTest, DfsRecoveryDoesNotRestoreReplacedAndEvictedKeys) {
         resume.set_value();
         WaitUntil(
             [&] { return MasterServiceTestPeer::IsDfsWriteAllowed(service); });
+        WaitUntil([&] {
+            return MasterServiceTestPeer::DfsRecoveryWriteFilterBytes(
+                       service) == 0;
+        });
         EXPECT_FALSE(service.GetReplicaList(evicted_key, TenantId::Default()));
         EXPECT_FALSE(
             service.GetReplicaList(unmounted_key, TenantId::Default()));
@@ -8131,6 +8137,40 @@ TEST_F(MasterServiceTest, DfsRecoveryDoesNotRestoreReplacedAndEvictedKeys) {
         ASSERT_TRUE(
             restarted.Init(DistributedStorageConfig::FromEnvironment()));
         EXPECT_TRUE(restarted.TakeRecoveredReplicas().empty());
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, EmptyDfsRetryReleasesRecoveryWriteFilter) {
+    const auto root = MakeDfsTestRoot("empty_retry_write_filter");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ASSERT_TRUE(std::filesystem::remove(root));
+    {
+        std::ofstream blocker(root);
+        ASSERT_TRUE(blocker.good());
+    }
+    {
+        MasterService service;
+        const auto memory = PrepareSimpleSegment(service);
+        ReplicateConfig replicas;
+        replicas.replica_num = 1;
+        PutCompletedObject(service, memory.client_id,
+                           "written_while_unavailable", replicas);
+        ASSERT_EQ(MasterServiceTestPeer::DfsRecoveryWriteFilterBytes(service),
+                  128u * 1024u * 1024u);
+
+        ASSERT_TRUE(std::filesystem::remove(root));
+        ASSERT_TRUE(std::filesystem::create_directory(root));
+        WaitUntil(
+            [&] {
+                return MasterServiceTestPeer::IsDfsWriteAllowed(service) &&
+                       MasterServiceTestPeer::DfsRecoveryWriteFilterBytes(
+                           service) == 0;
+            },
+            std::chrono::seconds(15));
+        EXPECT_TRUE(service.GetReplicaList("written_while_unavailable",
+                                           TenantId::Default()));
     }
     std::filesystem::remove_all(root);
 }

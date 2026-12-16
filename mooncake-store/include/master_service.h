@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <list>
@@ -1789,7 +1790,8 @@ class MasterService {
         DfsBucketRecovery& recovery, std::stop_token stop);
     bool DfsBucketMetadataRecoveryPending() const;
     void RecordDfsRecoveryWrite(const ObjectIdentity& object_id);
-    bool WasWrittenDuringDfsRecovery(const std::string& key) const;
+    bool MayHaveBeenWrittenDuringDfsRecovery(const std::string& key) const;
+    void ReleaseDfsRecoveryWritesIfFinished();
     bool DfsRecoveryDiscardPending(const std::string& key) const;
     bool DfsRecoveryDiscardsPending() const;
     uint8_t DfsAccessMask() const;
@@ -3017,9 +3019,13 @@ class MasterService {
     // Deadline cleanup serializes with Put admission and completion without
     // waiting on individual object locks held by other requests.
     std::shared_mutex dfs_deadline_discard_mutex_;
-    // Successful writes outlive the object-table entry for this recovery.
+    // The Bloom filter is allocated on the first recovery-period write and
+    // survives same-root retries. Keys outlive the object-table entries.
+    static constexpr size_t kDfsRecoveryWriteFilterBytes = 128u * 1024u * 1024u;
     mutable std::shared_mutex dfs_recovery_writes_mutex_;
-    std::unordered_set<std::string> dfs_recovery_writes_;
+    std::unique_ptr<uint64_t[], decltype(&std::free)>
+        dfs_recovery_write_filter_{nullptr, &std::free};
+    size_t dfs_recovery_write_filter_bits_set_ = 0;
     std::atomic<bool> dfs_recovery_has_writes_{false};
     // Owned by the DFS root guard thread.
     std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};

@@ -136,6 +136,13 @@ class MasterServiceTestPeer {
         return service.retired_dfs_allocators_.size();
     }
 
+    static size_t DfsRecoveryWriteFilterBytes(const MasterService& service) {
+        std::shared_lock lock(service.dfs_recovery_writes_mutex_);
+        return service.dfs_recovery_write_filter_
+                   ? MasterService::kDfsRecoveryWriteFilterBytes
+                   : 0;
+    }
+
     static void SetDfsRegistering(MasterService& service) {
         service.dfs_recovery_phase_.store(
             MasterService::DfsRecoveryPhase::kRegistering);

@@ -589,6 +589,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // destructor or move assignment (restore its cold position).
     void AbortEviction(PendingEviction&& pending, bool demote);
 
+    enum class RecoveryDiscardState : uint8_t {
+        kNone,
+        kTombstone,
+        kDuplicateTombstone,
+        kProtectedWinner,
+        kDeferredWinnerDiscard,
+    };
+
     struct BucketEntry {
         BucketEntry() = default;
         BucketEntry(uint64_t entry_offset_in, uint64_t key_size_in,
@@ -608,8 +616,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         uint64_t generation = 0;
         std::atomic<int32_t> state{
             static_cast<int32_t>(BucketEntryState::PENDING)};
-        bool recovery_discard_pending = false;
-        bool recovery_duplicate_pending = false;
+        std::atomic<RecoveryDiscardState> recovery_discard{
+            RecoveryDiscardState::kNone};
         bool recovery_winner = false;  // Used while rebuilding the index.
     };
 
@@ -653,6 +661,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::atomic<bool> mtime_dirty{false};
         // Tombstoned entries, kept for eviction bookkeeping.
         std::atomic<uint64_t> tombstones{0};
+        // Includes winners protected until every older copy is durably dead.
         size_t pending_recovery_discards = 0;
         // Must remain a node-based std::unordered_map so rehashes never move
         // std::string keys (including <=15B SSO strings) referenced by
@@ -662,9 +671,13 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     void DiscardRecoveredDuplicate(BucketState& bucket, const std::string& key,
                                    BucketEntry& entry);
+    static void TombstoneRecoveredEntry(BucketState& bucket, BucketEntry& entry,
+                                        RecoveryDiscardState discard);
     // Requires the bucket lock once the bucket is published.
     void ReleasePersistedRecoveryDiscards(
         BucketState& bucket, const PersistedBucketMetadata& snapshot);
+    std::vector<BucketPtr> ReleaseRecoveryDuplicateWinners(
+        const std::function<bool()>& can_flush);
     std::optional<RecoveredReplica> MakeRecoveredReplica(
         const std::string& key, int64_t bucket_id,
         const BucketEntry& entry) const;
@@ -709,6 +722,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     size_t FlushBucketMetadata(std::vector<BucketPtr> pending,
                                const std::function<bool()>& can_flush);
+    size_t FlushBucketMetadataPass(std::vector<BucketPtr> pending,
+                                   const std::function<bool()>& can_flush);
     std::vector<BucketPtr> CollectDirtyMetadataBuckets() const;
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
@@ -1103,8 +1118,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::atomic<size_t> pending_recovery_discards_{0};
     // Losing copies do not have a key_index_ entry. Keep their per-key
     // dependencies until every affected bucket has persisted its tombstones.
+    struct PendingRecoveryDuplicate {
+        size_t remaining_losers = 0;
+        BucketPtr winner;
+    };
     mutable std::shared_mutex pending_recovery_duplicates_mutex_;
-    std::unordered_map<std::string, size_t> pending_recovery_duplicates_;
+    std::unordered_map<std::string, PendingRecoveryDuplicate>
+        pending_recovery_duplicates_;
+    std::atomic<size_t> ready_recovery_winners_{0};
     // Once the high watermark is crossed, keep evicting until usage falls
     // below the low watermark; protected buckets may make that span several
     // prepare/resolve rounds. Guarded by pool_mutex_.

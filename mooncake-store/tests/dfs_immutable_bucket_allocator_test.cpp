@@ -1492,30 +1492,32 @@ TEST(ImmutableBucketAllocatorTest, RecoveryChoosesLargestEntryGeneration) {
               ImmutableBucketAllocator::RecoveredReplicaState::kCommitted);
 }
 
+class RejectOldBucketWrite : public PosixFsAdapter {
+   public:
+    explicit RejectOldBucketWrite(std::string path)
+        : old_path(std::move(path)) {}
+
+    tl::expected<size_t, ErrorCode> WriteFile(
+        const std::string& path, std::span<const char> data) override {
+        if (reject && path == old_path) {
+            return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+        }
+        return PosixFsAdapter::WriteFile(path, data);
+    }
+
+    const std::string old_path;
+    bool reject = true;
+};
+
 TEST(ImmutableBucketAllocatorTest, RecoveryDiscardWaitsForLosingBucket) {
     TempDir tmp("bucket_duplicate_flush");
     const std::string key = "duplicate";
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
     ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 2, kBucketCapacity));
     ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, key, 0, 10)));
     ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, key, 0, 11)));
-
-    class RejectOldBucketWrite : public PosixFsAdapter {
-       public:
-        explicit RejectOldBucketWrite(std::string path)
-            : old_path(std::move(path)) {}
-
-        tl::expected<size_t, ErrorCode> WriteFile(
-            const std::string& path, std::span<const char> data) override {
-            if (reject && path == old_path) {
-                return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
-            }
-            return PosixFsAdapter::WriteFile(path, data);
-        }
-
-        const std::string old_path;
-        bool reject = true;
-    };
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(2, key, 0, 11)));
 
     const auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
     {
@@ -1531,22 +1533,89 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDiscardWaitsForLosingBucket) {
         ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
         const auto candidates = allocator.TakeRecoveredReplicas();
         ASSERT_EQ(candidates.size(), 1u);
-        ASSERT_EQ(candidates.front().descriptor.shard_idx, 1);
+        ASSERT_EQ(candidates.front().descriptor.shard_idx, 2);
+        EXPECT_EQ(allocator.GetRecoveredReplicaState(candidates.front()),
+                  ImmutableBucketAllocator::RecoveredReplicaState::kFrozen);
         allocator.DiscardUnregisteredRecoveredReplicas(candidates);
 
-        ASSERT_EQ(allocator.FlushDirtyMetadata(), 1u);
-        EXPECT_FALSE(allocator.GetBucketIdForKey(key));
+        EXPECT_EQ(allocator.FlushDirtyMetadata(), 0u);
+        EXPECT_EQ(allocator.GetBucketIdForKey(key), 2);
+        EXPECT_TRUE(allocator.PrepareInvalidation(2).Empty());
         EXPECT_TRUE(allocator.HasPendingRecoveryDiscard(key));
         EXPECT_TRUE(allocator.HasPendingRecoveryDiscards());
 
         failing_adapter->reject = false;
-        ASSERT_EQ(allocator.FlushDirtyMetadata(), 1u);
+        ASSERT_EQ(allocator.FlushDirtyMetadata(), 2u);
+        EXPECT_FALSE(allocator.GetBucketIdForKey(key));
         EXPECT_FALSE(allocator.HasPendingRecoveryDiscard(key));
         EXPECT_FALSE(allocator.HasPendingRecoveryDiscards());
+        EXPECT_FALSE(allocator.PrepareInvalidation(2).Empty());
     }
     ImmutableBucketAllocator restarted;
     ASSERT_TRUE(restarted.Init(config));
     EXPECT_TRUE(restarted.TakeRecoveredReplicas().empty());
+}
+
+TEST(BucketMetadataDurabilityTest, AbruptRestartKeepsProtectedDuplicateWinner) {
+    for (const bool discard_winner : {false, true}) {
+        TempDir tmp("bucket_duplicate_crash");
+        const std::string key = "duplicate";
+        ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+        ASSERT_TRUE(CreateBucketDataFile(tmp, 1, kBucketCapacity));
+        ASSERT_TRUE(
+            WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, key, 0, 10)));
+        ASSERT_TRUE(
+            WriteBucketMetadata(tmp, MakeMetadataSnapshot(1, key, 0, 11)));
+        auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 2);
+        config.eviction_enabled = true;
+        config.eviction_low_watermark = 0.01;
+        config.eviction_high_watermark = 0.03;
+        config.ready_bucket_target = 0;
+        const pid_t child = ::fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            ImmutableBucketAllocator allocator;
+            if (!allocator.InitWithDeferredRecovery(config)) ::_exit(30);
+            auto adapter =
+                std::make_unique<RejectOldBucketWrite>(BucketMetaFile(tmp, 0));
+            if (!adapter->Init(tmp.path())) ::_exit(31);
+            ImmutableBucketAllocatorTestPeer::SetAdapter(allocator,
+                                                         std::move(adapter));
+            const std::atomic<bool> cancelled{false};
+            if (!allocator.PrepareRecovery(cancelled)) ::_exit(32);
+            const auto candidates = allocator.TakeRecoveredReplicas();
+            if (candidates.size() != 1 ||
+                candidates.front().descriptor.shard_idx != 1) {
+                ::_exit(33);
+            }
+            if (discard_winner) {
+                allocator.DiscardUnregisteredRecoveredReplicas(candidates);
+            } else {
+                if (!allocator.PrepareEviction().Empty() ||
+                    !allocator.PrepareEvictionForLowUtilization(0.9).Empty() ||
+                    !allocator.PrepareEvictionForAllocationFailure().Empty() ||
+                    !allocator.PrepareInvalidation(1).Empty()) {
+                    ::_exit(34);
+                }
+                allocator.Free(key, candidates.front().descriptor);
+            }
+            allocator.FlushDirtyMetadata();
+            ::_exit(0);
+        }
+        int status = 0;
+        ASSERT_EQ(::waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 0);
+
+        for (int restart = 0; restart < 2; ++restart) {
+            ImmutableBucketAllocator recovered;
+            ASSERT_TRUE(recovered.Init(config));
+            const auto replicas = recovered.TakeRecoveredReplicas();
+            ASSERT_EQ(replicas.size(), 1u);
+            EXPECT_EQ(replicas.front().descriptor.shard_idx, 1);
+            EXPECT_EQ(replicas.front().descriptor.AllocationGeneration(), 11u);
+        }
+    }
 }
 
 TEST(ImmutableBucketAllocatorTest, RecoveryBreaksGenerationTiesByLocation) {

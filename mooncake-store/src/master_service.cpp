@@ -1143,6 +1143,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         enable_dfs_.store(true, std::memory_order_release);
     }
     dfs_retry_needed_.store(false, std::memory_order_release);
+    ReleaseDfsRecoveryWritesIfFinished();
 
     LOG(INFO) << "DFS allocator initialized, type="
               << ToString(dfs_config.allocator_type) << ", config={"
