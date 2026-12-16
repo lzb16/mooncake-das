@@ -207,8 +207,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     tl::expected<void, ErrorCode> InitWithDeferredRecovery(
         const DistributedStorageConfig& config);
     bool HasRecoveryData() const { return recovery_files_.has_value(); }
-    bool RetirementManifestReadFailed() const {
-        return retirement_manifest_read_failed_;
+    bool RetirementManifestFailed() const {
+        return retirement_manifest_failed_;
     }
     tl::expected<void, ErrorCode> PrepareRecovery(
         const std::atomic<bool>& cancelled);
@@ -913,7 +913,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::atomic<size_t> bucket_create_worker_count_{0};
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
-    bool retirement_manifest_read_failed_ = false;
+    bool retirement_manifest_failed_ = false;
     // After initialization, access under metadata_io_root_mutex_.
     bool MatchesRecoveryRoot() const;
     uint64_t recovery_root_device_ = 0;

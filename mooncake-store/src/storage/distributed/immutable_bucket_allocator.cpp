@@ -1031,10 +1031,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::DeleteBucketFiles(
                        << bucket_id << ", error=" << meta_result.error()
                        << ", suppressed=" << *suppressed;
         }
-        if (bucket_recovery_enabled_)
-            return tl::make_unexpected(meta_result.error());
     }
-    // With recovery off, even a failed metadata unlink must not leave an
+    // Attempt both unlinks. A failed metadata unlink must not leave an
     // otherwise removable data file available to a subsequent restart.
     if (cancelled && cancelled->load(std::memory_order_acquire))
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -4589,7 +4587,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
 tl::expected<ImmutableBucketAllocator::RecoveryFiles, ErrorCode>
 ImmutableBucketAllocator::ScanRecoveryFiles() {
     const auto started = std::chrono::steady_clock::now();
-    retirement_manifest_read_failed_ = false;
+    retirement_manifest_failed_ = false;
     struct stat root{};
     if (::stat(fsdir_.c_str(), &root) != 0 || !S_ISDIR(root.st_mode))
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
@@ -4605,7 +4603,7 @@ ImmutableBucketAllocator::ScanRecoveryFiles() {
     const bool manifest_listed = std::find(files->begin(), files->end(),
                                            kRetiredBucketsFile) != files->end();
     if (bucket_recovery_enabled_) {
-        retirement_manifest_read_failed_ = true;
+        retirement_manifest_failed_ = true;
         const auto manifest_path = fsdir_ + "/" + kRetiredBucketsFile;
         auto manifest_size = fs_adapter_->GetFileSize(manifest_path);
         if (manifest_size) {
@@ -4641,7 +4639,7 @@ ImmutableBucketAllocator::ScanRecoveryFiles() {
                    manifest_listed) {
             return tl::make_unexpected(manifest_size.error());
         }
-        retirement_manifest_read_failed_ = false;
+        retirement_manifest_failed_ = false;
     } else {
         result.cleanup_retirement_manifest =
             manifest_listed ||
@@ -4852,7 +4850,10 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         if (!bucket_recovery_enabled_ && !meta_ids.empty()) {
             if (!same_root()) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
             auto persisted = PersistRecoveryRetirements(legacy_ids, fsdir_);
-            if (!persisted) return persisted;
+            if (!persisted) {
+                retirement_manifest_failed_ = true;
+                return persisted;
+            }
             files.cleanup_retirement_manifest = true;
         }
         if (files.cleanup_retirement_manifest) {
@@ -5587,6 +5588,22 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     if (!same_root()) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    // A configuration change can make a discarded snapshot readable again.
+    // If cleanup fails, commit the ID with the other retirements before
+    // exposing this allocator. Do not count it as a directory read failure.
+    for (const int64_t id : discarded_ids) {
+        if (newly_retired.contains(id)) continue;
+        if (cancelled.load(std::memory_order_acquire)) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (!DeleteBucketFiles(id, &cancelled)) newly_retired.insert(id);
+    }
+    if (!discarded_ids.empty()) {
+        if (cancelled.load(std::memory_order_acquire) || !same_root())
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        if (auto synced = fs_adapter_->SyncDirectory(fsdir_); !synced)
+            return synced;
+    }
     if (!newly_retired.empty()) {
         // Persist older losers before retiring a known newer copy. A restart
         // after the retirement commit must not recover those older copies.
@@ -5632,13 +5649,6 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
         if (!ReclaimRecoveryBucket(id, false, &cancelled)) QueueRecoveryCleanup(id);
-    }
-    for (const int64_t id : discarded_ids) {
-        if (retired_ids.contains(id)) continue;
-        if (cancelled.load(std::memory_order_acquire)) {
-            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-        }
-        if (!DeleteBucketFiles(id, &cancelled)) QueueRecoveryCleanup(id);
     }
     for (const int64_t data_id : data_ids) {
         if (cancelled.load(std::memory_order_acquire)) {

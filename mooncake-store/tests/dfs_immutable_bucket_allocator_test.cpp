@@ -2287,7 +2287,10 @@ TEST(ImmutableBucketAllocatorTest, CancelPreparationStopsFurtherFileChanges) {
     }
 }
 
-TEST(ImmutableBucketAllocatorTest, DisabledSweepCannotReviveOldObjects) {
+class RecoveryCleanupTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(RecoveryCleanupTest, OldObjectsStayDiscardedAfterFailedUnlink) {
+    const bool shrink = GetParam();
     class BlockUnlink : public PosixFsAdapter {
        public:
         std::unordered_set<std::string> blocked;
@@ -2300,8 +2303,8 @@ TEST(ImmutableBucketAllocatorTest, DisabledSweepCannotReviveOldObjects) {
     };
     for (int blocked : {1, 2, 3}) {
         SCOPED_TRACE(blocked);
-        TempDir tmp("disabled_sweep_restart");
-        auto config = MakeBucketConfig(tmp.path(), kAlignment, 8);
+        TempDir tmp("failed_cleanup_restart");
+        auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
         int64_t id;
         {
             ImmutableBucketAllocator first;
@@ -2310,7 +2313,7 @@ TEST(ImmutableBucketAllocatorTest, DisabledSweepCannotReviveOldObjects) {
             ASSERT_TRUE(old);
             id = old->shard_idx;
             ASSERT_TRUE(first.MarkCommitted("key", *old));
-            ASSERT_TRUE(RollOverActiveBucket(first, "tail", kAlignment));
+            ASSERT_TRUE(RollOverActiveBucket(first, "tail", kBucketCapacity));
         }
         const std::array<std::string, 2> paths = {BucketMetaFile(tmp, id),
                                                   BucketDataFile(tmp, id)};
@@ -2319,22 +2322,28 @@ TEST(ImmutableBucketAllocatorTest, DisabledSweepCannotReviveOldObjects) {
             ASSERT_TRUE(std::filesystem::exists(paths[i]));
             if (blocked & (1 << i)) adapter->blocked.insert(paths[i]);
         }
-        config.bucket_recovery_enabled = false;
+        // Either disable recovery or reject the old bucket by reducing size.
+        config.bucket_recovery_enabled = shrink;
+        if (shrink) config.bucket_capacity = kBucketCapacity / 2;
         {
-            ImmutableBucketAllocator disabled;
+            ImmutableBucketAllocator second;
             ASSERT_TRUE(ImmutableBucketAllocatorTestPeer::InitWithAdapter(
-                disabled, config, std::move(adapter)));
-            ImmutableBucketAllocatorTestPeer::WaitForLegacyCleanup(disabled);
+                second, config, std::move(adapter)));
+            ImmutableBucketAllocatorTestPeer::WaitForLegacyCleanup(second);
             ASSERT_TRUE(std::filesystem::exists(
                 tmp.file(".mooncake_dfs_retired_buckets")));
-            auto replacement = disabled.Allocate("key", 100);
+            auto replacement = second.Allocate("key", 100);
             ASSERT_TRUE(replacement);
-            ASSERT_TRUE(disabled.MarkCommitted("key", *replacement));
+            ASSERT_TRUE(second.MarkCommitted("key", *replacement));
+            second.Free("key", *replacement);
+            ASSERT_TRUE(RollOverActiveBucket(second, "next_tail",
+                                             config.bucket_capacity));
         }
         for (int i = 0; i < 2; ++i) {
             EXPECT_EQ(std::filesystem::exists(paths[i]), (blocked & (1 << i)) != 0);
         }
         config.bucket_recovery_enabled = true;
+        config.bucket_capacity = kBucketCapacity;
         for (int restart = 0; restart < 2; ++restart) {
             ImmutableBucketAllocator next;
             ASSERT_TRUE(next.Init(config));
@@ -2344,6 +2353,9 @@ TEST(ImmutableBucketAllocatorTest, DisabledSweepCannotReviveOldObjects) {
         for (const auto& path : paths) EXPECT_FALSE(std::filesystem::exists(path));
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(DisabledOrSmallerCapacity, RecoveryCleanupTest,
+                         ::testing::Bool());
 
 TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudget) {
     TempDir tmp("bucket_no_recovery");
@@ -3016,6 +3028,46 @@ class RejectRetirementManifestAdapter : public PosixFsAdapter {
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
 };
+
+TEST(ImmutableBucketAllocatorTest, DisabledSweepReportsManifestCommitFailures) {
+    class FailCommit : public PosixFsAdapter {
+       public:
+        int step = 0;
+        tl::expected<size_t, ErrorCode> WriteFile(
+            const std::string& path, std::span<const char> bytes) override {
+            if (step == 0 && path.ends_with(".mooncake_dfs_retired_buckets.tmp"))
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            return PosixFsAdapter::WriteFile(path, bytes);
+        }
+        tl::expected<void, ErrorCode> SyncFile(const std::string& path) override {
+            if (step == 1 && path.ends_with(".mooncake_dfs_retired_buckets.tmp"))
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            return PosixFsAdapter::SyncFile(path);
+        }
+        tl::expected<void, ErrorCode> RenameFile(
+            const std::string& src, const std::string& dst) override {
+            if (step == 2 && dst.ends_with(".mooncake_dfs_retired_buckets"))
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            return PosixFsAdapter::RenameFile(src, dst);
+        }
+    };
+    TempDir tmp("disabled_manifest_failure");
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.bucket_recovery_enabled = false;
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "old", 0, 1)));
+    for (int step : {0, 1, 2}) {
+        SCOPED_TRACE(step);
+        ImmutableBucketAllocator allocator;
+        auto adapter = std::make_unique<FailCommit>();
+        adapter->step = step;
+        EXPECT_FALSE(ImmutableBucketAllocatorTestPeer::InitWithAdapter(
+            allocator, config, std::move(adapter)));
+        EXPECT_TRUE(allocator.RetirementManifestFailed());
+        EXPECT_TRUE(std::filesystem::exists(BucketMetaFile(tmp, 0)));
+        EXPECT_TRUE(std::filesystem::exists(BucketDataFile(tmp, 0)));
+    }
+}
 
 TEST(ImmutableBucketAllocatorTest, RetirementCommitFailureKeepsOriginalFiles) {
     TempDir tmp("bucket_retirement_write_error");

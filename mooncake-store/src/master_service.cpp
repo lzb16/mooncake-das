@@ -1096,13 +1096,13 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         }
         enable_dfs_ = false;
         const bool manifest_failed =
-            bucket_allocator &&
-            bucket_allocator->RetirementManifestReadFailed();
+            bucket_allocator && bucket_allocator->RetirementManifestFailed();
         const bool permanent =
             !manifest_failed &&
             (init_result.error() == ErrorCode::INVALID_PARAMS ||
              init_result.error() == ErrorCode::NOT_SUPPORTED);
-        if (bucket_allocator && dfs_config.bucket_recovery_enabled) {
+        if (bucket_allocator &&
+            (dfs_config.bucket_recovery_enabled || manifest_failed)) {
             RecordDfsBucketRecoveryOutcome(init_result.error());
         }
         dfs_retry_needed_.store(!permanent, std::memory_order_release);
@@ -1150,8 +1150,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         if (bucket_allocator) {
             // In HA, object metadata is owned by snapshot restore and replay.
             (void)bucket_allocator->TakeRecoveredReplicas();
-            if (dfs_config.bucket_recovery_enabled)
-                RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
+            RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
         }
         SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kInactive);
         enable_dfs_.store(true, std::memory_order_release);

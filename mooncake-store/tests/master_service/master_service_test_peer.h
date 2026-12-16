@@ -76,6 +76,11 @@ class MasterServiceTestPeer {
         service.ReconcileDfsRootFiles();
     }
 
+    static void RetryDfsNow(MasterService& service) {
+        service.dfs_recovery_retry_at_ = {};
+        service.ReconcileDfsRootFiles();
+    }
+
     static void ChangeExpectedDfsDevice(MasterService& service) {
         std::lock_guard lock(service.dfs_root_guard_mutex_);
         ++service.dfs_root_guard_device_;

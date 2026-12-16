@@ -1778,6 +1778,7 @@ class MasterService {
     void SetDfsBucketRecoveryPhase(DfsRecoveryPhase phase);
     void RecordDfsBucketRecoveryOutcome(ErrorCode error,
                                         size_t skipped_at_deadline = 0);
+    void RetryDfsBucketRecovery();
     void StartDfsBucketRecovery(
         std::shared_ptr<ImmutableBucketAllocator> allocator,
         bool rebuild_metadata, const DistributedStorageConfig& config,
@@ -1787,7 +1788,7 @@ class MasterService {
         const std::shared_ptr<DfsBucketRecovery>& recovery,
         std::stop_token stop, bool rebuild_metadata);
     std::optional<size_t> RegisterRecoveredDfsReplicas(
-        DfsBucketRecovery& recovery, std::stop_token stop);
+        DfsBucketRecovery& recovery, std::stop_token stop, bool rebuild_metadata);
     bool DfsBucketMetadataRecoveryPending() const;
     void RecordDfsRecoveryWrite(const ObjectIdentity& object_id);
     bool MayHaveBeenWrittenDuringDfsRecovery(const std::string& key) const;
@@ -2437,7 +2438,7 @@ class MasterService {
     std::thread dfs_retry_thread_;
     std::mutex dfs_retry_mutex_;
     std::condition_variable dfs_retry_cv_;
-    std::mutex dfs_root_guard_mutex_;
+    mutable std::mutex dfs_root_guard_mutex_;
     std::string dfs_root_guard_path_;
     std::string dfs_root_guard_identity_;
     uint64_t dfs_root_guard_device_{0};

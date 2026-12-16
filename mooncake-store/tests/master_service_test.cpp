@@ -7708,13 +7708,21 @@ TEST_F(MasterServiceTest, DfsMetadataSyncDoesNotBlockPutOrRootGuard) {
     std::filesystem::remove_all(root);
 }
 
-TEST_F(MasterServiceTest, CorruptRetirementManifestKeepsMemoryAvailable) {
+class RetirementManifestFailureTest : public MasterServiceTest,
+                                      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(RetirementManifestFailureTest, KeepsMemoryAvailable) {
+    const bool fail_write = GetParam();
     const auto root = MakeDfsTestRoot("corrupt_retirement_manifest");
     ScopedBucketDfsEnv env(root, "1048576", "16");
-    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED",
+                          fail_write ? "false" : "true");
     const auto manifest = root + "/.mooncake_dfs_retired_buckets";
     const auto backup = manifest + ".test-backup";
-    {
+    if (fail_write) {
+        std::ofstream(root + "/bucket_000008.meta") << "old";
+        ASSERT_TRUE(std::filesystem::create_directory(manifest + ".tmp"));
+    } else {
         const auto unreadable =
             std::filesystem::path(root) / "bucket_000008.meta";
         std::filesystem::create_symlink(unreadable.filename(), unreadable);
@@ -7722,9 +7730,9 @@ TEST_F(MasterServiceTest, CorruptRetirementManifestKeepsMemoryAvailable) {
         ASSERT_TRUE(
             allocator.Init(DistributedStorageConfig::FromEnvironment()));
         ASSERT_TRUE(allocator.IsRecoveryIsolatedBucket(8));
+        std::filesystem::rename(manifest, backup);
+        std::ofstream(manifest) << "corrupt retirement manifest";
     }
-    std::filesystem::rename(manifest, backup);
-    std::ofstream(manifest) << "corrupt retirement manifest";
     {
         MasterService service(MasterServiceConfig::builder()
                                   .set_client_live_ttl_sec(180)
@@ -7754,7 +7762,11 @@ TEST_F(MasterServiceTest, CorruptRetirementManifestKeepsMemoryAvailable) {
                                    TenantId::Default(), ReplicaType::MEMORY));
         ASSERT_TRUE(service.GetReplicaList("degraded", TenantId::Default()));
 
-        std::filesystem::rename(backup, manifest);
+        if (fail_write) {
+            ASSERT_TRUE(std::filesystem::remove(manifest + ".tmp"));
+        } else {
+            std::filesystem::rename(backup, manifest);
+        }
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(20);
         do {
@@ -7773,6 +7785,56 @@ TEST_F(MasterServiceTest, CorruptRetirementManifestKeepsMemoryAvailable) {
         EXPECT_NE(FindDfsDescriptor(*restored), nullptr);
     }
     std::filesystem::remove_all(root);
+}
+
+INSTANTIATE_TEST_SUITE_P(ReadOrWrite, RetirementManifestFailureTest,
+                         ::testing::Bool());
+
+TEST_F(MasterServiceTest, SameRootRetryRepairsGuardWithoutReplacingAllocator) {
+    for (const char* guard : {kDfsRootIdentityFileName, kDfsRootMarkerFileName}) {
+        SCOPED_TRACE(guard);
+        const auto root = MakeDfsTestRoot("same_root_retry");
+        ScopedBucketDfsEnv env(root, "4096", "8");
+        ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+        ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+        ScopedEnvVar interval("MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS", "3600");
+        {
+            ImmutableBucketAllocator seed;
+            ASSERT_TRUE(seed.Init(DistributedStorageConfig::FromEnvironment()));
+            auto old = seed.Allocate("kept", 100);
+            ASSERT_TRUE(old);
+            ASSERT_TRUE(seed.MarkCommitted("kept", *old));
+            ASSERT_TRUE(seed.Allocate("tail", 100));
+            ASSERT_GT(seed.FlushDirtyMetadata(), 0u);
+        }
+        const auto bad1 = std::filesystem::path(root) / "bucket_000099.meta";
+        const auto bad2 = std::filesystem::path(root) / "bucket_000100.meta";
+        std::filesystem::create_symlink(bad1.filename(), bad1);
+        std::filesystem::create_symlink(bad2.filename(), bad2);
+        {
+            MasterService service;
+            MasterServiceTestPeer::StopEviction(service);
+            const auto failed = [&] {
+                return MasterServiceTestPeer::IsDfsBucketRecoveryUnavailable(service);
+            };
+            WaitUntil(failed);
+            ASSERT_TRUE(failed());
+            auto* original = &MasterServiceTestPeer::BucketAllocator(service);
+            MasterServiceTestPeer::ReconcileDfsRootFiles(service);
+            WaitUntil(failed);
+            ASSERT_GE(MasterServiceTestPeer::GetDfsRecoveryFailureCount(service), 2u);
+            ASSERT_TRUE(std::filesystem::remove(bad1));
+            ASSERT_TRUE(std::filesystem::remove(bad2));
+            const auto path = std::filesystem::path(root) / guard;
+            ASSERT_TRUE(std::filesystem::remove(path));
+            MasterServiceTestPeer::RetryDfsNow(service);
+            WaitUntil([&] { return MasterServiceTestPeer::IsDfsWriteAllowed(service); });
+            EXPECT_TRUE(std::filesystem::exists(path));
+            EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service), original);
+            EXPECT_TRUE(service.GetReplicaList("kept", TenantId::Default()));
+        }
+        std::filesystem::remove_all(root);
+    }
 }
 
 TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
