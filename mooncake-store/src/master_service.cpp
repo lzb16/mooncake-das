@@ -1204,7 +1204,7 @@ MasterService::~MasterService() {
         eviction_thread_.join();
     }
     if (dfs_eviction_thread_.joinable()) dfs_eviction_thread_.join();
-    (void)StopDfsBucketRecovery();
+    StopDfsBucketRecovery(/*drain_preparation=*/true);
     dfs_metadata_flush_worker_->Stop();
     dfs_eviction_worker_pool_.Stop();
     if (client_monitor_thread_.joinable()) {
@@ -6668,14 +6668,14 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             // and no other writer of the key lands in between.
             // An Upsert can replace a key whose old DFS replica is not yet
             // visible, even when this request only asks for memory.
+            MetadataAccessorRW accessor(
+                this, object_id,
+                MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
             if (object_id.tenant_id.IsDefault() &&
                 (DfsBucketMetadataRecoveryPending() ||
                  DfsRecoveryDiscardPending(key))) {
                 return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
             }
-            MetadataAccessorRW accessor(
-                this, object_id,
-                MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
             if (auto admitted = accessor.Grow(0); !admitted) {
                 return tl::make_unexpected(admitted.error());
             }
@@ -8101,12 +8101,12 @@ auto MasterService::RemoveObject(const std::string& key,
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    MetadataAccessorRW accessor(this, object_id);
     if (object_id.tenant_id.IsDefault() &&
         (DfsBucketMetadataRecoveryPending() ||
          DfsRecoveryDiscardPending(key))) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
-    MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
         VLOG(1) << "key=" << key << ", error=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -8194,7 +8194,8 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
     const auto removable = [&](const std::string& key,
                                const ObjectMetadata& metadata,
                                const route::ObjectState& state) {
-        if (weight_manager_.IsManagedGroup(metadata.GroupId())) {
+        if (weight_manager_.IsManagedGroup(metadata.GroupId()) ||
+            (tenant_id.IsDefault() && DfsRecoveryDiscardPending(key))) {
             return false;
         }
         auto checked = CheckRemovable(metadata, state, force, now);
@@ -8400,15 +8401,15 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
     const auto now = std::chrono::system_clock::now();
     for (size_t original_idx = 0; original_idx < keys.size(); ++original_idx) {
         const std::string& key = keys[original_idx];
+        // Every check and the erase run under the key's lock, so a
+        // concurrent write on this key cannot slip between them.
+        MetadataAccessorRW accessor(this,
+                                    MakeObjectIdentity(key, normalized_tenant));
         if (normalized_tenant.IsDefault() && DfsRecoveryDiscardPending(key)) {
             results[original_idx] =
                 tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
             continue;
         }
-        // Every check and the erase run under the key's lock, so a
-        // concurrent write on this key cannot slip between them.
-        MetadataAccessorRW accessor(this,
-                                    MakeObjectIdentity(key, normalized_tenant));
         if (!accessor.IsPublished()) {
             VLOG(1) << "key=" << key << ", error=object_not_found";
             results[original_idx] =
@@ -8853,6 +8854,9 @@ bool MasterService::RunBucketDfsEvictionInternal(
             }
             if (accepted && dfs_bucket_after_validation_hook_) dfs_bucket_after_validation_hook_();
             if (accepted && metadata_only) {
+                // Once the descriptor is gone a later Remove cannot find the
+                // old extent. Install its durable-discard fence first.
+                allocator->FenceMissingBucket(pending);
                 committed = true;
             } else if (accepted) {
                 auto logical =
@@ -8920,6 +8924,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
                     // Keep allocation state and its durable-discard fences
                     // while dropping only the now-unreadable DFS descriptions.
                     allocator->FinishMissingBucketUnpublish(std::move(pending));
+                    allocator->RequestMetadataFlush();
                     return false;
                 }
             }

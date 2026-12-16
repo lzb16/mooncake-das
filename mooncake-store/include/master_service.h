@@ -1782,7 +1782,7 @@ class MasterService {
         std::shared_ptr<ImmutableBucketAllocator> allocator,
         bool rebuild_metadata, const DistributedStorageConfig& config,
         bool reinitialize = false);
-    bool StopDfsBucketRecovery();
+    bool StopDfsBucketRecovery(bool drain_preparation = false);
     void RunDfsBucketRecovery(
         const std::shared_ptr<DfsBucketRecovery>& recovery,
         std::stop_token stop, bool rebuild_metadata);
@@ -3039,6 +3039,9 @@ class MasterService {
     std::shared_ptr<DfsBucketRecovery> dfs_bucket_recovery_;
     std::function<void(std::chrono::steady_clock::time_point, std::string_view)>
         dfs_registration_group_hook_for_testing_;
+    // The coordinator starts preparation. Stop joins the coordinator before
+    // touching this handle; root maintenance may poll, destruction must drain.
+    std::jthread dfs_bucket_prepare_thread_;
     std::jthread dfs_bucket_recovery_thread_;
     // Allocators notify this worker through a weak reference. Stop it before
     // destroying the active and retired allocators it can borrow.

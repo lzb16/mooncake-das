@@ -83,6 +83,12 @@ class ImmutableBucketAllocatorTestPeer {
             allocator.legacy_cleanup_worker_.join();
     }
 
+    static auto InitWithAdapter(ImmutableBucketAllocator& allocator,
+                                const DistributedStorageConfig& config,
+                                std::unique_ptr<FileSystemAdapter> adapter) {
+        return allocator.InitImpl(config, false, std::move(adapter));
+    }
+
     static void SetAdapter(ImmutableBucketAllocator& allocator,
                            std::unique_ptr<FileSystemAdapter> adapter) {
         std::unique_lock lock(allocator.metadata_io_root_mutex_);

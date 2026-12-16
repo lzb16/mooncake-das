@@ -462,6 +462,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      */
     PendingEviction PrepareInvalidation(int64_t bucket_id,
                                         bool allow_metadata_only = false);
+    // Fence the frozen bucket's live entries before removing their last DFS
+    // descriptors. A later Remove must never acknowledge an unrecorded delete.
+    void FenceMissingBucket(const PendingEviction& pending);
     void FinishMissingBucketUnpublish(PendingEviction&& pending);
     std::vector<int64_t> TakeRuntimeRetiredBuckets();
 
@@ -689,6 +692,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     static void TombstoneRecoveredEntry(BucketState& bucket, BucketEntry& entry,
                                         RecoveryDiscardState discard);
     // Requires the bucket lock once the bucket is published.
+    void DiscardRecoveryEntryLocked(BucketState& bucket, BucketEntry& entry);
     void ReleasePersistedRecoveryDiscards(
         BucketState& bucket, const PersistedBucketMetadata& snapshot);
     void ReleaseRecoveryDiscard(BucketState& bucket, const std::string& key,
@@ -726,7 +730,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     // Overwrites `bucket_id`'s single `.meta` file in place and syncs it.
     tl::expected<void, ErrorCode> PersistMetadata(
-        const PersistedBucketMetadata& snapshot);
+        const PersistedBucketMetadata& snapshot,
+        const std::function<bool()>& can_flush = {});
 
     // Marks `bucket` as needing its `.meta` file (re)written. A bucket that is
     // still active is never persisted, so the flag is only set once sealed.
@@ -852,14 +857,16 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     };
 
     tl::expected<void, ErrorCode> InitImpl(
-        const DistributedStorageConfig& config, bool defer_recovery);
+        const DistributedStorageConfig& config, bool defer_recovery,
+        std::unique_ptr<FileSystemAdapter> adapter = nullptr);
     tl::expected<void, ErrorCode> FinishInitialization(
         const std::atomic<bool>& cancelled,
         std::chrono::steady_clock::duration winner_table_release_time);
     tl::expected<RecoveryFiles, ErrorCode> ScanRecoveryFiles();
     tl::expected<void, ErrorCode> PersistRecoveryRetirements(
         const std::unordered_set<int64_t>& retired_ids,
-        const std::string& directory, int directory_fd = -1);
+        const std::string& directory, int directory_fd = -1,
+        const std::atomic<bool>* cancelled = nullptr);
     void HandleRecoveryFlushFailure(BucketState& bucket,
                                     const std::function<bool()>& can_flush);
     tl::expected<void, ErrorCode> RecoverFromDisk(
@@ -868,10 +875,12 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::chrono::steady_clock::duration& winner_table_release_time);
     void DiscardUnpublishedRecovery();
     void QueueRecoveryCleanup(int64_t bucket_id, bool legacy = false);
-    bool ReclaimRecoveryBucket(int64_t bucket_id, bool legacy = false);
+    bool ReclaimRecoveryBucket(int64_t bucket_id, bool legacy = false,
+                               const std::atomic<bool>* cancelled = nullptr);
     void TryRemoveLegacyRetirementManifest();
 
-    tl::expected<void, ErrorCode> DeleteBucketFiles(int64_t bucket_id);
+    tl::expected<void, ErrorCode> DeleteBucketFiles(
+        int64_t bucket_id, const std::atomic<bool>* cancelled = nullptr);
 
     std::string fsdir_;
     std::string fs_adapter_type_;

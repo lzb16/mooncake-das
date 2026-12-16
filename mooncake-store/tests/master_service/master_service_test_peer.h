@@ -25,6 +25,16 @@ class MasterServiceTestPeer {
         return *service.bucket_allocator_;
     }
 
+    static void StartRecovery(MasterService& service,
+                              std::shared_ptr<ImmutableBucketAllocator> allocator,
+                              const DistributedStorageConfig& config) {
+        service.StartDfsBucketRecovery(std::move(allocator), true, config);
+    }
+
+    static bool CancelRecovery(MasterService& service) {
+        return service.StopDfsBucketRecovery();
+    }
+
     static bool RecoverDfsRoot(MasterService& service, const std::string& root,
                                const std::string& identity) {
         return service.RecoverDfsRootAfterReplacement(root, identity);

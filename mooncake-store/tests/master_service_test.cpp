@@ -16,6 +16,7 @@
 #include "metadata_store.h"
 #include "ha/snapshot/batch_oplog/codec.h"
 #include "common/shrink_buckets.h"
+#include "config/distributed_storage_config.h"
 #include "config/replica_selection_config.h"
 #include "master_service/master_service_test_peer.h"
 #include "rpc_service.h"
@@ -7557,6 +7558,60 @@ TEST_F(MasterServiceTest, QueuedStateWriterAllowsEmptyReMountAndDfsPing) {
     std::filesystem::remove_all(root);
 }
 
+TEST_F(MasterServiceTest, ShutdownDrainsOutstandingRecoveryFileOperation) {
+    class PausedCleanup : public PosixFsAdapter {
+       public:
+        std::promise<void> entered;
+        std::shared_future<void> resume;
+        std::atomic<bool> paused{false};
+        tl::expected<void, ErrorCode> DeleteFile(
+            const std::string& path) override {
+            if (!paused.exchange(true)) {
+                entered.set_value();
+                resume.wait_for(std::chrono::seconds(10));
+            }
+            return PosixFsAdapter::DeleteFile(path);
+        }
+    };
+    const auto root = MakeDfsTestRoot("drain_preparation");
+    ScopedBucketDfsEnv env(root, "1048576", "8");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+    {
+        auto service = std::make_unique<MasterService>();
+        MasterServiceTestPeer::StopEviction(*service);
+        const auto config = DistributedStorageConfig::FromEnvironment();
+        // An empty snapshot is discarded, which enters the adapter below.
+        const auto prefix = root + "/bucket_" +
+                            ImmutableBucketAllocator::FormatBucketId(0);
+        std::ofstream(prefix + ".meta").close();
+        std::ofstream(prefix + ".data") << "old";
+        auto allocator = std::make_shared<ImmutableBucketAllocator>();
+        ASSERT_TRUE(allocator->InitWithDeferredRecovery(config));
+        ASSERT_TRUE(allocator->HasRecoveryData());
+        auto io = std::make_unique<PausedCleanup>();
+        ASSERT_TRUE(io->Init(root));
+        auto entered = io->entered.get_future();
+        std::promise<void> resume;
+        io->resume = resume.get_future().share();
+        ImmutableBucketAllocatorTestPeer::SetAdapter(*allocator, std::move(io));
+        MasterServiceTestPeer::StartRecovery(*service, allocator, config);
+        ASSERT_EQ(entered.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        // Root maintenance must defer replacement, not block on a stuck FS.
+        EXPECT_FALSE(MasterServiceTestPeer::CancelRecovery(*service));
+        auto stopped = std::async(std::launch::async, [&] { service.reset(); });
+        EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(100)),
+                  std::future_status::timeout);
+        resume.set_value();
+        stopped.get();
+        EXPECT_FALSE(allocator->IsInitialized());
+        // Cancellation between the two unlinks must suppress the second one.
+        EXPECT_TRUE(std::filesystem::exists(prefix + ".data"));
+    }
+    std::filesystem::remove_all(root);
+}
+
 TEST_F(MasterServiceTest, DfsMetadataSyncDoesNotBlockPutOrRootGuard) {
     class PausedMetadataSync : public PosixFsAdapter {
        public:
@@ -10203,6 +10258,7 @@ TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
     const auto root = MakeDfsTestRoot("missing_protected_bucket");
     ScopedBucketDfsEnv env(root, "1048576", "4");
     ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
     {
         MasterService service;
         MasterServiceTestPeer::StopEviction(service);
@@ -10240,7 +10296,8 @@ TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
         allocator.DiscardUnregisteredRecoveredReplicas(std::span(&skipped, 1));
         ASSERT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
 
-        ASSERT_TRUE(std::filesystem::remove(BucketPath(root, descriptor)));
+        const auto data = BucketPath(root, descriptor);
+        std::filesystem::rename(data, data + ".saved");
         ASSERT_TRUE(service
                         .BatchInvalidateDfsBuckets(context.client_id,
                                                    {{descriptor.shard_idx}},
@@ -10260,13 +10317,28 @@ TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
                 const auto single = service.PutStart(
                     context.client_id, "withdrawn", tenant, 4096, policy);
                 ASSERT_FALSE(single);
-                EXPECT_EQ(single.error(), ErrorCode::REPLICA_IS_NOT_READY);
+                EXPECT_EQ(single.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
                 const auto batch = service.BatchPutStart(
                     context.client_id, {"withdrawn"}, tenant, {4096}, policy);
                 ASSERT_EQ(batch.size(), 1u);
                 ASSERT_FALSE(batch.front());
-                EXPECT_EQ(batch.front().error(), ErrorCode::REPLICA_IS_NOT_READY);
+                EXPECT_EQ(batch.front().error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
             }
+            ASSERT_TRUE(allocator.HasPendingRecoveryDiscard("published"));
+            const auto remove = service.Remove("published", tenant, true);
+            ASSERT_FALSE(remove);
+            EXPECT_EQ(remove.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            const auto removed = service.BatchRemove({"published"}, tenant, true);
+            ASSERT_EQ(removed.size(), 1u);
+            ASSERT_FALSE(removed.front());
+            EXPECT_EQ(removed.front().error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            ReplicateConfig memory_only;
+            memory_only.replica_num = 1;
+            memory_only.dfs_replica_num = 0;
+            const auto overwrite = service.UpsertStart(
+                context.client_id, "published", tenant, 4096, memory_only);
+            ASSERT_FALSE(overwrite);
+            EXPECT_EQ(overwrite.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
             EXPECT_TRUE(allocator.HasPendingRecoveryDiscard("skipped"));
         };
         check_rewrites();
@@ -10280,7 +10352,7 @@ TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
         for (int i = 0; i < 3; ++i) allocator.FlushDirtyMetadata();
         check_rewrites();
         // A returned file does not republish the withdrawn object.
-        std::ofstream(BucketPath(root, descriptor)).close();
+        std::filesystem::rename(data + ".saved", data);
         const auto retry = [&] {
             ASSERT_TRUE(MasterServiceTestPeer::HasPendingDfsInvalidation(
                 service, descriptor.shard_idx));
@@ -10290,13 +10362,11 @@ TEST_F(MasterServiceTest, MissingProtectedBucketUnpublishesOnlyDfsReplica) {
         };
         retry();
         check_rewrites();
-        const auto existing = service.PutStart(context.client_id, "published",
-                                               tenant, 4096, config);
-        ASSERT_FALSE(existing);
-        EXPECT_EQ(existing.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
         ASSERT_TRUE(std::filesystem::remove(meta));
         ASSERT_TRUE(std::filesystem::remove(manifest_tmp));
         ASSERT_GT(allocator.FlushDirtyMetadata(), 0u);
+        ASSERT_FALSE(allocator.HasPendingRecoveryDiscard("published"));
+        ASSERT_TRUE(service.Remove("published", tenant, true));
         retry();
         EXPECT_FALSE(allocator.GetBucketIdForKey("withdrawn"));
         ASSERT_TRUE(service.PutStart(context.client_id, "withdrawn", tenant,

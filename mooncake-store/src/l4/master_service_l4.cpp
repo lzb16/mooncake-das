@@ -1655,7 +1655,7 @@ void MasterService::StartDfsBucketRecovery(
     }
 }
 
-bool MasterService::StopDfsBucketRecovery() {
+bool MasterService::StopDfsBucketRecovery(bool drain_preparation) {
     std::lock_guard lifecycle_lock(dfs_recovery_lifecycle_mutex_);
     auto recovery = dfs_bucket_recovery_;
     if (!recovery) return true;
@@ -1673,8 +1673,16 @@ bool MasterService::StopDfsBucketRecovery() {
     if (dfs_bucket_recovery_thread_.joinable()) {
         dfs_bucket_recovery_thread_.join();
     }
-    std::lock_guard lock(recovery->prepare_mutex);
-    return recovery->prepare_done;
+    if (dfs_bucket_prepare_thread_.joinable()) {
+        if (!drain_preparation) {
+            std::lock_guard lock(recovery->prepare_mutex);
+            if (!recovery->prepare_done) return false;
+        }
+        // Never wait with the publication or preparation mutex held. Once
+        // destruction returns, a new instance may reuse this exact directory.
+        dfs_bucket_prepare_thread_.join();
+    }
+    return true;
 }
 
 void MasterService::RunDfsBucketRecovery(
@@ -1687,9 +1695,9 @@ void MasterService::RunDfsBucketRecovery(
     try {
         bool prepared = recovery->allocator->IsInitialized();
         if (!prepared && !stop.stop_requested()) {
-            // Only the context and allocator are borrowed by this task. An
-            // in-flight filesystem call may outlive Master shutdown.
-            std::thread([recovery] {
+            // Keep ownership even if cancellation wakes the coordinator before
+            // an in-flight filesystem operation returns.
+            dfs_bucket_prepare_thread_ = std::jthread([recovery] {
                 bool prepared = false;
                 ErrorCode error = ErrorCode::INTERNAL_ERROR;
                 try {
@@ -1732,7 +1740,7 @@ void MasterService::RunDfsBucketRecovery(
                     recovery->prepare_done = true;
                 }
                 recovery->prepared_cv.notify_all();
-            }).detach();
+            });
             preparation_started = true;
 
             std::unique_lock lock(recovery->prepare_mutex);
