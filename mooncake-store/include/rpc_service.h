@@ -212,6 +212,8 @@ class WrappedMasterService {
 
     long RemoveAll(bool force = false,
                    const std::string& tenant_id = "default");
+    tl::expected<long, ErrorCode> RemoveAllV2(bool force,
+                                              const std::string& tenant_id);
 
     std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPin(
         const std::vector<std::string>& keys, uint64_t ttl_ms,

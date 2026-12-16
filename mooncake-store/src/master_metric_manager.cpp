@@ -78,6 +78,33 @@ MasterMetricManager::MasterMetricManager()
           "Append-offset capacity retained by pending deletions"),
       dfs_bucket_delete_failures_("dfs_bucket_delete_failures_total",
                                   "Failed physical bucket deletion attempts"),
+      dfs_bucket_invalidation_retries_("dfs_bucket_invalidation_retries_total",
+                                       "Deferred DFS bucket invalidations"),
+      dfs_bucket_recovery_phase_(
+          "master_dfs_bucket_recovery_phase",
+          "Recovery phase: 0=inactive, 1=preparing, 2=registering, 3=complete, "
+          "4=read-only, 5=unavailable"),
+      dfs_bucket_recovery_consecutive_failures_(
+          "master_dfs_bucket_recovery_consecutive_failures",
+          "Consecutive DFS bucket recovery failures"),
+      dfs_bucket_recovery_last_error_(
+          "master_dfs_bucket_recovery_last_error",
+          "Error code of the latest DFS bucket recovery failure, or 0"),
+      dfs_bucket_recovery_skipped_at_deadline_(
+          "master_dfs_bucket_recovery_skipped_at_deadline",
+          "Candidates skipped at the deadline in the last DFS bucket recovery"),
+      dfs_bucket_recovery_processed_(
+          "master_dfs_bucket_recovery_processed",
+          "Recovered DFS replica candidates processed so far"),
+      dfs_bucket_recovery_candidates_(
+          "master_dfs_bucket_recovery_candidates",
+          "Total DFS replica candidates in the current recovery"),
+      dfs_bucket_recovery_isolated_(
+          "master_dfs_bucket_recovery_isolated_total",
+          "DFS buckets rejected and invalidated during recovery"),
+      dfs_bucket_recovery_cleanup_pending_(
+          "master_dfs_bucket_recovery_cleanup_pending",
+          "Rejected DFS buckets with files still pending physical cleanup"),
       memory_replica_skipped_total_(
           "master_memory_replica_skipped_total",
           "Memory replicas skipped after allocation failure with DFS-only "
@@ -107,6 +134,19 @@ MasterMetricManager::MasterMetricManager()
       dfs_bucket_rollover_latency_us_(
           "dfs_bucket_rollover_latency_us",
           "End-to-end DFS active bucket rollover latency in microseconds",
+          {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
+      dfs_metadata_flush_bucket_id_("dfs_metadata_flush_bucket_id",
+                                    "Bucket handled by DFS writeback"),
+      dfs_metadata_flush_started_at_seconds_(
+          "dfs_metadata_flush_started_at_seconds",
+          "Unix start time of DFS writeback for a bucket, or zero if idle"),
+      dfs_metadata_flush_io_us_(
+          "dfs_metadata_flush_io_us",
+          "DFS bucket metadata persistence latency in microseconds",
+          {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
+      dfs_metadata_flush_lock_wait_us_(
+          "dfs_metadata_flush_lock_wait_us",
+          "DFS metadata writeback root and stripe lock wait in microseconds",
           {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
       dfs_allocated_size_("master_dfs_allocated_bytes",
                           "Total bytes currently allocated by the DFS "
@@ -913,6 +953,12 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     dfs_bucket_pending_delete_count_.update(0);
     dfs_bucket_pending_delete_bytes_.update(0);
     dfs_bucket_delete_failures_.inc(0);
+    dfs_bucket_invalidation_retries_.inc(0);
+    dfs_bucket_recovery_phase_.update(0);
+    set_dfs_bucket_recovery_outcome(0, ErrorCode::OK, 0);
+    set_dfs_bucket_recovery_progress(0, 0);
+    dfs_bucket_recovery_isolated_.inc(0);
+    set_dfs_bucket_recovery_cleanup_pending(0);
     memory_replica_skipped_total_.inc({"NO_AVAILABLE_HANDLE"}, 0);
     dfs_bucket_ready_count_.update(0);
     dfs_bucket_create_inflight_.update(0);
@@ -1338,6 +1384,42 @@ void MasterMetricManager::inc_dfs_bucket_delete_failures() {
     dfs_bucket_delete_failures_.inc();
 }
 
+void MasterMetricManager::inc_dfs_bucket_invalidation_retries() {
+    dfs_bucket_invalidation_retries_.inc();
+}
+
+void MasterMetricManager::set_dfs_bucket_recovery_phase(uint8_t phase) {
+    dfs_bucket_recovery_phase_.update(phase);
+}
+
+void MasterMetricManager::set_dfs_bucket_recovery_outcome(
+    size_t failures, ErrorCode error, size_t skipped_at_deadline) {
+    dfs_bucket_recovery_consecutive_failures_.update(
+        static_cast<int64_t>(failures));
+    dfs_bucket_recovery_last_error_.update(toInt(error));
+    dfs_bucket_recovery_skipped_at_deadline_.update(
+        static_cast<int64_t>(skipped_at_deadline));
+}
+
+void MasterMetricManager::set_dfs_bucket_recovery_progress(size_t processed,
+                                                           size_t candidates) {
+    dfs_bucket_recovery_processed_.update(static_cast<int64_t>(processed));
+    dfs_bucket_recovery_candidates_.update(static_cast<int64_t>(candidates));
+}
+
+void MasterMetricManager::add_dfs_bucket_recovery_processed(size_t count) {
+    dfs_bucket_recovery_processed_.inc(static_cast<int64_t>(count));
+}
+
+void MasterMetricManager::add_dfs_bucket_recovery_isolated(size_t count) {
+    dfs_bucket_recovery_isolated_.inc(static_cast<int64_t>(count));
+}
+
+void MasterMetricManager::set_dfs_bucket_recovery_cleanup_pending(
+    size_t count) {
+    dfs_bucket_recovery_cleanup_pending_.update(static_cast<int64_t>(count));
+}
+
 void MasterMetricManager::inc_memory_replica_skipped_total(
     const std::string& reason) {
     memory_replica_skipped_total_.inc({reason});
@@ -1377,6 +1459,21 @@ void MasterMetricManager::observe_dfs_bucket_pool_wait_latency_us(
 void MasterMetricManager::observe_dfs_bucket_rollover_latency_us(
     int64_t latency_us) {
     dfs_bucket_rollover_latency_us_.observe(latency_us);
+}
+
+void MasterMetricManager::set_dfs_metadata_flush_inflight(
+    int64_t bucket_id, int64_t started_at_seconds) {
+    dfs_metadata_flush_bucket_id_.update(bucket_id);
+    dfs_metadata_flush_started_at_seconds_.update(started_at_seconds);
+}
+
+void MasterMetricManager::observe_dfs_metadata_flush_io_us(int64_t latency_us) {
+    dfs_metadata_flush_io_us_.observe(latency_us);
+}
+
+void MasterMetricManager::observe_dfs_metadata_flush_lock_wait_us(
+    int64_t latency_us) {
+    dfs_metadata_flush_lock_wait_us_.observe(latency_us);
 }
 
 int64_t MasterMetricManager::get_allocated_file_size() {
@@ -2632,6 +2729,15 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(dfs_bucket_pending_delete_count_);
     serialize_metric(dfs_bucket_pending_delete_bytes_);
     serialize_metric(dfs_bucket_delete_failures_);
+    serialize_metric(dfs_bucket_invalidation_retries_);
+    serialize_metric(dfs_bucket_recovery_phase_);
+    serialize_metric(dfs_bucket_recovery_consecutive_failures_);
+    serialize_metric(dfs_bucket_recovery_last_error_);
+    serialize_metric(dfs_bucket_recovery_skipped_at_deadline_);
+    serialize_metric(dfs_bucket_recovery_processed_);
+    serialize_metric(dfs_bucket_recovery_candidates_);
+    serialize_metric(dfs_bucket_recovery_isolated_);
+    serialize_metric(dfs_bucket_recovery_cleanup_pending_);
     serialize_metric(memory_replica_skipped_total_);
     serialize_metric(dfs_bucket_ready_count_);
     serialize_metric(dfs_bucket_create_inflight_);
@@ -2641,6 +2747,10 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(dfs_bucket_pool_wait_latency_us_);
     serialize_metric(dfs_bucket_ready_reserved_bytes_);
     serialize_metric(dfs_bucket_rollover_latency_us_);
+    serialize_metric(dfs_metadata_flush_bucket_id_);
+    serialize_metric(dfs_metadata_flush_started_at_seconds_);
+    serialize_metric(dfs_metadata_flush_io_us_);
+    serialize_metric(dfs_metadata_flush_lock_wait_us_);
     serialize_metric(dfs_allocated_size_);
     serialize_metric(dfs_total_capacity_);
     serialize_metric(dfs_file_count_);

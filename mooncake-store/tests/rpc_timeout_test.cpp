@@ -176,6 +176,47 @@ TEST(RpcTimeoutTest, ErrorCodeValueAndString) {
     EXPECT_NE(ErrorCode::RPC_TIMEOUT, ErrorCode::RPC_FAIL);
 }
 
+TEST_F(RpcTimeoutEnvTest, RemoveAllOnlyFallsBackWhenV2IsMissing) {
+    struct RemoveAllHandlers {
+        std::atomic<int> legacy_calls{0};
+
+        long Legacy(bool, const std::string&) {
+            ++legacy_calls;
+            return 3;
+        }
+
+        tl::expected<long, ErrorCode> V2(bool, const std::string&) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+    };
+    for (bool supports_v2 : {false, true}) {
+        RemoveAllHandlers handlers;
+        coro_rpc::coro_rpc_server server(1, 0, "127.0.0.1");
+        server.register_handler<&RemoveAllHandlers::Legacy>(
+            &handlers, coro_rpc::func_id<&WrappedMasterService::RemoveAll>());
+        if (supports_v2) {
+            server.register_handler<&RemoveAllHandlers::V2>(
+                &handlers,
+                coro_rpc::func_id<&WrappedMasterService::RemoveAllV2>());
+        }
+        ASSERT_FALSE(server.async_start().hasResult());
+        MasterClient client(generate_uuid());
+        MasterClientTestPeer::InstallRoute(
+            client, "127.0.0.1:" + std::to_string(server.port()));
+
+        const auto result = client.RemoveAll(true);
+        if (supports_v2) {
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            EXPECT_EQ(handlers.legacy_calls.load(), 0);
+        } else {
+            ASSERT_TRUE(result) << toString(result.error());
+            EXPECT_EQ(*result, 3);
+            EXPECT_EQ(handlers.legacy_calls.load(), 1);
+        }
+    }
+}
+
 // End-to-end: a small MC_RPC_TIMEOUT_MS must be honored by every RPC and turn
 // an unanswered call into ErrorCode::RPC_TIMEOUT well before the 30s default.
 TEST_F(RpcTimeoutEnvTest, RpcTimesOutAgainstUnresponsiveMaster) {

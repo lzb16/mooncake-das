@@ -4,14 +4,21 @@
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/dfs_log_limiter.h"
 
+#include <fcntl.h>
 #include <glog/logging.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -23,10 +30,12 @@
 
 #include <ylt/struct_pb.hpp>
 
+#include "background_worker.h"
 #include "common/shrink_buckets.h"
 #include "crc32c.h"
 #include "bool_parser.h"
 #include "master_metric_manager.h"
+#include "thread_pool.h"
 #include "config/distributed_storage_config.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #ifdef USE_3FS
@@ -41,6 +50,12 @@ constexpr const char* kBucketFilePrefix = "bucket_";
 constexpr const char* kBucketDataSuffix = ".data";
 constexpr const char* kBucketMetaSuffix = ".meta";
 constexpr auto kBucketCreationRetryDelay = std::chrono::seconds(1);
+constexpr size_t kRecoveryReplicaBatchSize = 4096;
+constexpr size_t kMaxRecoveryReplicaBatches = 16;
+constexpr size_t kRecoveryIndexSampleBuckets = 8;
+// Cap the speculative reserve for skewed samples. The index can grow beyond it.
+constexpr size_t kMaxRecoveryIndexReserve = 128 * 1024 * 1024;
+constexpr double kRecoveryIndexReserveHeadroom = 1.05;
 
 int64_t CurrentTimeNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -76,7 +91,8 @@ T SaturatingSubAtomic(std::atomic<T>& target, T delta) noexcept {
     }
 }
 
-uint32_t ComputeMetadataChecksum(PersistedBucketMetadata snapshot) {
+template <typename Snapshot>
+uint32_t ComputeMetadataChecksum(Snapshot snapshot) {
     // The checksum covers the serialized form with the checksum field zeroed,
     // so verification can recompute it the same way after loading.
     snapshot.checksum = 0;
@@ -201,6 +217,7 @@ ImmutableBucketAllocator::PendingEviction::PendingEviction(
     : owner_(std::exchange(other.owner_, nullptr)),
       bucket_id_(std::exchange(other.bucket_id_, -1)),
       invalidation_(other.invalidation_),
+      metadata_only_(other.metadata_only_),
       force_one_(other.force_one_),
       bucket_identity_(std::move(other.bucket_identity_)),
       candidates_(std::move(other.candidates_)) {
@@ -223,6 +240,7 @@ ImmutableBucketAllocator::PendingEviction::operator=(
         owner_ = std::exchange(other.owner_, nullptr);
         bucket_id_ = std::exchange(other.bucket_id_, -1);
         invalidation_ = other.invalidation_;
+        metadata_only_ = other.metadata_only_;
         force_one_ = other.force_one_;
         bucket_identity_ = std::move(other.bucket_identity_);
         candidates_ = std::move(other.candidates_);
@@ -291,6 +309,18 @@ std::string ImmutableBucketAllocator::ResolveFilePath(int shard_idx) const {
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     const DistributedStorageConfig& config) {
+    return InitImpl(config, false);
+}
+
+tl::expected<void, ErrorCode>
+ImmutableBucketAllocator::InitWithDeferredRecovery(
+    const DistributedStorageConfig& config) {
+    return InitImpl(config, true);
+}
+
+tl::expected<void, ErrorCode> ImmutableBucketAllocator::InitImpl(
+    const DistributedStorageConfig& config, bool defer_recovery,
+    std::unique_ptr<FileSystemAdapter> adapter) {
     if (initialized_.load(std::memory_order_acquire)) return {};
 
     if (!config.ValidateForAllocator()) {
@@ -334,6 +364,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
             return parsed.value_or(true);
         })();
     bucket_recovery_enabled_ = config.bucket_recovery_enabled;
+    bucket_recovery_read_threads_ = config.bucket_recovery_read_threads;
+    bucket_recovery_merge_threads_ = config.bucket_recovery_merge_threads;
 
     std::error_code ec;
     if (!std::filesystem::is_directory(fsdir_, ec) || ec) {
@@ -341,7 +373,9 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
 
-    if (config.fs_adapter_type == "posix") {
+    if (adapter) {
+        fs_adapter_ = std::move(adapter);
+    } else if (config.fs_adapter_type == "posix") {
         fs_adapter_ = std::make_unique<PosixFsAdapter>();
     } else if (config.fs_adapter_type == "hf3fs") {
 #ifdef USE_3FS
@@ -377,20 +411,128 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         return marker_result;
     }
 
-    auto recovered = RecoverFromDisk(bucket_recovery_enabled_);
-    if (!recovered) {
+    auto files = ScanRecoveryFiles();
+    if (!files) {
         fs_adapter_->Shutdown();
         fs_adapter_.reset();
-        return recovered;
+        return tl::make_unexpected(files.error());
+    }
+    recovery_root_device_ = files->root_device;
+    recovery_root_inode_ = files->root_inode;
+    if (defer_recovery && bucket_recovery_enabled_ &&
+        !files->meta_ids.empty()) {
+        recovery_files_ = std::move(*files);
+        return {};
     }
 
-    const size_t recovered_bucket_count = GetBucketCount();
+    // The empty fast path still reserves orphan IDs and arranges for their
+    // cleanup. It never launches recovery workers.
+    const bool recover_metadata = bucket_recovery_enabled_ &&
+                                  (!defer_recovery || !files->meta_ids.empty());
+    const std::atomic<bool> cancelled{false};
+    std::chrono::steady_clock::duration winner_table_release_time{};
+    tl::expected<void, ErrorCode> recovered;
+    try {
+        recovered = RecoverFromDisk(std::move(*files), recover_metadata,
+                                    cancelled, winner_table_release_time);
+        if (recovered) {
+            recovered =
+                FinishInitialization(cancelled, winner_table_release_time);
+        }
+    } catch (...) {
+        DiscardUnpublishedRecovery();
+        throw;
+    }
+    if (!recovered) DiscardUnpublishedRecovery();
+    return recovered;
+}
+
+tl::expected<void, ErrorCode> ImmutableBucketAllocator::PrepareRecovery(
+    const std::atomic<bool>& cancelled) {
+    if (!recovery_files_) return {};
+    auto files = std::exchange(recovery_files_, std::nullopt);
+    std::chrono::steady_clock::duration winner_table_release_time{};
+    tl::expected<void, ErrorCode> recovered;
+    try {
+        recovered = RecoverFromDisk(std::move(*files), true, cancelled,
+                                    winner_table_release_time);
+        if (recovered) {
+            recovered =
+                FinishInitialization(cancelled, winner_table_release_time);
+        }
+    } catch (...) {
+        DiscardUnpublishedRecovery();
+        throw;
+    }
+    if (!recovered) DiscardUnpublishedRecovery();
+    return recovered;
+}
+
+void ImmutableBucketAllocator::DiscardUnpublishedRecovery() {
+    StopBucketWorkers();
+    BucketMap discarded_buckets;
+    ShardedKeyIndex::ShardMaps unused_index;
+    std::vector<RecoveredReplica> discarded_replicas;
+    std::unique_lock root_lock(metadata_io_root_mutex_);
+    if (fs_adapter_) {
+        fs_adapter_->Shutdown();
+        fs_adapter_.reset();
+    }
+    std::lock_guard pool_lock(pool_mutex_);
+    std::unique_lock buckets_lock(buckets_mutex_);
+    InvalidateRecoveredReplicaStates();
+    FinishRecoveredReplicaRegistration();
+    recovered_replicas_.swap(discarded_replicas);
+    recovered_replicas_state_version_.reset();
+    recovery_merged_at_.reset();
+    recovery_isolated_bucket_ids_.clear();
+    pending_cleanup_ids_.clear();
+    pending_cleanup_count_.store(0, std::memory_order_release);
+    {
+        std::lock_guard cleanup_lock(recovery_cleanup_mutex_);
+        recovery_cleanup_queue_.clear();
+        recovery_cleanup_retry_at_ = {};
+    }
+    key_index_.SwapOut(unused_index);
+    {
+        std::lock_guard lru_lock(lru_mutex_);
+        lru_index_.clear();
+        lru_list_.clear();
+        low_utilization_index_.clear();
+        low_utilization_buckets_.clear();
+    }
+    buckets_.swap(discarded_buckets);
+    SyncBucketCountLocked();
+    ready_bucket_ids_.clear();
+    active_bucket_id_ = -1;
+    total_used_bytes_ = 0;
+    pending_recovery_discards_.store(0, std::memory_order_release);
+    {
+        std::unique_lock lock(pending_recovery_duplicates_mutex_);
+        pending_recovery_duplicates_.clear();
+        ready_recovery_winners_.store(0, std::memory_order_release);
+    }
+    UpdateBucketPoolMetricsLocked();
+    std::atomic_store_explicit(&bucket_id_snapshot_,
+                               std::shared_ptr<const BucketIdSnapshot>{},
+                               std::memory_order_release);
+}
+
+tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
+    const std::atomic<bool>& cancelled,
+    std::chrono::steady_clock::duration winner_table_release_time) {
+    using Clock = std::chrono::steady_clock;
+    if (cancelled.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    const size_t recovered_bucket_count = buckets_.size();
     {
         std::lock_guard<std::mutex> lock(pool_mutex_);
         stop_bucket_workers_ = false;
     }
     size_t initial_ready_target = 0;
     ErrorCode initial_creation_error = ErrorCode::OK;
+    const auto ready_started = Clock::now();
     if (ready_bucket_target_ > 0) {
         {
             std::lock_guard<std::mutex> lock(pool_mutex_);
@@ -433,12 +575,13 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         if (initial_ready_target > 0) {
             std::unique_lock<std::mutex> lock(pool_mutex_);
             bucket_pool_cv_.notify_all();
-            bucket_pool_cv_.wait(lock, [this, initial_ready_target] {
-                return stop_bucket_workers_ ||
-                       ready_bucket_ids_.size() >= initial_ready_target ||
-                       (initialization_creations_remaining_ == 0 &&
-                        bucket_creations_in_flight_ == 0);
-            });
+            while (!stop_bucket_workers_ &&
+                   ready_bucket_ids_.size() < initial_ready_target &&
+                   (initialization_creations_remaining_ > 0 ||
+                    bucket_creations_in_flight_ > 0) &&
+                   !cancelled.load(std::memory_order_acquire)) {
+                bucket_pool_cv_.wait_for(lock, std::chrono::milliseconds(100));
+            }
             initialization_creations_remaining_ = 0;
             if (ready_bucket_ids_.size() < initial_ready_target) {
                 initial_creation_error = last_bucket_creation_error_;
@@ -468,6 +611,11 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         UpdateBucketPoolMetricsLocked();
     }
 
+    const auto ready_time = Clock::now() - ready_started;
+    if (cancelled.load(std::memory_order_acquire)) {
+        StopBucketWorkers();
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
     if (initial_creation_error != ErrorCode::OK) {
         LOG(ERROR) << "Failed to initialize DFS ready bucket pool, target="
                    << initial_ready_target
@@ -513,13 +661,20 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         }
     }
 
-    initialized_.store(true, std::memory_order_release);
-
     // Recovery may have rewritten in-memory state (legacy format upgrade,
     // PENDING entries demoted to tombstones). Persist that immediately so the
     // next start reads exactly what this process believes.
-    const size_t rewritten = FlushDirtyMetadata();
-
+    const auto flush_started = Clock::now();
+    const size_t rewritten = bucket_recovery_enabled_
+        ? FlushBucketMetadata(CollectDirtyMetadataBuckets(), [&cancelled] {
+              return !cancelled.load(std::memory_order_acquire);
+          })
+        : 0;
+    const auto flush_time = Clock::now() - flush_started;
+    if (cancelled.load(std::memory_order_acquire)) {
+        StopBucketWorkers();
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
     size_t ready_bucket_count = 0;
     {
         std::lock_guard<std::mutex> pool_lock(pool_mutex_);
@@ -529,11 +684,19 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
             PublishBucketIdSnapshotLocked();
         }
         ready_bucket_count = ready_bucket_ids_.size();
+        if (HasPendingRecoveryDiscards()) {
+            // Some candidates may still be protected by older copies. The
+            // all-committed snapshot is only valid once that protection clears.
+            recovered_replicas_state_version_.reset();
+        }
     }
+    const auto duration_ms = [](Clock::duration duration) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(duration)
+            .count();
+    };
     LOG(INFO) << "DFS bucket allocator initialized, fsdir=" << fsdir_
               << ", bucket_capacity=" << bucket_capacity_
-              << ", alignment=" << alignment_
-              << ", max_bucket_count="
+              << ", alignment=" << alignment_ << ", max_bucket_count="
               << max_bucket_count_.load(std::memory_order_relaxed)
               << ", ready_bucket_target=" << ready_bucket_target_
               << ", bucket_create_concurrency=" << bucket_create_concurrency_
@@ -541,7 +704,13 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
               << ", recovered_buckets=" << recovered_bucket_count
               << ", ready_buckets=" << ready_bucket_count
               << ", recovered_replicas=" << recovered_replicas_.size()
-              << ", rewritten_buckets=" << rewritten;
+              << ", rewritten_buckets=" << rewritten
+              << ", winner_table_release_ms="
+              << duration_ms(winner_table_release_time)
+              << ", ready_buckets_init_ms=" << duration_ms(ready_time)
+              << ", metadata_flush_ms=" << duration_ms(flush_time);
+    recovery_cleanup_unsafe_.store(false, std::memory_order_release);
+    initialized_.store(true, std::memory_order_release);
     return {};
 }
 
@@ -550,7 +719,8 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
     initialized_.store(false, std::memory_order_release);
     StopBucketWorkers();
 
-    auto replacement = std::make_unique<ImmutableBucketAllocator>();
+    auto replacement =
+        std::make_unique<ImmutableBucketAllocator>(metadata_flush_worker_);
 
     // Swap out heavy containers under locks and destroy them outside all locks.
     // Declare `retired_buckets` before `retired_key_shards` so the non-owning
@@ -570,6 +740,8 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
             metadata_io_root_mutex_);
         std::lock_guard<std::mutex> pool_lock(pool_mutex_);
         std::unique_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
+        InvalidateRecoveredReplicaStates();
+        FinishRecoveredReplicaRegistration();
 
         // Drain writers before snapshotting generations or swapping out the
         // non-owning index. Later holders of a pinned bucket see detached
@@ -586,12 +758,28 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
             std::memory_order_relaxed);
 
         ready_bucket_ids_.clear();
+        sealed_bucket_ids_to_flush_.clear();
         retired_delete_queue.swap(delete_queue_);
         key_index_.SwapOut(retired_key_shards);
         retired_buckets.swap(buckets_);
         SyncBucketCountLocked();
         PublishBucketIdSnapshotLocked();
         retired_recovered.swap(recovered_replicas_);
+        recovered_replicas_state_version_.reset();
+        recovery_isolated_bucket_ids_.clear();
+        pending_cleanup_ids_.clear();
+        pending_cleanup_count_.store(0, std::memory_order_release);
+        pending_recovery_discards_.store(0, std::memory_order_release);
+        {
+            std::unique_lock lock(pending_recovery_duplicates_mutex_);
+            pending_recovery_duplicates_.clear();
+            ready_recovery_winners_.store(0, std::memory_order_release);
+        }
+        {
+            std::lock_guard cleanup_lock(recovery_cleanup_mutex_);
+            recovery_cleanup_queue_.clear();
+            recovery_cleanup_retry_at_ = {};
+        }
 
         {
             std::lock_guard<std::mutex> lru_lock(lru_mutex_);
@@ -721,10 +909,29 @@ void ImmutableBucketAllocator::SealActiveBucketLocked() {
         old_active->sealed.store(true, std::memory_order_release);
     }
     TrackLowUtilization(*old_active);
+    if (bucket_recovery_enabled_) {
+        if (auto worker = metadata_flush_worker_.lock()) {
+            constexpr size_t kMaxQueuedSeals = 256;
+            if (sealed_bucket_ids_to_flush_.size() >= kMaxQueuedSeals) {
+                metadata_flush_all_requested_.store(true,
+                                                    std::memory_order_release);
+            } else {
+                try {
+                    sealed_bucket_ids_to_flush_.push_back(old_active_id);
+                } catch (const std::bad_alloc&) {
+                    // A full sweep can pick up the dirty bucket instead.
+                    metadata_flush_all_requested_.store(
+                        true, std::memory_order_release);
+                }
+            }
+            worker->Schedule();
+        }
+    }
 }
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::PersistMetadata(
-    const PersistedBucketMetadata& snapshot) {
+    const PersistedBucketMetadata& snapshot,
+    const std::function<bool()>& can_flush) {
     if (!fs_adapter_) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
@@ -740,6 +947,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::PersistMetadata(
 
     const std::string meta_path = BucketMetaPath(snapshot.bucket_id);
     bool meta_existed = false;
+    if (can_flush && !can_flush())
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     auto meta_exists_result = fs_adapter_->FileExists(meta_path);
     if (meta_exists_result) meta_existed = *meta_exists_result;
 
@@ -747,6 +956,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::PersistMetadata(
     // is the point, so no temporary file and no rename are involved. A torn
     // rewrite loses this bucket's metadata entirely, and recovery then removes
     // its data file - the accepted failure mode.
+    if (can_flush && !can_flush())
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     auto write_result = fs_adapter_->WriteFile(
         meta_path, std::span<const char>(payload.data(), payload.size()));
     if (!write_result) {
@@ -798,8 +1009,11 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::PersistMetadata(
     return {};
 }
 
-void ImmutableBucketAllocator::DeleteBucketFiles(int64_t bucket_id) {
-    if (!fs_adapter_) return;
+tl::expected<void, ErrorCode> ImmutableBucketAllocator::DeleteBucketFiles(
+    int64_t bucket_id, const std::atomic<bool>* cancelled, bool* invalidated) {
+    if (invalidated) *invalidated = false;
+    if (!fs_adapter_ || (cancelled && cancelled->load(std::memory_order_acquire)))
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     auto meta_result = fs_adapter_->DeleteFile(BucketMetaPath(bucket_id));
     if (!meta_result && meta_result.error() != ErrorCode::FILE_NOT_FOUND) {
         static DfsLogLimiter log_limiter;
@@ -809,6 +1023,12 @@ void ImmutableBucketAllocator::DeleteBucketFiles(int64_t bucket_id) {
                        << ", suppressed=" << *suppressed;
         }
     }
+    // Attempt both unlinks. A failed metadata unlink must not leave an
+    // otherwise removable data file available to a subsequent restart.
+    if (invalidated)
+        *invalidated = meta_result || meta_result.error() == ErrorCode::FILE_NOT_FOUND;
+    if (cancelled && cancelled->load(std::memory_order_acquire))
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     auto data_result = fs_adapter_->DeleteFile(BucketDataPath(bucket_id));
     if (!data_result && data_result.error() != ErrorCode::FILE_NOT_FOUND) {
         static DfsLogLimiter log_limiter;
@@ -817,14 +1037,19 @@ void ImmutableBucketAllocator::DeleteBucketFiles(int64_t bucket_id) {
                        << bucket_id << ", error=" << data_result.error()
                        << ", suppressed=" << *suppressed;
         }
+        return tl::make_unexpected(data_result.error());
     }
+    if (invalidated) *invalidated = true;
+    if (!meta_result && meta_result.error() != ErrorCode::FILE_NOT_FOUND)
+        return tl::make_unexpected(meta_result.error());
+    return {};
 }
 
 // === bucket lifecycle ===
 
 size_t ImmutableBucketAllocator::EffectiveReadyTargetLocked() const {
     const size_t ready_count = ready_bucket_ids_.size();
-    const size_t total_count = bucket_count_.load(std::memory_order_acquire);
+    const size_t total_count = CapacityBucketCount();
     const size_t non_ready_count =
         total_count >= ready_count ? total_count - ready_count : 0;
     const int64_t max_buckets =
@@ -844,8 +1069,7 @@ bool ImmutableBucketAllocator::CanReserveBucketCreationLocked() const {
     const int64_t max_buckets =
         max_bucket_count_.load(std::memory_order_relaxed);
     return max_buckets <= 0 ||
-           bucket_count_.load(std::memory_order_acquire) +
-                   bucket_creations_in_flight_ <
+           CapacityBucketCount() + bucket_creations_in_flight_ <
                static_cast<size_t>(max_buckets);
 }
 
@@ -949,8 +1173,7 @@ void ImmutableBucketAllocator::RecordBucketCreationFailureLocked(ErrorCode error
         std::min(bucket_creation_retry_delay_ * 2, std::chrono::seconds(30));
 }
 
-ImmutableBucketAllocator::BucketPtr
-ImmutableBucketAllocator::PromoteReadyBucketLocked() {
+bool ImmutableBucketAllocator::PromoteReadyBucketLocked() {
     while (!ready_bucket_ids_.empty()) {
         const int64_t bucket_id = ready_bucket_ids_.front();
         ready_bucket_ids_.pop_front();
@@ -964,10 +1187,10 @@ ImmutableBucketAllocator::PromoteReadyBucketLocked() {
         TouchLru(bucket_id, now_ns, bucket.get());
         UpdateBucketPoolMetricsLocked();
         RequestRefillLocked();
-        return bucket;
+        return true;
     }
     UpdateBucketPoolMetricsLocked();
-    return nullptr;
+    return false;
 }
 
 std::vector<int64_t> ImmutableBucketAllocator::DetachReadyBucketsLocked() {
@@ -1001,6 +1224,8 @@ void ImmutableBucketAllocator::UpdateBucketPoolMetricsLocked() const {
     MasterMetricManager::instance().set_dfs_bucket_pool_state(
         ready_bucket_ids_.size(), bucket_creations_in_flight_,
         static_cast<uint64_t>(ready_bucket_ids_.size()) * bucket_capacity_);
+    MasterMetricManager::instance().set_dfs_bucket_recovery_cleanup_pending(
+        pending_cleanup_ids_.size());
 }
 
 std::mutex& ImmutableBucketAllocator::MetadataIoStripe(int64_t bucket_id) {
@@ -1104,15 +1329,26 @@ void ImmutableBucketAllocator::WaitForPendingAsyncDeletes() {
 }
 
 void ImmutableBucketAllocator::LegacyCleanupWorker(
-    std::vector<int64_t> bucket_ids) {
-    // Deleting these files needs no allocator lock: every id is below
-    // next_bucket_id_, so no bucket this process creates or evicts reuses a
-    // name in this list, and DeleteBucketFiles() touches only the fs adapter.
+    std::vector<int64_t> bucket_ids, uint64_t device, uint64_t inode) {
+    // The sweep belongs to the directory scanned at startup, not a later
+    // replacement that happens to reuse the same path.
     // DeleteBucketFiles() tolerates an already-absent `.meta` or `.data`, so an
     // id that was recorded from only one of the two files - or whose file was
     // removed before the sweep reached it - is not a failure.
     for (const int64_t bucket_id : bucket_ids) {
-        DeleteBucketFiles(bucket_id);
+        std::shared_lock root_lock(metadata_io_root_mutex_);
+        if (device != recovery_root_device_ || inode != recovery_root_inode_ ||
+            !MatchesRecoveryRoot()) {
+            return;
+        }
+        if (!DeleteBucketFiles(bucket_id)) QueueRecoveryCleanup(bucket_id);
+    }
+    std::shared_lock root_lock(metadata_io_root_mutex_);
+    if (device != recovery_root_device_ || inode != recovery_root_inode_ ||
+        !MatchesRecoveryRoot()) return;
+    if (!fs_adapter_->SyncDirectory(fsdir_, true)) {
+        LOG(WARNING) << "DFS legacy cleanup not durable; verify the directory "
+                        "before re-enabling recovery";
     }
     LOG(INFO) << "DFS legacy bucket cleanup finished, buckets="
               << bucket_ids.size();
@@ -1193,10 +1429,11 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
             if (preallocated && within_target && !stop_bucket_workers_) {
                 std::unique_lock<std::shared_mutex> buckets_lock(
                     buckets_mutex_);
-                within_capacity =
-                    max_buckets <= 0 ||
-                    buckets_.size() + bucket_creations_in_flight_ <=
-                        static_cast<size_t>(max_buckets);
+                within_capacity = max_buckets <= 0 ||
+                                  buckets_.size() +
+                                          pending_cleanup_ids_.size() +
+                                          bucket_creations_in_flight_ <=
+                                      static_cast<size_t>(max_buckets);
                 publish = within_capacity;
                 if (publish) {
                     bucket = std::make_shared<BucketState>();
@@ -1329,9 +1566,10 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
         if (preallocated && !stop_bucket_workers_) {
             std::unique_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
             within_capacity =
-                max_buckets <= 0 ||
-                buckets_.size() + bucket_creations_in_flight_ <=
-                    static_cast<size_t>(max_buckets);
+                max_buckets <= 0 || buckets_.size() +
+                                            pending_cleanup_ids_.size() +
+                                            bucket_creations_in_flight_ <=
+                                        static_cast<size_t>(max_buckets);
             publish = within_capacity;
             if (publish) {
                 bucket = std::make_shared<BucketState>();
@@ -1381,7 +1619,6 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
     if (!publish && (preallocated || error != ErrorCode::FILE_OPEN_FAIL)) {
         DeleteBucketFiles(reservation->bucket_id);
     }
-    if (publish) FlushDirtyMetadata();
     lock.lock();
 
     if (!publish) {
@@ -1473,16 +1710,8 @@ ImmutableBucketAllocator::EnsureActiveBucket(
             continue;
         }
 
-        if (!ready_bucket_ids_.empty()) {
-            auto promoted = PromoteReadyBucketLocked();
-            if (promoted) {
-                // Persist the bucket just sealed by the promotion before the
-                // allocation returns, preserving the existing crash boundary.
-                lock.unlock();
-                FlushDirtyMetadata();
-                lock.lock();
-                continue;
-            }
+        if (!ready_bucket_ids_.empty() && PromoteReadyBucketLocked()) {
+            continue;
         }
 
         if (!CanReserveBucketCreationLocked() &&
@@ -1944,11 +2173,15 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
 ImmutableBucketAllocator::BucketEntry*
 ImmutableBucketAllocator::FindMatchingEntryInBucketLocked(
     BucketState& bucket, const std::string& key,
-    const DistributedFSDescriptor& desc, bool verify_key_index) {
-    auto fail = [&key, &desc](const char* reason) -> BucketEntry* {
-        LOG(ERROR) << "DFS entry match failed: reason=" << reason
-                   << ", key=" << key << ", bucket_id=" << desc.shard_idx
-                   << ", offset=" << desc.offset;
+    const DistributedFSDescriptor& desc, bool verify_key_index,
+    bool log_mismatch) {
+    auto fail = [&key, &desc,
+                 log_mismatch](const char* reason) -> BucketEntry* {
+        if (log_mismatch) {
+            LOG(ERROR) << "DFS entry match failed: reason=" << reason
+                       << ", key=" << key << ", bucket_id=" << desc.shard_idx
+                       << ", offset=" << desc.offset;
+        }
         return nullptr;
     };
 
@@ -2345,6 +2578,7 @@ bool ImmutableBucketAllocator::MarkCommitted(
                    << ", state=" << expected;
         return false;
     }
+    InvalidateRecoveredReplicaStates();
     SaturatingSubAtomic(bucket->pending_entries, uint64_t{1});
     // PutEnd never touches a file. For the active bucket the transition is
     // simply part of the state that gets written when the bucket is sealed; for
@@ -2381,9 +2615,23 @@ void ImmutableBucketAllocator::Free(const std::string& key,
         return;
     }
 
+    const auto discard =
+        entry->recovery_discard.load(std::memory_order_acquire);
+    if (discard == RecoveryDiscardState::kProtectedWinner ||
+        discard == RecoveryDiscardState::kDeferredWinnerDiscard) {
+        entry->recovery_discard.store(
+            RecoveryDiscardState::kDeferredWinnerDiscard,
+            std::memory_order_release);
+        return;
+    }
+
     const bool freed = key_index_.EraseIfMatchesAndApply(key, bucket_id, [&] {
         int32_t cur_state = entry->state.load(std::memory_order_acquire);
         while (IsLiveInt(cur_state)) {
+            if (cur_state ==
+                static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+                InvalidateRecoveredReplicaStates();
+            }
             if (entry->state.compare_exchange_weak(
                     cur_state,
                     static_cast<int32_t>(BucketEntryState::TOMBSTONE),
@@ -2416,61 +2664,121 @@ void ImmutableBucketAllocator::Free(const std::string& key,
 }
 
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
-    // With recovery disabled nothing here is ever recovered: no `.meta` file is
-    // written, and the seal-time mtime refresh has no consumer either.
-    if (!fs_adapter_ || !bucket_recovery_enabled_) {
-        return 0;
-    }
+    if (!bucket_recovery_enabled_) return 0;
+    return FlushBucketMetadata(CollectDirtyMetadataBuckets(), {});
+}
 
-    struct PendingWrite {
-        int64_t bucket_id = -1;
-        BucketPtr bucket_identity;
-    };
-    std::vector<PendingWrite> pending;
+void ImmutableBucketAllocator::RequestMetadataFlush() {
+    if (!bucket_recovery_enabled_) return;
+    if (auto worker = metadata_flush_worker_.lock()) {
+        metadata_flush_all_requested_.store(true, std::memory_order_release);
+        worker->Schedule();
+    }
+}
+
+void ImmutableBucketAllocator::FlushRuntimeMetadata(
+    const std::function<bool()>& can_flush) {
+    if (!can_flush() || !bucket_recovery_enabled_) return;
+    std::vector<int64_t> sealed_ids;
+    bool flush_all;
     {
-        std::shared_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
-        pending.reserve(buckets_.size());
-        for (const auto& [bucket_id, bucket] : buckets_) {
-            // An unsealed bucket is deliberately never written: it is still
-            // being appended to, and its data is discarded on the next start.
-            if (!bucket->sealed.load(std::memory_order_acquire) ||
-                bucket->evicting.load(std::memory_order_acquire)) {
-                continue;
-            }
-            const bool write_metadata =
-                bucket->meta_dirty.load(std::memory_order_acquire);
-            const bool touch_mtime =
-                bucket_recovery_enabled_ &&
-                bucket->mtime_dirty.load(std::memory_order_acquire);
-            if (!write_metadata && !touch_mtime) {
-                continue;
-            }
-            pending.push_back({bucket_id, bucket});
+        std::lock_guard lock(pool_mutex_);
+        sealed_ids.swap(sealed_bucket_ids_to_flush_);
+        flush_all = metadata_flush_all_requested_.exchange(
+            false, std::memory_order_acq_rel);
+    }
+    if (flush_all) {
+        FlushBucketMetadata(CollectDirtyMetadataBuckets(), can_flush);
+        return;
+    }
+    std::vector<BucketPtr> pending;
+    pending.reserve(sealed_ids.size());
+    {
+        std::shared_lock lock(buckets_mutex_);
+        for (const int64_t id : sealed_ids) {
+            const auto it = buckets_.find(id);
+            if (it != buckets_.end()) pending.push_back(it->second);
         }
     }
-    if (pending.empty()) return 0;
+    FlushBucketMetadata(std::move(pending), can_flush);
+}
 
-    // Deterministic order keeps concurrent flushes from interleaving writes to
-    // the same bucket in an unpredictable sequence.
+std::vector<ImmutableBucketAllocator::BucketPtr>
+ImmutableBucketAllocator::CollectDirtyMetadataBuckets() const {
+    std::vector<BucketPtr> pending;
+    const bool refresh_mtime = MtimeRefreshOnSeal();
+    std::shared_lock buckets_lock(buckets_mutex_);
+    for (const auto& [id, bucket] : buckets_) {
+        if (bucket->sealed.load(std::memory_order_acquire) &&
+            !bucket->evicting.load(std::memory_order_acquire) &&
+            (bucket->meta_dirty.load(std::memory_order_acquire) ||
+             (refresh_mtime &&
+              bucket->mtime_dirty.load(std::memory_order_acquire)))) {
+            pending.push_back(bucket);
+        }
+    }
+    return pending;
+}
+
+size_t ImmutableBucketAllocator::FlushBucketMetadata(
+    std::vector<BucketPtr> pending, const std::function<bool()>& can_flush) {
+    size_t flushed = 0;
+    do {
+        flushed += FlushBucketMetadataPass(std::move(pending), can_flush);
+        pending = ReleaseRecoveryDuplicateWinners(can_flush);
+    } while (!pending.empty());
+    return flushed;
+}
+
+size_t ImmutableBucketAllocator::FlushBucketMetadataPass(
+    std::vector<BucketPtr> pending, const std::function<bool()>& can_flush) {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed_us = [](Clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   Clock::now() - start)
+            .count();
+    };
+    struct InflightMetric {
+        MasterMetricManager* metrics;
+        ~InflightMetric() {
+            if (metrics) metrics->set_dfs_metadata_flush_inflight(-1, 0);
+        }
+    };
+    auto* metrics = can_flush ? &MasterMetricManager::instance() : nullptr;
     std::sort(pending.begin(), pending.end(),
-              [](const PendingWrite& lhs, const PendingWrite& rhs) {
-                  return lhs.bucket_id < rhs.bucket_id;
+              [](const BucketPtr& lhs, const BucketPtr& rhs) {
+                  return lhs->bucket_id < rhs->bucket_id;
               });
 
     // Phase 1: serialize and persist every dirty `.meta` under MetadataIoStripe
     // so concurrent FlushDirtyMetadata() calls on the same bucket can never
     // write snapshots out of order.
-    std::vector<PendingWrite> mtime_items;
+    std::vector<BucketPtr> mtime_items;
     mtime_items.reserve(pending.size());
     size_t flushed = 0;
     for (const auto& item : pending) {
+        if (can_flush && !can_flush()) break;
+        const auto bucket_id = item->bucket_id;
+        const InflightMetric inflight{metrics};
+        if (metrics) {
+            const auto now =
+                std::chrono::system_clock::now().time_since_epoch();
+            metrics->set_dfs_metadata_flush_inflight(
+                bucket_id,
+                std::chrono::duration_cast<std::chrono::seconds>(now).count());
+        }
+        const auto lock_started = Clock::now();
         std::shared_lock<std::shared_mutex> root_lock(
             metadata_io_root_mutex_);
-        std::lock_guard<std::mutex> metadata_lock(
-            MetadataIoStripe(item.bucket_id));
+        std::lock_guard<std::mutex> metadata_lock(MetadataIoStripe(bucket_id));
+        if (metrics) {
+            metrics->observe_dfs_metadata_flush_lock_wait_us(
+                elapsed_us(lock_started));
+        }
+        if (can_flush && !can_flush()) break;
 
-        BucketPtr bucket = FindBucket(item.bucket_id);
-        if (!bucket || bucket.get() != item.bucket_identity.get() ||
+        BucketPtr bucket = FindBucket(bucket_id);
+        if (!fs_adapter_ || !bucket || bucket.get() != item.get() ||
             bucket->evicting.load(std::memory_order_acquire) ||
             !bucket->sealed.load(std::memory_order_acquire)) {
             continue;
@@ -2481,38 +2789,64 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
         PersistedBucketMetadata snapshot;
         {
             std::shared_lock<std::shared_mutex> bucket_lock(bucket->mutex);
-            if (bucket->evicting.load(std::memory_order_acquire)) {
+            if (bucket->evicting.load(std::memory_order_acquire) ||
+                (can_flush && Clock::now() < bucket->recovery_flush_retry_at)) {
                 continue;
             }
-            // Clear dirty flags BEFORE SnapshotLocked while holding
+            // Clear meta_dirty BEFORE SnapshotLocked while holding
             // shared_lock(bucket->mutex). Any concurrent MarkCommitted/Free
             // either sets meta_dirty after our exchange (caught by the next
             // flush) or had its entry.state release-store precede our
             // acq_rel exchange (visible to SnapshotLocked).
             write_metadata =
                 bucket->meta_dirty.exchange(false, std::memory_order_acq_rel);
-            touch_mtime =
-                bucket_recovery_enabled_ &&
-                bucket->mtime_dirty.exchange(false, std::memory_order_acq_rel);
+            touch_mtime = MtimeRefreshOnSeal() &&
+                          bucket->mtime_dirty.load(std::memory_order_acquire);
             if (write_metadata) {
-                snapshot = SnapshotLocked(*bucket);
+                try {
+                    snapshot = SnapshotLocked(*bucket);
+                } catch (...) {
+                    bucket->meta_dirty.store(true, std::memory_order_release);
+                    throw;
+                }
             }
         }
 
         if (write_metadata) {
-            auto persisted = PersistMetadata(snapshot);
+            if (can_flush && !can_flush()) {
+                bucket->meta_dirty.store(true, std::memory_order_release);
+                break;
+            }
+            const auto io_started = Clock::now();
+            tl::expected<void, ErrorCode> persisted;
+            try {
+                persisted = PersistMetadata(snapshot, can_flush);
+            } catch (...) {
+                bucket->meta_dirty.store(true, std::memory_order_release);
+                throw;
+            }
+            if (metrics) {
+                metrics->observe_dfs_metadata_flush_io_us(
+                    elapsed_us(io_started));
+            }
             if (!persisted) {
-                // Put the flags back so a later tick retries the `.meta` write;
-                // the mtime refresh rides along with it.
-                BucketPtr current = FindBucket(item.bucket_id);
-                if (current && current.get() == item.bucket_identity.get()) {
-                    current->meta_dirty.store(true, std::memory_order_release);
-                    if (touch_mtime) {
-                        current->mtime_dirty.store(true,
-                                                   std::memory_order_release);
+                // A later tick retries the write together with the mtime
+                // refresh.
+                bucket->meta_dirty.store(true, std::memory_order_release);
+                if (IsInitialized())
+                    BackOffRecoveryFlush(*bucket);
+                continue;
+            }
+            if (HasPendingRecoveryDiscards()) {
+                std::unique_lock lock(bucket->mutex);
+                bucket->recovery_flush_failures = 0;
+                bucket->recovery_flush_retry_at = {};
+                if (bucket->pending_recovery_discards != 0) {
+                    ReleasePersistedRecoveryDiscards(*bucket, snapshot);
+                    if (bucket->pending_recovery_discards == 0) {
+                        TrackLowUtilization(*bucket);
                     }
                 }
-                continue;
             }
             ++flushed;
         }
@@ -2521,15 +2855,23 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
 
     // Phase 2: refresh mtime on the sealed data files, one open per bucket.
     for (const auto& item : mtime_items) {
-        BucketPtr bucket = FindBucket(item.bucket_id);
+        if (can_flush && !can_flush()) break;
+        const auto bucket_id = item->bucket_id;
+        std::shared_lock root_lock(metadata_io_root_mutex_);
+        std::lock_guard metadata_lock(MetadataIoStripe(bucket_id));
+        if (can_flush && !can_flush()) break;
+        BucketPtr bucket = FindBucket(bucket_id);
         const bool still_ours =
-            bucket && bucket.get() == item.bucket_identity.get() &&
+            bucket && bucket.get() == item.get() &&
             !bucket->evicting.load(std::memory_order_acquire) &&
             !bucket->frozen.load(std::memory_order_acquire);
-        if (!still_ours) continue;
+        if (!still_ours ||
+            !bucket->mtime_dirty.exchange(false, std::memory_order_acq_rel)) {
+            continue;
+        }
 
         const int status = mooncake::ext::DfeProvider::Instance().SealBucket(
-            BucketDataPath(item.bucket_id));
+            BucketDataPath(bucket_id));
         if (status != MOONCAKE_EXT_STATUS_OK) {
             if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
                 status == MOONCAKE_EXT_STATUS_DISABLED ||
@@ -2541,9 +2883,9 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
             }
             static DfsLogLimiter log_limiter;
             if (auto suppressed = log_limiter.ShouldLog()) {
-                LOG(WARNING) << "Failed to finalize DFS bucket, bucket_id="
-                             << item.bucket_id << ", status=" << status
-                             << ", suppressed=" << *suppressed;
+                LOG(WARNING)
+                    << "Failed to finalize DFS bucket, bucket_id=" << bucket_id
+                    << ", status=" << status << ", suppressed=" << *suppressed;
             }
             if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
                 status == MOONCAKE_EXT_STATUS_DISABLED ||
@@ -2612,19 +2954,16 @@ uint64_t ImmutableBucketAllocator::GetTotalCapacity() const {
     if (max_buckets > 0) {
         return static_cast<uint64_t>(max_buckets) * bucket_capacity_;
     }
-    return static_cast<uint64_t>(
-               bucket_count_.load(std::memory_order_acquire)) *
-           bucket_capacity_;
-}
-
-uint64_t ImmutableBucketAllocator::UsedBytesLocked() const {
-    // Physical reservation, not live bytes: an append-only bucket keeps its
-    // whole reserved prefix until the bucket itself is evicted.
-    return total_used_bytes_.load(std::memory_order_relaxed);
+    return static_cast<uint64_t>(CapacityBucketCount()) * bucket_capacity_;
 }
 
 uint64_t ImmutableBucketAllocator::GetUsedBytes() const {
-    return total_used_bytes_.load(std::memory_order_acquire);
+    // Physical reservation, not live bytes: an append-only bucket keeps its
+    // whole reserved prefix until the bucket itself is evicted.
+    return total_used_bytes_.load(std::memory_order_acquire) +
+           static_cast<uint64_t>(
+               pending_cleanup_count_.load(std::memory_order_acquire)) *
+               bucket_capacity_;
 }
 
 tl::expected<ImmutableBucketAllocator::MaxBucketCountResult, ErrorCode>
@@ -2646,7 +2985,7 @@ ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
 
         if (new_max_bucket_count > 0 && !ready_bucket_ids_.empty()) {
             std::unique_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
-            while (buckets_.size() >
+            while (buckets_.size() + pending_cleanup_ids_.size() >
                        static_cast<size_t>(new_max_bucket_count) &&
                    !ready_bucket_ids_.empty()) {
                 const int64_t bucket_id = ready_bucket_ids_.back();
@@ -2842,7 +3181,10 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuningUpdate& update,
 
 void ImmutableBucketAllocator::DeleteBucketFilesForRuntimeTuning(
     int64_t bucket_id) {
-    DeleteBucketFiles(bucket_id);
+    std::shared_lock root_lock(metadata_io_root_mutex_);
+    if (!IsInitialized()) return;
+    std::lock_guard stripe_lock(MetadataIoStripe(bucket_id));
+    if (!DeleteBucketFiles(bucket_id)) QueueRecoveryCleanup(bucket_id);
 }
 
 size_t ImmutableBucketAllocator::GetBucketCount() const {
@@ -2875,9 +3217,11 @@ bool ImmutableBucketAllocator::DiscardMissingBucketIfEmpty(int64_t bucket_id) {
             {
                 std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
                 if (bucket->live_bytes.load(std::memory_order_acquire) != 0 ||
-                    bucket->frozen.load(std::memory_order_acquire)) {
+                    bucket->frozen.load(std::memory_order_acquire) ||
+                    bucket->pending_recovery_discards != 0) {
                     return false;
                 }
+                InvalidateRecoveredReplicaStates();
                 bucket->detached.store(true, std::memory_order_release);
             }
 
@@ -2934,37 +3278,326 @@ std::optional<int64_t> ImmutableBucketAllocator::GetBucketIdForKey(
 }
 
 std::vector<ImmutableBucketAllocator::RecoveredReplica>
-ImmutableBucketAllocator::TakeRecoveredReplicas() {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
+ImmutableBucketAllocator::TakeRecoveredReplicas(
+    std::optional<uint64_t>* state_version) {
+    std::lock_guard lock(pool_mutex_);
+    const auto published_version =
+        std::exchange(recovered_replicas_state_version_, std::nullopt);
+    if (state_version) {
+        *state_version = published_version;
+    } else {
+        FinishRecoveredReplicaRegistration();
+    }
     return std::move(recovered_replicas_);
 }
 
+std::optional<std::chrono::steady_clock::time_point>
+ImmutableBucketAllocator::RecoveryMergedAt() const {
+    std::lock_guard lock(pool_mutex_);
+    return recovery_merged_at_;
+}
+
 // === eviction ===
+
+ImmutableBucketAllocator::RecoveredReplicaState
+ImmutableBucketAllocator::GetRecoveredReplicaState(
+    const RecoveredReplica& replica) {
+    auto bucket = FindBucket(replica.descriptor.shard_idx);
+    if (!bucket) return RecoveredReplicaState::kMissing;
+    std::shared_lock lock(bucket->mutex);
+    return GetRecoveredReplicaStateForBucket(replica, bucket);
+}
+
+uint64_t ImmutableBucketAllocator::GetRecoveredReplicaStates(
+    std::span<const RecoveredReplica> replicas,
+    std::span<RecoveredReplicaState> states,
+    std::chrono::steady_clock::time_point* lock_acquired_at) {
+    assert(replicas.size() == states.size());
+    // The group may span buckets. Return the initial version so a concurrent
+    // mutation in any bucket makes registration recheck the affected group.
+    const auto version =
+        recovered_replica_state_version_.load(std::memory_order_acquire);
+    if (replicas.empty() && lock_acquired_at != nullptr) {
+        *lock_acquired_at = std::chrono::steady_clock::now();
+    }
+    for (size_t i = 0; i < replicas.size();) {
+        const int64_t id = replicas[i].descriptor.shard_idx;
+        auto bucket = FindBucket(id);
+        std::shared_lock<std::shared_mutex> lock;
+        if (bucket) lock = std::shared_lock(bucket->mutex);
+        if (i == 0 && lock_acquired_at != nullptr) {
+            *lock_acquired_at = std::chrono::steady_clock::now();
+        }
+        do {
+            states[i] =
+                bucket ? GetRecoveredReplicaStateForBucket(replicas[i], bucket)
+                       : RecoveredReplicaState::kMissing;
+            ++i;
+        } while (i < replicas.size() && replicas[i].descriptor.shard_idx == id);
+    }
+    return version;
+}
+
+void ImmutableBucketAllocator::InvalidateRecoveredReplicaStates() {
+    if (tracking_recovered_replica_states_.load(std::memory_order_relaxed)) {
+        recovered_replica_state_version_.fetch_add(1,
+                                                   std::memory_order_release);
+    }
+}
+
+ImmutableBucketAllocator::RecoveredReplicaState
+ImmutableBucketAllocator::GetRecoveredReplicaStateForBucket(
+    const RecoveredReplica& replica, const BucketPtr& bucket) {
+    if (bucket->detached.load(std::memory_order_acquire) ||
+        bucket->evicting.load(std::memory_order_acquire) ||
+        bucket->missing_replicas_unpublished) {
+        return RecoveredReplicaState::kMissing;
+    }
+    const auto* entry = FindMatchingEntryInBucketLocked(
+        *bucket, replica.key, replica.descriptor, true, false);
+    if (!entry || entry->state.load(std::memory_order_acquire) !=
+                      static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+        return RecoveredReplicaState::kMissing;
+    }
+    const auto discard =
+        entry->recovery_discard.load(std::memory_order_acquire);
+    if (discard == RecoveryDiscardState::kDeferredWinnerDiscard)
+        return RecoveredReplicaState::kMissing;
+    if (discard == RecoveryDiscardState::kProtectedWinner)
+        return RecoveredReplicaState::kFrozen;
+    return bucket->frozen.load(std::memory_order_acquire)
+               ? RecoveredReplicaState::kFrozen
+               : RecoveredReplicaState::kCommitted;
+}
+
+void ImmutableBucketAllocator::DiscardUnregisteredRecoveredReplicas(
+    std::span<const RecoveredReplica> replicas) {
+    if (!IsInitialized()) return;
+    while (!replicas.empty()) {
+        const int64_t id = replicas.front().descriptor.shard_idx;
+        size_t n = 1;
+        while (n < replicas.size() && replicas[n].descriptor.shard_idx == id)
+            ++n;
+        const auto batch = replicas.first(n);
+        replicas = replicas.subspan(n);
+        auto bucket = FindBucket(id);
+        if (!bucket) continue;
+        std::unique_lock lock(bucket->mutex);
+        if (bucket->detached.load(std::memory_order_acquire) ||
+            bucket->evicting.load(std::memory_order_acquire)) {
+            continue;
+        }
+        InvalidateRecoveredReplicaStates();
+        for (const auto& replica : batch) {
+            auto* entry = FindMatchingEntryInBucketLocked(
+                *bucket, replica.key, replica.descriptor, true, false);
+            if (!entry ||
+                entry->state.load(std::memory_order_relaxed) !=
+                    static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+                continue;
+            }
+            DiscardRecoveryEntryLocked(*bucket, *entry);
+        }
+    }
+}
+
+void ImmutableBucketAllocator::DiscardRecoveryEntryLocked(
+    BucketState& bucket, BucketEntry& entry) {
+    const auto state = entry.recovery_discard.load(std::memory_order_relaxed);
+    if (state == RecoveryDiscardState::kProtectedWinner ||
+        state == RecoveryDiscardState::kDeferredWinnerDiscard) {
+        // Older copies must be durably discarded first.
+        entry.recovery_discard.store(RecoveryDiscardState::kDeferredWinnerDiscard,
+                                     std::memory_order_release);
+        return;
+    }
+    // Keep the index until the updated snapshot is durable.
+    TombstoneRecoveredEntry(bucket, entry, RecoveryDiscardState::kTombstone);
+    ++bucket.pending_recovery_discards;
+    pending_recovery_discards_.fetch_add(1, std::memory_order_release);
+    MarkMetaDirty(bucket);
+}
+
+void ImmutableBucketAllocator::FenceMissingBucket(
+    const PendingEviction& pending) {
+    assert(pending.owner_ == this && pending.metadata_only_);
+    auto bucket = std::static_pointer_cast<BucketState>(pending.bucket_identity_);
+    std::unique_lock lock(bucket->mutex);
+    // PrepareInvalidation froze this bucket with no outstanding reservations.
+    // No new allocation can enter it before FinishMissingBucketUnpublish.
+    for (auto& [key, entry] : bucket->entries) {
+        if (entry.state.load(std::memory_order_relaxed) ==
+            static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+            DiscardRecoveryEntryLocked(*bucket, entry);
+        }
+    }
+}
+
+bool ImmutableBucketAllocator::HasPendingRecoveryDiscard(
+    const std::string& key) const {
+    if (!HasPendingRecoveryDiscards()) return false;
+    {
+        std::shared_lock lock(pending_recovery_duplicates_mutex_);
+        if (pending_recovery_duplicates_.contains(key)) return true;
+    }
+    const auto indexed = key_index_.FindBucket(key);
+    if (!indexed) return false;
+    const auto bucket = FindBucket(*indexed);
+    if (!bucket) return false;
+    std::shared_lock lock(bucket->mutex);
+    const auto entry = bucket->entries.find(key);
+    return entry != bucket->entries.end() &&
+           entry->second.recovery_discard.load(std::memory_order_acquire) !=
+               RecoveryDiscardState::kNone;
+}
+
+bool ImmutableBucketAllocator::HasMatchingRecoveryDiscard(
+    const std::function<bool(const std::string&)>& matches) const {
+    if (!HasPendingRecoveryDiscards()) return false;
+    // Unpublished keys are absent from ObjectRoute. Check their bucket
+    // entries too, without executing a regex under a bucket lock.
+    const auto snapshot = GetBucketIdSnapshot();
+    if (!snapshot) return true;
+    std::vector<std::string> keys;
+    for (const auto id : snapshot->bucket_ids) {
+        auto bucket = FindBucket(id);
+        if (!bucket) continue;
+        keys.clear();
+        {
+            std::shared_lock lock(bucket->mutex);
+            if (!bucket->pending_recovery_discards) continue;
+            for (const auto& [key, entry] : bucket->entries) {
+                if (entry.recovery_discard.load(std::memory_order_acquire) !=
+                    RecoveryDiscardState::kNone) keys.push_back(key);
+            }
+        }
+        if (std::any_of(keys.begin(), keys.end(), matches)) return true;
+    }
+    return false;
+}
+
+void ImmutableBucketAllocator::QueueRecoveryCleanup(int64_t bucket_id) {
+    std::lock_guard lock(recovery_cleanup_mutex_);
+    recovery_cleanup_queue_.push_back(bucket_id);
+}
+
+bool ImmutableBucketAllocator::ReclaimRecoveryBucket(int64_t bucket_id) {
+    if (!DeleteBucketFiles(bucket_id) ||
+        !fs_adapter_->SyncDirectory(fsdir_, true))
+        return false;
+    {
+        std::lock_guard lock(pool_mutex_);
+        if (pending_cleanup_ids_.erase(bucket_id) != 0) {
+            pending_cleanup_count_.fetch_sub(1, std::memory_order_release);
+            UpdateBucketPoolMetricsLocked();
+            bucket_pool_cv_.notify_all();
+        }
+    }
+    return true;
+}
+
+void ImmutableBucketAllocator::RetryRecoveryCleanup() {
+    constexpr size_t kFilesPerTick = 16;
+    size_t pending;
+    {
+        std::lock_guard lock(recovery_cleanup_mutex_);
+        if (std::chrono::steady_clock::now() < recovery_cleanup_retry_at_)
+            return;
+        pending = std::min(kFilesPerTick, recovery_cleanup_queue_.size());
+    }
+    for (size_t i = 0; i < pending; ++i) {
+        std::shared_lock root_lock(metadata_io_root_mutex_, std::try_to_lock);
+        if (!root_lock || !IsInitialized() || !MatchesRecoveryRoot()) return;
+        int64_t item;
+        {
+            std::lock_guard lock(recovery_cleanup_mutex_);
+            if (recovery_cleanup_queue_.empty()) return;
+            item = recovery_cleanup_queue_.front();
+            recovery_cleanup_queue_.pop_front();
+        }
+        std::unique_lock stripe_lock(MetadataIoStripe(item),
+                                     std::try_to_lock);
+        if (stripe_lock && ReclaimRecoveryBucket(item))
+            continue;
+        std::lock_guard lock(recovery_cleanup_mutex_);
+        recovery_cleanup_queue_.push_back(item);
+        recovery_cleanup_retry_at_ =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    }
+}
 
 ImmutableBucketAllocator::PendingEviction
 ImmutableBucketAllocator::PrepareEviction() {
     return PrepareEvictionInternal(/*force_one=*/false);
 }
 
-ImmutableBucketAllocator::PendingEviction
-ImmutableBucketAllocator::PrepareInvalidation(int64_t bucket_id) {
-    return PrepareInvalidationInternal(bucket_id);
-}
-
 bool ImmutableBucketAllocator::HasBucket(int64_t bucket_id) const {
+    if (!IsInitialized()) return false;
     std::shared_lock<std::shared_mutex> lock(buckets_mutex_);
     return buckets_.contains(bucket_id);
 }
 
+bool ImmutableBucketAllocator::IsRecoveryIsolatedBucket(
+    int64_t bucket_id) const {
+    std::lock_guard lock(pool_mutex_);
+    return recovery_isolated_bucket_ids_.contains(bucket_id);
+}
+
 bool ImmutableBucketAllocator::IsBucketEvicting(int64_t bucket_id) const {
+    if (!IsInitialized()) return false;
     BucketPtr bucket = FindBucket(bucket_id);
     return bucket && bucket->evicting.load(std::memory_order_acquire);
 }
 
-tl::expected<bool, ErrorCode>
-ImmutableBucketAllocator::IsBucketDataFilePresent(int64_t bucket_id) const {
+bool ImmutableBucketAllocator::MatchesRecoveryRoot() const {
+    struct stat root{};
+    return ::stat(fsdir_.c_str(), &root) == 0 && S_ISDIR(root.st_mode) &&
+           static_cast<uint64_t>(root.st_dev) == recovery_root_device_ &&
+           static_cast<uint64_t>(root.st_ino) == recovery_root_inode_;
+}
+
+bool ImmutableBucketAllocator::RebindRecoveryRoot(uint64_t device,
+                                                  uint64_t inode) {
+    std::unique_lock root_lock(metadata_io_root_mutex_);
+    struct stat current{};
+    if (!IsInitialized() || ::stat(fsdir_.c_str(), &current) != 0 ||
+        !S_ISDIR(current.st_mode) ||
+        static_cast<uint64_t>(current.st_dev) != device ||
+        static_cast<uint64_t>(current.st_ino) != inode) {
+        return false;
+    }
+    if (device != recovery_root_device_ || inode != recovery_root_inode_) {
+        // Names from the old directory cannot authorize a new unlink.
+        std::lock_guard pool_lock(pool_mutex_);
+        std::lock_guard cleanup_lock(recovery_cleanup_mutex_);
+        pending_cleanup_ids_.clear();
+        pending_cleanup_count_.store(0, std::memory_order_release);
+        recovery_cleanup_queue_.clear();
+        recovery_cleanup_retry_at_ = {};
+        recovery_isolated_bucket_ids_.clear();
+        UpdateBucketPoolMetricsLocked();
+        recovery_root_device_ = device;
+        recovery_root_inode_ = inode;
+    }
+    return true;
+}
+
+bool ImmutableBucketAllocator::MissingReplicasUnpublished(
+    int64_t bucket_id) const {
+    const auto bucket = FindBucket(bucket_id);
+    if (!bucket) return false;
+    std::shared_lock lock(bucket->mutex);
+    return bucket->missing_replicas_unpublished;
+}
+
+tl::expected<bool, ErrorCode> ImmutableBucketAllocator::IsBucketDataFilePresent(
+    int64_t bucket_id, bool verify_recovery_root) const {
     if (bucket_id < 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::shared_lock root_lock(metadata_io_root_mutex_, std::try_to_lock);
+    if (!root_lock || !IsInitialized() || !fs_adapter_) {
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     const auto root_present = fs_adapter_->FileExists(fsdir_);
     if (!root_present || !*root_present) {
@@ -2972,30 +3605,45 @@ ImmutableBucketAllocator::IsBucketDataFilePresent(int64_t bucket_id) const {
                      << ": filesystem is unavailable";
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
-    return fs_adapter_->FileExists(BucketDataPath(bucket_id));
+    auto present = fs_adapter_->FileExists(BucketDataPath(bucket_id));
+    if (verify_recovery_root && present &&
+        (!*present || MissingReplicasUnpublished(bucket_id)) &&
+        !MatchesRecoveryRoot()) {
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    return present;
 }
 
 ImmutableBucketAllocator::PendingEviction
-ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
+ImmutableBucketAllocator::PrepareInvalidation(int64_t bucket_id,
+                                              bool allow_metadata_only) {
     PendingEviction pending;
     if (!initialized_.load(std::memory_order_acquire) || bucket_id < 0) {
         return pending;
     }
 
     BucketPtr victim;
+    bool metadata_only = false;
     {
         std::lock_guard<std::mutex> pool_lock(pool_mutex_);
         victim = FindBucket(bucket_id);
         if (!victim) return pending;
 
         std::unique_lock<std::shared_mutex> write_lock(victim->mutex);
-        if (victim->frozen.load(std::memory_order_relaxed) ||
+        if (victim->detached.load(std::memory_order_acquire) ||
+            victim->frozen.load(std::memory_order_relaxed) ||
             victim->evicting.load(std::memory_order_relaxed) ||
             victim->pending_entries.load(std::memory_order_acquire) != 0) {
             return pending;
         }
+        metadata_only = victim->pending_recovery_discards != 0;
+        if (metadata_only &&
+            (!allow_metadata_only || victim->missing_replicas_unpublished)) {
+            return pending;
+        }
         const bool was_active =
             active_bucket_id_.load(std::memory_order_relaxed) == bucket_id;
+        InvalidateRecoveredReplicaStates();
         victim->frozen.store(true, std::memory_order_release);
         if (!victim->sealed.load(std::memory_order_acquire)) {
             if (bucket_recovery_enabled_) {
@@ -3033,6 +3681,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
                            << " has an inconsistent layout";
                 read_lock.unlock();
                 std::unique_lock<std::shared_mutex> write_lock(victim->mutex);
+                InvalidateRecoveredReplicaStates();
                 victim->frozen.store(false, std::memory_order_release);
                 return pending;
             }
@@ -3053,11 +3702,24 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
     }
 
     pending.invalidation_ = true;
+    pending.metadata_only_ = metadata_only;
     pending.owner_ = this;
     pending.bucket_id_ = bucket_id;
     pending.bucket_identity_ = std::move(victim);
     pending.candidates_ = std::move(candidates);
     return pending;
+}
+
+void ImmutableBucketAllocator::FinishMissingBucketUnpublish(
+    PendingEviction&& pending) {
+    if (pending.owner_ != this || !pending.metadata_only_) return;
+    auto bucket =
+        std::static_pointer_cast<BucketState>(pending.bucket_identity_);
+    {
+        std::unique_lock lock(bucket->mutex);
+        bucket->missing_replicas_unpublished = true;
+    }
+    AbortEviction(std::move(pending), /*demote=*/false);
 }
 
 ImmutableBucketAllocator::PendingEviction
@@ -3120,12 +3782,11 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
         const uint64_t capacity =
             max_buckets > 0
                 ? static_cast<uint64_t>(max_buckets) * bucket_capacity_
-                : static_cast<uint64_t>(
-                      bucket_count_.load(std::memory_order_acquire)) *
+                : static_cast<uint64_t>(CapacityBucketCount()) *
                       bucket_capacity_;
         if (capacity == 0) return pending;
 
-        const uint64_t total_used = UsedBytesLocked();
+        const uint64_t total_used = GetUsedBytes();
         const uint64_t deleting_bytes =
             async_delete_bytes_.load(std::memory_order_acquire);
         const uint64_t effective_used =
@@ -3209,11 +3870,13 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             std::unique_lock<std::shared_mutex> write_lock(candidate->mutex);
             if (candidate_id ==
                     active_bucket_id_.load(std::memory_order_acquire) ||
+                candidate->detached.load(std::memory_order_acquire) ||
                 candidate->ready.load(std::memory_order_relaxed) ||
                 candidate->frozen.load(std::memory_order_relaxed) ||
                 candidate->evicting.load(std::memory_order_relaxed) ||
                 candidate->pending_entries.load(std::memory_order_acquire) !=
-                    0) {
+                    0 ||
+                candidate->pending_recovery_discards != 0) {
                 continue;
             }
             if (prioritize_low_utilization &&
@@ -3221,6 +3884,7 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
                 continue;
             }
 
+            InvalidateRecoveredReplicaStates();
             candidate->frozen.store(true, std::memory_order_release);
             // If the master rejects eviction, normal maintenance can persist
             // this sealed state; preparing eviction itself does no metadata
@@ -3265,6 +3929,7 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
                            << " has an inconsistent layout";
                 read_lock.unlock();
                 std::unique_lock<std::shared_mutex> write_lock(victim->mutex);
+                InvalidateRecoveredReplicaStates();
                 victim->frozen.store(false, std::memory_order_release);
                 return pending;
             }
@@ -3299,7 +3964,8 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
 tl::expected<ImmutableBucketAllocator::EvictedBucket, ErrorCode>
 ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
     if (!initialized_.load(std::memory_order_acquire) ||
-        pending.owner_ != this || pending.bucket_id_ < 0) {
+        pending.owner_ != this || pending.bucket_id_ < 0 ||
+        pending.metadata_only_) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     BucketPtr victim = FindBucket(pending.bucket_id_);
@@ -3310,9 +3976,11 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
     {
         std::unique_lock<std::shared_mutex> bucket_lock(victim->mutex);
         if (!initialized_.load(std::memory_order_acquire) ||
+            victim->detached.load(std::memory_order_acquire) ||
             !victim->frozen.load(std::memory_order_acquire) ||
             victim->evicting.load(std::memory_order_relaxed) ||
-            victim->pending_entries.load(std::memory_order_acquire) != 0) {
+            victim->pending_entries.load(std::memory_order_acquire) != 0 ||
+            victim->pending_recovery_discards != 0) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         // Already committed buckets may still fail later; this gates new
@@ -3323,6 +3991,7 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
             AbortEviction(std::move(pending), /*demote=*/false);
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
+        InvalidateRecoveredReplicaStates();
         victim->evicting.store(true, std::memory_order_release);
     }
 
@@ -3602,6 +4271,7 @@ void ImmutableBucketAllocator::AbortEviction(PendingEviction&& pending,
 
     std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
     if (bucket->evicting.load(std::memory_order_acquire)) return;
+    InvalidateRecoveredReplicaStates();
     bucket->frozen.store(false, std::memory_order_release);
 
     std::lock_guard<std::mutex> lru_lock(lru_mutex_);
@@ -3619,33 +4289,316 @@ void ImmutableBucketAllocator::AbortEviction(PendingEviction&& pending,
 
 // === recovery ===
 
-tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
-    bool recover_metadata) {
+void ImmutableBucketAllocator::DiscardRecoveredDuplicate(BucketState& bucket,
+                                                         const std::string& key,
+                                                         BucketEntry& entry) {
+    {
+        std::unique_lock lock(pending_recovery_duplicates_mutex_);
+        ++pending_recovery_duplicates_[key].remaining_losers;
+    }
+    ++bucket.pending_recovery_discards;
+    pending_recovery_discards_.fetch_add(1, std::memory_order_release);
+    TombstoneRecoveredEntry(bucket, entry,
+                            RecoveryDiscardState::kDuplicateTombstone);
+    MarkMetaDirty(bucket);
+}
+
+void ImmutableBucketAllocator::TombstoneRecoveredEntry(
+    BucketState& bucket, BucketEntry& entry, RecoveryDiscardState discard) {
+    entry.recovery_discard.store(discard, std::memory_order_release);
+    entry.state.store(static_cast<int32_t>(BucketEntryState::TOMBSTONE),
+                      std::memory_order_release);
+    bucket.tombstones.fetch_add(1, std::memory_order_relaxed);
+    SaturatingSubAtomic(bucket.live_bytes, entry.reserved_size);
+}
+
+void ImmutableBucketAllocator::ReleasePersistedRecoveryDiscards(
+    BucketState& bucket, const PersistedBucketMetadata& snapshot) {
+    size_t released = 0;
+    for (const auto& item : snapshot.entries) {
+        if (item.state != static_cast<int32_t>(BucketEntryState::TOMBSTONE))
+            continue;
+        auto found = bucket.entries.find(item.key);
+        if (found == bucket.entries.end()) continue;
+        auto& entry = found->second;
+        const auto discard =
+            entry.recovery_discard.load(std::memory_order_relaxed);
+        if ((discard != RecoveryDiscardState::kTombstone &&
+             discard != RecoveryDiscardState::kDuplicateTombstone) ||
+            entry.generation != item.generation ||
+            entry.entry_offset != item.entry_offset) {
+            continue;
+        }
+        ReleaseRecoveryDiscard(bucket, found->first, entry, discard);
+        ++released;
+    }
+    if (released != 0) {
+        bucket.pending_recovery_discards -= released;
+        pending_recovery_discards_.fetch_sub(released,
+                                             std::memory_order_release);
+    }
+}
+
+void ImmutableBucketAllocator::ReleaseRecoveryDiscard(
+    BucketState& bucket, const std::string& key, BucketEntry& entry,
+    RecoveryDiscardState state) {
+    if (state == RecoveryDiscardState::kDuplicateTombstone) {
+        std::unique_lock lock(pending_recovery_duplicates_mutex_);
+        auto remaining = pending_recovery_duplicates_.find(key);
+        assert(remaining != pending_recovery_duplicates_.end() &&
+               remaining->second.remaining_losers != 0);
+        if (--remaining->second.remaining_losers == 0) {
+            if (remaining->second.winner) {
+                ready_recovery_winners_.fetch_add(1, std::memory_order_release);
+            } else {
+                pending_recovery_duplicates_.erase(remaining);
+            }
+        }
+    } else {
+        key_index_.EraseIfMatches(key, bucket.bucket_id);
+    }
+    entry.recovery_discard.store(RecoveryDiscardState::kNone,
+                                 std::memory_order_release);
+}
+
+std::vector<ImmutableBucketAllocator::BucketPtr>
+ImmutableBucketAllocator::ReleaseRecoveryDuplicateWinners(
+    const std::function<bool()>& can_flush) {
+    if (ready_recovery_winners_.load(std::memory_order_acquire) == 0) return {};
+    std::shared_lock root_lock(metadata_io_root_mutex_);
+    if (can_flush && !can_flush()) return {};
+    std::vector<std::pair<std::string, BucketPtr>> ready;
+    {
+        std::shared_lock lock(pending_recovery_duplicates_mutex_);
+        for (const auto& [key, pending] : pending_recovery_duplicates_) {
+            if (pending.remaining_losers == 0 && pending.winner) {
+                ready.emplace_back(key, pending.winner);
+            }
+        }
+    }
+
+    // This runs after the losing buckets' locks are released. The winner stays
+    // protected from eviction until this handoff, even if the next flush is
+    // slow.
+    std::vector<BucketPtr> dirty;
+    dirty.reserve(ready.size());
+    for (const auto& [key, bucket] : ready) {
+        std::unique_lock bucket_lock(bucket->mutex);
+        {
+            std::unique_lock lock(pending_recovery_duplicates_mutex_);
+            const auto pending = pending_recovery_duplicates_.find(key);
+            if (pending == pending_recovery_duplicates_.end() ||
+                pending->second.remaining_losers != 0 ||
+                pending->second.winner != bucket) {
+                continue;
+            }
+            auto& entry = bucket->entries.at(key);
+            if (IsInitialized()) InvalidateRecoveredReplicaStates();
+            if (entry.recovery_discard.load(std::memory_order_acquire) ==
+                RecoveryDiscardState::kDeferredWinnerDiscard) {
+                // Transfer the protection to the winner's own pending
+                // tombstone so the same key stays fenced until its write lands.
+                TombstoneRecoveredEntry(*bucket, entry,
+                                        RecoveryDiscardState::kTombstone);
+                MarkMetaDirty(*bucket);
+                dirty.push_back(bucket);
+            } else {
+                entry.recovery_discard.store(RecoveryDiscardState::kNone,
+                                             std::memory_order_release);
+                --bucket->pending_recovery_discards;
+                pending_recovery_discards_.fetch_sub(1,
+                                                     std::memory_order_release);
+            }
+            pending_recovery_duplicates_.erase(pending);
+            ready_recovery_winners_.fetch_sub(1, std::memory_order_release);
+        }
+        if (bucket->pending_recovery_discards == 0) {
+            TrackLowUtilization(*bucket);
+        }
+    }
+    std::sort(dirty.begin(), dirty.end(), [](const auto& a, const auto& b) {
+        return a->bucket_id < b->bucket_id;
+    });
+    dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+    return dirty;
+}
+
+std::optional<ImmutableBucketAllocator::RecoveredReplica>
+ImmutableBucketAllocator::MakeRecoveredReplica(const std::string& key,
+                                               int64_t bucket_id,
+                                               const BucketEntry& entry) const {
+    auto layout = RebuildBucketEntryLayout(entry.entry_offset, entry.value_size,
+                                           alignment_);
+    if (!layout) return std::nullopt;
+    // Keep the generation so stale operations cannot address a reused extent.
+    return RecoveredReplica{
+        key, MakeBucketDescriptor(*layout, bucket_id, entry.generation)};
+}
+
+tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
+    BucketMap& buckets, ThreadPool& workers,
+    const std::atomic<bool>& cancelled) {
+    using EntryIterator = decltype(BucketState::entries)::iterator;
+    struct ReplicaBatch {
+        BucketPtr bucket;
+        EntryIterator next;
+        std::vector<RecoveredReplica> replicas;
+    };
+
+    const auto build_batch = [this, &cancelled](BucketPtr bucket,
+                                                EntryIterator first) {
+        ReplicaBatch batch{std::move(bucket), first, {}};
+        if (cancelled.load(std::memory_order_acquire)) return batch;
+        const auto end = batch.bucket->entries.end();
+        batch.replicas.reserve(
+            std::min(kRecoveryReplicaBatchSize, batch.bucket->entries.size()));
+        for (size_t count = 0;
+             count < kRecoveryReplicaBatchSize && batch.next != end;
+             ++count, ++batch.next) {
+            auto& [key, entry] = *batch.next;
+            if (entry.state.load(std::memory_order_relaxed) !=
+                static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+                continue;
+            }
+            if (!entry.recovery_winner) {
+                DiscardRecoveredDuplicate(*batch.bucket, key, entry);
+                continue;
+            }
+            if (auto replica =
+                    MakeRecoveredReplica(key, batch.bucket->bucket_id, entry)) {
+                batch.replicas.push_back(std::move(*replica));
+            }
+        }
+        return batch;
+    };
+
+    std::deque<std::future<ReplicaBatch>> pending;
+    const auto enqueue_batch = [&](BucketPtr bucket, EntryIterator first) {
+        auto task = std::make_shared<std::packaged_task<ReplicaBatch()>>(
+            [build_batch, bucket = std::move(bucket), first]() mutable {
+                return build_batch(std::move(bucket), first);
+            });
+        pending.push_back(task->get_future());
+        workers.enqueue([task] { (*task)(); });
+    };
+    auto next_bucket = buckets.begin();
+    const auto enqueue_next_bucket = [&] {
+        if (next_bucket == buckets.end()) return;
+        const auto& bucket = (next_bucket++)->second;
+        enqueue_batch(bucket, bucket->entries.begin());
+    };
+    const size_t batch_limit =
+        std::min(workers.size(), kMaxRecoveryReplicaBatches);
+    while (pending.size() < batch_limit && next_bucket != buckets.end()) {
+        enqueue_next_bucket();
+    }
+
+    // One batch per bucket keeps its entries single-writer. Release each
+    // result before refilling its slot, including results queued on workers.
+    while (!pending.empty()) {
+        BucketPtr bucket;
+        EntryIterator next;
+        {
+            auto batch = pending.front().get();
+            pending.pop_front();
+            if (cancelled.load(std::memory_order_acquire)) {
+                return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+            bucket = std::move(batch.bucket);
+            next = batch.next;
+            for (auto& replica : batch.replicas) {
+                recovered_replicas_.push_back(std::move(replica));
+            }
+        }
+        if (next != bucket->entries.end()) {
+            enqueue_batch(std::move(bucket), next);
+        } else {
+            enqueue_next_bucket();
+        }
+    }
+    return {};
+}
+
+tl::expected<ImmutableBucketAllocator::RecoveryFiles, ErrorCode>
+ImmutableBucketAllocator::ScanRecoveryFiles() {
+    const auto started = std::chrono::steady_clock::now();
+    struct stat root{};
+    if (::stat(fsdir_.c_str(), &root) != 0 || !S_ISDIR(root.st_mode))
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     auto files = fs_adapter_->ListFiles(fsdir_);
     if (!files) {
-        if (recover_metadata && files.error() == ErrorCode::FILE_NOT_FOUND) {
-            return {};
-        }
         LOG(ERROR) << "Failed to list DFS bucket directory " << fsdir_
                    << ", error=" << files.error();
         return tl::make_unexpected(files.error());
     }
-
-    std::vector<int64_t> meta_ids;
-    std::vector<int64_t> data_ids;
-    int64_t max_seen_id = -1;
+    RecoveryFiles result;
+    result.root_device = static_cast<uint64_t>(root.st_dev);
+    result.root_inode = static_cast<uint64_t>(root.st_ino);
+    // V1 may have left intact files which it explicitly promised never to
+    // restore. A V2 root must be clean or migrated offline by its owner.
+    for (const auto& name : *files) {
+        if (name == ".mooncake_dfs_retired_buckets" ||
+            name == ".mooncake_dfs_retired_buckets.tmp") {
+            LOG(ERROR) << "Legacy DFS retirement state in " << fsdir_
+                       << "; migrate offline or use a clean DFS root";
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+    }
     for (const auto& name : *files) {
         if (auto id = ParseBucketFileName(name, kBucketMetaSuffix)) {
-            meta_ids.push_back(*id);
-            max_seen_id = std::max(max_seen_id, *id);
+            result.meta_ids.push_back(*id);
+            result.max_id = std::max(result.max_id, *id);
         } else if (auto data_id =
                        ParseBucketFileName(name, kBucketDataSuffix)) {
-            data_ids.push_back(*data_id);
-            max_seen_id = std::max(max_seen_id, *data_id);
+            result.data_ids.push_back(*data_id);
+            result.max_id = std::max(result.max_id, *data_id);
         }
-        // Anything else - including `.meta.0`/`.meta.1` snapshot slots,
-        // `.meta.log` and `.meta.tmp.*` leftovers from older layouts - is
-        // deliberately ignored.
+    }
+    LOG(INFO) << "DFS bucket recovery probe, fsdir=" << fsdir_
+              << ", meta_files=" << result.meta_ids.size()
+              << ", data_files=" << result.data_ids.size() << ", elapsed_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - started)
+                     .count();
+    return result;
+}
+
+void ImmutableBucketAllocator::BackOffRecoveryFlush(BucketState& bucket) {
+    std::unique_lock lock(bucket.mutex);
+    if (bucket.pending_recovery_discards == 0) return;
+    bucket.recovery_flush_failures =
+        std::min<uint8_t>(bucket.recovery_flush_failures + 1, 7);
+    const auto delay = std::chrono::seconds(
+        std::min(1 << (bucket.recovery_flush_failures - 1), 60));
+    bucket.recovery_flush_retry_at = std::chrono::steady_clock::now() + delay;
+    static DfsLogLimiter limiter;
+    if (auto suppressed = limiter.ShouldLog()) {
+        LOG(WARNING) << "DFS recovery metadata write pending, bucket_id="
+                     << bucket.bucket_id << ", protected_entries="
+                     << bucket.pending_recovery_discards << ", retry_seconds="
+                     << delay.count() << ", suppressed=" << *suppressed;
+    }
+}
+
+tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
+    RecoveryFiles files, bool recover_metadata,
+    const std::atomic<bool>& cancelled,
+    std::chrono::steady_clock::duration& winner_table_release_time) {
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    auto& meta_ids = files.meta_ids;
+    const auto& data_ids = files.data_ids;
+    const int64_t max_seen_id = files.max_id;
+    const auto same_root = [&] {
+        struct stat current{};
+        return ::stat(fsdir_.c_str(), &current) == 0 &&
+               static_cast<uint64_t>(current.st_dev) == files.root_device &&
+               static_cast<uint64_t>(current.st_ino) == files.root_inode;
+    };
+    if (!same_root()) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    if (RecoveryCleanupUnsafe()) {
+        if (auto synced = fs_adapter_->SyncDirectory(fsdir_, true); !synced)
+            return synced;
     }
     if (!recover_metadata) {
         // Recovery is disabled: the files found above are invisible to this
@@ -3657,81 +4610,255 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         std::unordered_set<int64_t> legacy_ids(meta_ids.begin(), meta_ids.end());
         legacy_ids.insert(data_ids.begin(), data_ids.end());
         std::vector<int64_t> sweep(legacy_ids.begin(), legacy_ids.end());
+        const char* cleanup_reason = bucket_recovery_enabled_
+                                         ? "found no bucket metadata"
+                                         : "is disabled";
         if (sweep.empty()) {
-            LOG(INFO) << "DFS bucket recovery disabled; no legacy bucket files "
-                         "to delete, next_bucket_id="
+            LOG(INFO) << "DFS bucket recovery " << cleanup_reason
+                      << "; no bucket files to delete, next_bucket_id="
                       << next_bucket_id_;
             return {};
         }
-        LOG(INFO) << "DFS bucket recovery disabled; deleting " << sweep.size()
-                  << " legacy bucket(s) in the background, next_bucket_id="
+        LOG(INFO) << "DFS bucket recovery " << cleanup_reason << "; deleting "
+                  << sweep.size()
+                  << " bucket(s) in the background, next_bucket_id="
                   << next_bucket_id_;
         try {
             // `sweep` is passed by value so the catch block below can still
             // reclaim the files if the worker thread cannot be started.
             legacy_cleanup_worker_ = std::thread(
-                &ImmutableBucketAllocator::LegacyCleanupWorker, this, sweep);
+                &ImmutableBucketAllocator::LegacyCleanupWorker, this, sweep,
+                files.root_device, files.root_inode);
         } catch (const std::system_error& e) {
             LOG(WARNING) << "Failed to start DFS legacy bucket cleanup worker: "
                          << e.what() << ", deleting synchronously";
-            for (const int64_t bucket_id : sweep) {
-                DeleteBucketFiles(bucket_id);
-            }
+            LegacyCleanupWorker(std::move(sweep), files.root_device,
+                                files.root_inode);
         }
         return {};
     }
     std::sort(meta_ids.begin(), meta_ids.end());
 
+    const size_t merge_worker_count =
+        meta_ids.empty() ? 0
+                         : std::min(bucket_recovery_merge_threads_,
+                                    ShardedKeyIndex::kShards);
+    using RecoveryEntry = decltype(BucketState::entries)::value_type;
+    using RecoveryShardEntries =
+        std::array<std::vector<RecoveryEntry*>, ShardedKeyIndex::kShards>;
+
     uint64_t max_generation = 0;
-    // Buckets already reclaimed by this pass: their metadata could not be
-    // trusted, so both files were deleted. A cache entry that cannot be proven
-    // correct is worse than a miss - the reader would recompute it anyway,
-    // while serving unverifiable bytes would silently corrupt the result.
-    // Tracked only so the orphan sweep below does not report them a second
-    // time.
+    // Buckets with confirmed invalid metadata or missing data are reclaimed
+    // after the scan. Buckets with inconclusive I/O errors are kept intact.
     std::unordered_set<int64_t> discarded_ids;
     struct RecoveryWinner {
         uint64_t generation = 0;
         int64_t bucket_id = -1;
         uint64_t entry_offset = 0;
-    };
-    // Resolve duplicates by the lexicographically greatest
-    // (generation, bucket_id, entry_offset). The location tie-breaker makes the
-    // result independent of unordered_map and filesystem traversal order.
-    std::unordered_map<std::string, RecoveryWinner> winners;
 
-    for (const int64_t bucket_id : meta_ids) {
-        const std::string meta_path = BucketMetaPath(bucket_id);
-        PersistedBucketMetadata snapshot;
-        bool valid = false;
-        auto file_size = fs_adapter_->GetFileSize(meta_path);
-        if (file_size) {
-            std::string payload(*file_size, '\0');
-            bool read_ok = true;
-            if (*file_size > 0) {
-                auto read = fs_adapter_->ReadFile(meta_path, payload.data(),
-                                                  payload.size());
-                read_ok = read && *read == payload.size();
-            }
-            if (read_ok) {
-                try {
-                    struct_pb::from_pb(snapshot, payload);
-                    valid =
-                        snapshot.version == kBucketMetadataVersion &&
-                        ComputeMetadataChecksum(snapshot) == snapshot.checksum;
-                } catch (...) {
-                    valid = false;
+        auto Order() const {
+            return std::tie(generation, bucket_id, entry_offset);
+        }
+    };
+    // Build the final index privately until recovery can publish it. Only
+    // the fallback needs owning keys for buckets that cannot supply replicas.
+    BucketMap recovered_buckets;
+    ShardedKeyIndex::ShardMaps index;
+    size_t indexed_keys = 0;
+    uint64_t recovered_used_bytes = 0;
+    const auto shard_for =
+        [&](std::string_view key) -> ShardedKeyIndex::ShardMap& {
+        return index[ShardedKeyIndex::ShardIndex(key)];
+    };
+    std::optional<std::unordered_map<std::string, RecoveryWinner>> fallback;
+    const auto start_fallback = [&] {
+        if (fallback) return true;
+        // The winner marks can seed the fallback without keeping both tables.
+        decltype(index){}.swap(index);
+        auto& winners = fallback.emplace();
+        winners.reserve(indexed_keys);
+        for (const auto& [id, bucket] : recovered_buckets) {
+            if (cancelled.load(std::memory_order_acquire)) return false;
+            for (const auto& [key, entry] : bucket->entries) {
+                if (entry.recovery_winner) {
+                    winners.try_emplace(key,
+                                        RecoveryWinner{entry.generation, id,
+                                                       entry.entry_offset});
                 }
             }
         }
-        if (!valid || snapshot.bucket_id != bucket_id) {
+        return true;
+    };
+    const auto prefer_candidate = [](const std::string& key,
+                                     const RecoveryWinner& current,
+                                     const RecoveryWinner& candidate) {
+        if (candidate.Order() > current.Order()) {
+            LOG(WARNING) << "DFS key " << key << " found in buckets "
+                         << current.bucket_id << " and " << candidate.bucket_id
+                         << "; keeping the greater generation/location tuple";
+            return true;
+        }
+        LOG(WARNING) << "DFS key " << key << " in bucket "
+                     << candidate.bucket_id << " is superseded by bucket "
+                     << current.bucket_id;
+        return false;
+    };
+    const BucketMap& buckets_for_merge = recovered_buckets;
+    const auto merge_entry = [&](ShardedKeyIndex::ShardMap& shard, int64_t id,
+                                 RecoveryEntry& item) {
+        auto& [key, entry] = item;
+        auto [winner, inserted] = shard.try_emplace(std::string_view(key), id);
+        if (inserted) {
+            entry.recovery_winner = true;
+            return true;
+        }
+        const auto old_id = winner->second;
+        auto& previous = buckets_for_merge.at(old_id)->entries.at(key);
+        if (prefer_candidate(
+                key, {previous.generation, old_id, previous.entry_offset},
+                {entry.generation, id, entry.entry_offset})) {
+            // Defer tombstoning. A later unreadable copy can still win and
+            // require all older copies to be persisted before cleanup.
+            previous.recovery_winner = false;
+            entry.recovery_winner = true;
+            // Keep the borrowed key in the winning bucket so eviction of the
+            // old bucket cannot invalidate the index's string_view.
+            auto node = shard.extract(winner);
+            node.key() = std::string_view(key);
+            node.mapped() = id;
+            shard.insert(std::move(node));
+        }
+        return false;
+    };
+    const auto merge_bucket_serial = [&](BucketState& bucket) {
+        const auto id = bucket.bucket_id;
+        if (fallback) {
+            for (const auto& [key, entry] : bucket.entries) {
+                if (entry.state.load(std::memory_order_relaxed) !=
+                    static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+                    continue;
+                }
+                const RecoveryWinner candidate{entry.generation, id,
+                                               entry.entry_offset};
+                auto [winner, inserted] = fallback->try_emplace(key, candidate);
+                if (!inserted &&
+                    prefer_candidate(key, winner->second, candidate)) {
+                    winner->second = candidate;
+                }
+            }
+            return;
+        }
+
+        for (auto& item : bucket.entries) {
+            const auto& [key, entry] = item;
+            if (entry.state.load(std::memory_order_relaxed) ==
+                static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+                indexed_keys += merge_entry(shard_for(key), id, item);
+            }
+        }
+    };
+
+    struct ReadResult {
+        PersistedBucketMetadata snapshot;
+        std::optional<size_t> data_size;
+        size_t meta_size = 0;
+        ErrorCode data_stat_error = ErrorCode::OK;
+        bool valid = false;
+    };
+    struct ReadFailure {
+        ErrorCode error;
+        const char* operation;
+    };
+    using RecoveryRead = tl::expected<ReadResult, ReadFailure>;
+    const auto read_bucket_once = [this,
+                                   &cancelled](int64_t id) -> RecoveryRead {
+        if (cancelled.load(std::memory_order_acquire)) {
+            return tl::make_unexpected(
+                ReadFailure{ErrorCode::DFS_SERVICE_UNAVAILABLE, nullptr});
+        }
+        ReadResult result;
+        const std::string path = BucketMetaPath(id);
+        auto size = fs_adapter_->GetFileSize(path);
+        if (!size) {
+            return tl::make_unexpected(ReadFailure{size.error(), "meta_stat"});
+        }
+        if (*size == 0) return result;
+        std::string payload(*size, '\0');
+        auto read = fs_adapter_->ReadFile(path, payload.data(), payload.size());
+        if (!read) {
+            return tl::make_unexpected(ReadFailure{read.error(), "meta_read"});
+        }
+        if (*read != payload.size()) {
+            return tl::make_unexpected(
+                ReadFailure{ErrorCode::FILE_READ_FAIL, "meta_short_read"});
+        }
+        result.meta_size = payload.size();
+        try {
+            struct_pb::from_pb(result.snapshot, payload);
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (...) {
+            return result;
+        }
+        result.valid = result.snapshot.version == kBucketMetadataVersion &&
+                       result.snapshot.bucket_id == id &&
+                       ComputeMetadataChecksum(result.snapshot) ==
+                           result.snapshot.checksum;
+        if (result.valid && result.snapshot.alignment == alignment_ &&
+            result.snapshot.capacity > 0 &&
+            result.snapshot.capacity <= bucket_capacity_ &&
+            result.snapshot.append_offset <= result.snapshot.capacity &&
+            !result.snapshot.evicting) {
+            auto data_size = fs_adapter_->GetFileSize(BucketDataPath(id));
+            if (data_size) {
+                result.data_size = *data_size;
+            } else if (data_size.error() != ErrorCode::FILE_NOT_FOUND) {
+                result.data_stat_error = data_size.error();
+            }
+        }
+        return result;
+    };
+
+    const auto read_bucket = [&](int64_t id) -> RecoveryRead {
+        auto read = read_bucket_once(id);
+        for (const auto delay :
+             {std::chrono::milliseconds(50), std::chrono::milliseconds(200)}) {
+            if (cancelled.load(std::memory_order_acquire) ||
+                (read && read->data_stat_error == ErrorCode::OK)) {
+                break;
+            }
+            std::this_thread::sleep_for(delay);
+            auto retry = read_bucket_once(id);
+            // A later metadata error must not erase a validated generation
+            // from duplicate-key selection.
+            if ((retry && retry->valid) || !read || !read->valid) {
+                read = std::move(retry);
+            }
+        }
+        return read;
+    };
+
+    struct RebuiltBucket {
+        BucketPtr bucket;
+        std::shared_ptr<RecoveryShardEntries> committed_by_shard;
+        uint64_t next_generation = 0;
+        size_t committed_entries = 0;
+        size_t meta_size = 0;
+        ErrorCode data_stat_error = ErrorCode::OK;
+        bool discard_files = true;
+    };
+    const auto rebuild_bucket = [this, merge_worker_count](int64_t bucket_id,
+                                                           ReadResult& read) {
+        RebuiltBucket rebuilt;
+        rebuilt.meta_size = read.meta_size;
+        rebuilt.data_stat_error = read.data_stat_error;
+        auto& snapshot = read.snapshot;
+        if (!read.valid) {
             LOG(ERROR)
                 << "Discarding DFS bucket " << bucket_id
                 << ": no valid metadata snapshot, so none of its data can"
                    " be proven correct";
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
+            return rebuilt;
         }
 
         if (snapshot.alignment != alignment_) {
@@ -3739,77 +4866,51 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                        << ": metadata alignment " << snapshot.alignment
                        << " does not match configured " << alignment_
                        << ", so entry offsets cannot be recomputed";
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
+            return rebuilt;
         }
         if (snapshot.capacity == 0 || snapshot.capacity > bucket_capacity_) {
             LOG(ERROR) << "Discarding DFS bucket " << bucket_id
                        << ": metadata capacity " << snapshot.capacity
                        << " is incompatible with configured "
                        << bucket_capacity_;
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
+            return rebuilt;
         }
         if (snapshot.append_offset > snapshot.capacity) {
             LOG(ERROR) << "Discarding DFS bucket " << bucket_id
                        << ": append_offset " << snapshot.append_offset
                        << " exceeds capacity " << snapshot.capacity;
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
+            return rebuilt;
         }
         if (snapshot.evicting) {
             // The marker says the data file was being deleted; finish the job
             // rather than exposing entries whose data may already be gone.
             LOG(INFO) << "Completing interrupted eviction of DFS bucket "
                       << bucket_id;
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
+            return rebuilt;
         }
 
-        auto data_size = fs_adapter_->GetFileSize(BucketDataPath(bucket_id));
-        if (!data_size) {
-            // Either the data file is gone or it cannot even be sized. Both
-            // leave the metadata describing bytes nobody can verify, so the
-            // whole bucket goes away instead of being reported every restart.
-            LOG(WARNING) << "Discarding DFS bucket " << bucket_id
-                         << ": data file is missing or unreadable, error="
-                         << data_size.error();
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-
+        // A missing data file is not a transient stat error, but its valid
+        // snapshot still participates in version selection.
+        const bool unavailable = !read.data_size;
         auto bucket = std::make_shared<BucketState>();
         bucket->bucket_id = bucket_id;
         bucket->capacity = snapshot.capacity;
-        bucket->append_offset = 0;
-        bucket->live_bytes = 0;
-        bucket->last_access_ns = CurrentTimeNs();
-        // Everything on disk was written at seal time, so a recovered bucket is
-        // sealed by definition and its `.meta` already matches this state.
         bucket->sealed = true;
-        bucket->meta_dirty = false;
 
-        bool bucket_ok = true;
-        for (const auto& persisted : snapshot.entries) {
-            max_generation = std::max(max_generation, persisted.generation + 1);
+        for (auto& persisted : snapshot.entries) {
+            rebuilt.next_generation =
+                std::max(rebuilt.next_generation, persisted.generation + 1);
             if (!IsKnownEntryState(persisted.state)) {
                 LOG(ERROR) << "Discarding DFS bucket " << bucket_id
                            << ": entry for key " << persisted.key
                            << " has unknown state " << persisted.state;
-                bucket_ok = false;
-                break;
+                return rebuilt;
             }
             if (persisted.key.empty() ||
                 persisted.key_size != persisted.key.size()) {
                 LOG(ERROR) << "Discarding DFS bucket " << bucket_id
                            << ": entry key size mismatch";
-                bucket_ok = false;
-                break;
+                return rebuilt;
             }
             auto layout = RebuildBucketEntryLayout(
                 persisted.entry_offset, persisted.value_size, alignment_);
@@ -3818,14 +4919,13 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 LOG(ERROR) << "Discarding DFS bucket " << bucket_id
                            << ": entry for key " << persisted.key
                            << " has an out-of-range or inconsistent layout";
-                bucket_ok = false;
-                break;
+                return rebuilt;
             }
 
             auto [entry_it, inserted] = bucket->entries.try_emplace(
-                persisted.key, persisted.entry_offset, persisted.key_size,
-                persisted.value_size, persisted.reserved_size,
-                persisted.generation,
+                std::move(persisted.key), persisted.entry_offset,
+                persisted.key_size, persisted.value_size,
+                persisted.reserved_size, persisted.generation,
                 static_cast<BucketEntryState>(persisted.state));
             if (!inserted) {
                 entry_it->second.entry_offset = persisted.entry_offset;
@@ -3843,17 +4943,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 std::max(bucket->append_offset.load(std::memory_order_relaxed),
                          layout->end()),
                 std::memory_order_relaxed);
-            if (static_cast<BucketEntryState>(persisted.state) ==
-                BucketEntryState::PENDING) {
-                bucket->pending_entries.fetch_add(1, std::memory_order_relaxed);
-            }
         }
-        if (!bucket_ok) {
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
-        }
-
         // The persisted append_offset is authoritative when it is at least as
         // large as what the entries imply (it also covers rolled-back space).
         bucket->append_offset.store(
@@ -3867,22 +4957,27 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                        << ": persisted append_offset "
                        << bucket->append_offset.load(std::memory_order_relaxed)
                        << " exceeds capacity " << bucket->capacity;
-            DeleteBucketFiles(bucket_id);
-            discarded_ids.insert(bucket_id);
-            continue;
+            return rebuilt;
         }
 
         // Settle the final state of every entry. A PENDING entry's data was
         // never confirmed durable, so it must not come back as readable; only
         // COMMITTED entries survive.
-        for (auto& [key, entry] : bucket->entries) {
+        // An unreadable data file cannot supply a replica, but its validated
+        // metadata still prevents an older committed copy from being revived.
+        if (merge_worker_count > 1 && !unavailable) {
+            rebuilt.committed_by_shard =
+                std::make_shared<RecoveryShardEntries>();
+        }
+        for (auto& item : bucket->entries) {
+            auto& [key, entry] = item;
             const auto state = static_cast<BucketEntryState>(
                 entry.state.load(std::memory_order_relaxed));
             if (state == BucketEntryState::COMMITTED) {
+                if (unavailable) continue;
                 auto layout = RebuildBucketEntryLayout(
                     entry.entry_offset, entry.value_size, alignment_);
-                if (!layout ||
-                    layout->end() > static_cast<uint64_t>(*data_size)) {
+                if (!layout || layout->end() > *read.data_size) {
                     LOG(ERROR) << "Dropping committed DFS entry for key " << key
                                << " in bucket " << bucket_id
                                << ": it extends past the data file end";
@@ -3895,98 +4990,408 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 }
                 bucket->live_bytes.fetch_add(entry.reserved_size,
                                              std::memory_order_relaxed);
+                ++rebuilt.committed_entries;
+                if (rebuilt.committed_by_shard) {
+                    (*rebuilt
+                          .committed_by_shard)[ShardedKeyIndex::ShardIndex(key)]
+                        .push_back(&item);
+                }
                 continue;
             }
-            if (state == BucketEntryState::PENDING) {
-                SaturatingSubAtomic(bucket->pending_entries, uint64_t{1});
-            }
-            entry.state.store(static_cast<int32_t>(BucketEntryState::TOMBSTONE),
-                              std::memory_order_relaxed);
             bucket->tombstones.fetch_add(1, std::memory_order_relaxed);
-            bucket->meta_dirty.store(true, std::memory_order_relaxed);
-        }
-
-        for (const auto& [key, entry] : bucket->entries) {
-            if (static_cast<BucketEntryState>(
-                    entry.state.load(std::memory_order_relaxed)) !=
-                BucketEntryState::COMMITTED) {
-                continue;
-            }
-            auto winner_it = winners.find(key);
-            const auto candidate =
-                std::tie(entry.generation, bucket_id, entry.entry_offset);
-            if (winner_it == winners.end()) {
-                winners[key] = {entry.generation, bucket_id,
-                                entry.entry_offset};
-            } else if (candidate > std::tie(winner_it->second.generation,
-                                            winner_it->second.bucket_id,
-                                            winner_it->second.entry_offset)) {
-                LOG(WARNING)
-                    << "DFS key " << key << " found in buckets "
-                    << winner_it->second.bucket_id << " and " << bucket_id
-                    << "; keeping the greater generation/location "
-                       "tuple";
-                winner_it->second = {entry.generation, bucket_id,
-                                     entry.entry_offset};
-            } else {
-                LOG(WARNING) << "DFS key " << key << " in bucket " << bucket_id
-                             << " is superseded by bucket "
-                             << winner_it->second.bucket_id;
-            }
-        }
-
-        AddUsedBytes(bucket->append_offset.load(std::memory_order_relaxed));
-        buckets_.emplace(bucket_id, std::move(bucket));
-        SyncBucketCountLocked();
-    }
-
-    // Drop entries that lost the duplicate-key race, then index the winners.
-    for (auto& [bucket_id, bucket] : buckets_) {
-        for (auto& [key, entry] : bucket->entries) {
-            if (static_cast<BucketEntryState>(
-                    entry.state.load(std::memory_order_relaxed)) !=
-                BucketEntryState::COMMITTED) {
-                continue;
-            }
-            auto winner_it = winners.find(key);
-            if (winner_it == winners.end() ||
-                winner_it->second.bucket_id != bucket_id ||
-                winner_it->second.entry_offset != entry.entry_offset) {
+            if (state == BucketEntryState::PENDING) {
                 entry.state.store(
                     static_cast<int32_t>(BucketEntryState::TOMBSTONE),
                     std::memory_order_relaxed);
-                bucket->tombstones.fetch_add(1, std::memory_order_relaxed);
-                bucket->meta_dirty.store(true, std::memory_order_relaxed);
-                SaturatingSubAtomic(bucket->live_bytes, entry.reserved_size);
-                continue;
+                bucket->meta_dirty = true;
             }
-            key_index_.InsertOrAssign(std::string_view(key), bucket_id);
+        }
 
-            auto layout = RebuildBucketEntryLayout(
-                entry.entry_offset, entry.value_size, alignment_);
-            if (!layout) continue;
-            // Carry the recovered generation too. Without it a recovered
-            // descriptor would read back as generation 0, which
-            // FindMatchingEntryInBucketLocked treats as "not supplied" and
-            // matches on the layout fields alone, so a later Free or
-            // MarkCommitted built from it could address a different allocation
-            // of the same key in the same slot.
-            recovered_replicas_.push_back(RecoveredReplica{
-                key,
-                MakeBucketDescriptor(*layout, bucket_id, entry.generation)});
+        rebuilt.bucket = std::move(bucket);
+        rebuilt.discard_files = unavailable;
+        return rebuilt;
+    };
+
+    struct TimedRecoveryRead {
+        tl::expected<RebuiltBucket, ReadFailure> rebuilt;
+        Clock::time_point read_started;
+        Clock::time_point read_finished;
+        Clock::duration rebuild_time{};
+    };
+    std::deque<std::future<TimedRecoveryRead>> pending;
+    const size_t worker_count =
+        std::min(bucket_recovery_read_threads_, meta_ids.size());
+    // Bound outstanding buckets by the worker count. Consume rebuilt buckets
+    // in ID order even when workers finish out of order.
+    ThreadPool workers(worker_count);
+    const auto enqueue = [&](size_t index) {
+        auto task = std::make_shared<std::packaged_task<TimedRecoveryRead()>>(
+            [&, id = meta_ids[index]]() -> TimedRecoveryRead {
+                const auto read_started = Clock::now();
+                auto read = read_bucket(id);
+                const auto read_finished = Clock::now();
+                if (!read) {
+                    return {tl::make_unexpected(read.error()),
+                            read_started,
+                            read_finished,
+                            {}};
+                }
+                if (cancelled.load(std::memory_order_acquire)) {
+                    return {tl::make_unexpected(ReadFailure{
+                                ErrorCode::DFS_SERVICE_UNAVAILABLE, nullptr}),
+                            read_started,
+                            read_finished,
+                            {}};
+                }
+                auto rebuilt = rebuild_bucket(id, *read);
+                return {std::move(rebuilt), read_started, read_finished,
+                        Clock::now() - read_finished};
+            });
+        pending.push_back(task->get_future());
+        workers.enqueue([task] { (*task)(); });
+    };
+    recovered_buckets.reserve(meta_ids.size());
+    const auto read_merge_started = Clock::now();
+    for (size_t i = 0; i < worker_count; ++i) enqueue(i);
+
+    // Each worker owns the same set of shards for the entire recovery.
+    std::vector<std::unique_ptr<ThreadPool>> merge_workers;
+    if (merge_worker_count > 1) {
+        merge_workers.reserve(merge_worker_count);
+        for (size_t i = 0; i < merge_worker_count; ++i) {
+            merge_workers.push_back(std::make_unique<ThreadPool>(1));
+        }
+    }
+    const auto merge_bucket_parallel =
+        [&](int64_t id, const std::shared_ptr<RecoveryShardEntries>& entries) {
+            std::vector<std::future<size_t>> results;
+            results.reserve(merge_workers.size());
+            for (size_t worker = 0; worker < merge_workers.size(); ++worker) {
+                auto task = std::make_shared<std::packaged_task<size_t()>>(
+                    [&index, &merge_entry, &cancelled, entries, id, worker,
+                     merge_worker_count] {
+                        size_t inserted = 0;
+                        for (size_t shard = worker; shard < entries->size();
+                             shard += merge_worker_count) {
+                            if (cancelled.load(std::memory_order_acquire))
+                                break;
+                            for (auto* entry : (*entries)[shard]) {
+                                inserted +=
+                                    merge_entry(index[shard], id, *entry);
+                            }
+                        }
+                        return inserted;
+                    });
+                results.push_back(task->get_future());
+                merge_workers[worker]->enqueue([task] { (*task)(); });
+            }
+            // The bucket map and winner marks must be settled before adding
+            // another bucket or handing the index to the fallback path.
+            for (auto& result : results) indexed_keys += result.get();
+        };
+
+    ErrorCode first_read_error = ErrorCode::OK;
+    std::unordered_set<int64_t> io_failures;
+    const auto isolate = [&](int64_t id, const char* operation,
+                             ErrorCode error) {
+        io_failures.insert(id);
+        if (first_read_error == ErrorCode::OK) first_read_error = error;
+        static DfsLogLimiter log_limiter;
+        if (auto suppressed = log_limiter.ShouldLog()) {
+            LOG(ERROR) << "DFS bucket recovery I/O failed, fsdir=" << fsdir_
+                       << ", bucket_id=" << id << ", operation=" << operation
+                       << ", error=" << error << ", suppressed=" << *suppressed;
+        }
+    };
+
+    auto first_read_started = Clock::time_point::max();
+    auto last_read_finished = Clock::time_point::min();
+    Clock::duration read_wait{};
+    // Sum per-bucket work across workers; individual rebuilds can overlap.
+    Clock::duration bucket_rebuild_worker_time{};
+    Clock::duration dedup_time{};
+    const auto merge_started = Clock::now();
+    const auto take_result = [&] {
+        const auto wait_started = Clock::now();
+        auto result = pending.front().get();
+        read_wait += Clock::now() - wait_started;
+        bucket_rebuild_worker_time += result.rebuild_time;
+        first_read_started = std::min(first_read_started, result.read_started);
+        last_read_finished = std::max(last_read_finished, result.read_finished);
+        pending.pop_front();
+        return result;
+    };
+
+    const size_t sample_count =
+        std::min(worker_count, kRecoveryIndexSampleBuckets);
+    std::vector<TimedRecoveryRead> samples;
+    samples.reserve(sample_count);
+    double sampled_entries = 0;
+    double sampled_meta_bytes = 0;
+    bool sample_has_io_errors = false;
+    // Sample the first scheduled buckets, rather than the fastest completions.
+    // Refill their worker slots only as the coordinator processes the sample.
+    for (size_t i = 0; i < sample_count; ++i) {
+        auto sample = take_result();
+        if (cancelled.load(std::memory_order_acquire)) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        const auto& result = sample.rebuilt;
+        if (!result || result->data_stat_error != ErrorCode::OK) {
+            sample_has_io_errors = true;
+        } else {
+            sampled_entries += static_cast<double>(result->committed_entries);
+            sampled_meta_bytes += static_cast<double>(result->meta_size);
+        }
+        samples.push_back(std::move(sample));
+    }
+
+    size_t index_reserve_entries = 0;
+    std::array<size_t, ShardedKeyIndex::kShards> index_reserved_buckets{};
+    Clock::duration index_reserve_time{};
+    if (!sample_has_io_errors && sampled_entries > 0) {
+        // Reuse the lengths of the sampled payloads. The remaining lengths
+        // are capacity hints; readers still stat each file before reading it.
+        std::optional<double> total_meta_bytes = sampled_meta_bytes;
+        for (size_t i = sample_count; i < meta_ids.size(); ++i) {
+            if (cancelled.load(std::memory_order_acquire)) {
+                return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+            const auto size =
+                fs_adapter_->GetFileSize(BucketMetaPath(meta_ids[i]));
+            if (!size) {
+                total_meta_bytes.reset();
+                break;
+            }
+            *total_meta_bytes += static_cast<double>(*size);
+        }
+        const double estimated_entries =
+            total_meta_bytes && sampled_meta_bytes > 0
+                ? sampled_entries * (*total_meta_bytes / sampled_meta_bytes)
+                : sampled_entries / sample_count * meta_ids.size();
+        const double estimate =
+            std::ceil(estimated_entries * kRecoveryIndexReserveHeadroom);
+        const size_t limit =
+            std::min(kMaxRecoveryIndexReserve, index.front().max_size());
+        const size_t target =
+            static_cast<size_t>(std::min(estimate, static_cast<double>(limit)));
+        const auto reserve_started = Clock::now();
+        try {
+            for (size_t i = 0; i < index.size(); ++i) {
+                const size_t count =
+                    target / index.size() + (i < target % index.size());
+                if (count == 0) continue;
+                index[i].reserve(count);
+                index_reserved_buckets[i] = index[i].bucket_count();
+                index_reserve_entries += count;
+            }
+        } catch (const std::bad_alloc&) {
+            LOG(WARNING) << "DFS recovery index reserve failed, target="
+                         << target;
+        }
+        index_reserve_time = Clock::now() - reserve_started;
+    }
+
+    for (size_t i = 0; i < meta_ids.size(); ++i) {
+        const int64_t bucket_id = meta_ids[i];
+        auto completed =
+            i < sample_count ? std::move(samples[i]) : take_result();
+        if (cancelled.load(std::memory_order_acquire)) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (i + worker_count < meta_ids.size()) enqueue(i + worker_count);
+        auto& result = completed.rebuilt;
+        if (!result) {
+            const auto& failure = result.error();
+            if (!failure.operation) return tl::make_unexpected(failure.error);
+            isolate(bucket_id, failure.operation, failure.error);
+            if (!start_fallback()) {
+                return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+            continue;
+        }
+
+        const bool data_stat_failed = result->data_stat_error != ErrorCode::OK;
+        if (data_stat_failed) {
+            isolate(bucket_id, "data_stat", result->data_stat_error);
+        }
+        max_generation = std::max(max_generation, result->next_generation);
+        if (result->discard_files) discarded_ids.insert(bucket_id);
+        auto& bucket = result->bucket;
+        if (!bucket) continue;
+        bucket->last_access_ns = CurrentTimeNs();
+
+        const auto dedup_started = Clock::now();
+        bool retained = false;
+        if (!result->discard_files && !data_stat_failed) {
+            recovered_used_bytes +=
+                bucket->append_offset.load(std::memory_order_relaxed);
+            retained = recovered_buckets.try_emplace(bucket_id, bucket).second;
+        }
+        if (!retained && !start_fallback()) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (!fallback && result->committed_by_shard) {
+            merge_bucket_parallel(bucket_id, result->committed_by_shard);
+        } else {
+            merge_bucket_serial(*bucket);
+        }
+        dedup_time += Clock::now() - dedup_started;
+    }
+    merge_workers.clear();
+    if (cancelled.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    // The coordinator's merge time excludes waiting for reads and rebuilds.
+    const auto bucket_merge_time = Clock::now() - merge_started - read_wait;
+
+    if (!io_failures.empty()) {
+        char root_marker[sizeof(kDfsRootMarkerPayload)] = {};
+        auto read = fs_adapter_->ReadFile(fsdir_ + "/" + kDfsRootMarkerFileName,
+                                          root_marker, sizeof(root_marker));
+        const bool root_readable =
+            read && *read == sizeof(kDfsRootMarkerPayload) - 1 &&
+            std::memcmp(root_marker, kDfsRootMarkerPayload, *read) == 0;
+        const bool root_unchanged = same_root();
+        const bool widespread_failure =
+            io_failures.size() >= 2 &&
+            io_failures.size() >= meta_ids.size() - io_failures.size();
+        if (!root_readable || !root_unchanged || widespread_failure) {
+            LOG(WARNING) << "DFS bucket recovery will retry the directory, "
+                         << "fsdir=" << fsdir_
+                         << ", failed_buckets=" << io_failures.size()
+                         << ", scanned_buckets=" << meta_ids.size()
+                         << ", same_root=" << root_unchanged
+                         << ", root_readable=" << root_readable;
+            return tl::make_unexpected(first_read_error);
         }
     }
 
-    // A data file with no `.meta` at all is the signature of a crash while the
-    // bucket was still active: its metadata only lived in memory, so nothing
-    // can ever address the data again. Reclaim it. Buckets rejected above were
-    // already deleted, so they are skipped here to avoid a duplicate log line.
+    // Drop losing entries and produce the descriptors used by Master.
+    const auto index_started = Clock::now();
+    std::unordered_set<int64_t> persist_before_cleanup;
+    recovered_replicas_.reserve(fallback ? fallback->size() : indexed_keys);
+    if (!fallback && worker_count > 1 && recovered_buckets.size() > 1) {
+        if (auto built =
+                BuildRecoveredReplicas(recovered_buckets, workers, cancelled);
+            !built) {
+            return built;
+        }
+    } else {
+        for (auto& [bucket_id, bucket] : recovered_buckets) {
+            if (cancelled.load(std::memory_order_acquire)) {
+                return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+            for (auto& [key, entry] : bucket->entries) {
+                if (entry.state.load(std::memory_order_relaxed) !=
+                    static_cast<int32_t>(BucketEntryState::COMMITTED)) {
+                    continue;
+                }
+                if (fallback) {
+                    const auto winner = fallback->find(key);
+                    if (winner == fallback->end() ||
+                        winner->second.bucket_id != bucket_id ||
+                        winner->second.entry_offset != entry.entry_offset) {
+                        if (winner != fallback->end() &&
+                            (discarded_ids.contains(winner->second.bucket_id) ||
+                             io_failures.contains(winner->second.bucket_id))) {
+                            persist_before_cleanup.insert(bucket_id);
+                        }
+                        DiscardRecoveredDuplicate(*bucket, key, entry);
+                        continue;
+                    }
+                    shard_for(key).insert_or_assign(std::string_view(key),
+                                                    bucket_id);
+                } else if (!entry.recovery_winner) {
+                    DiscardRecoveredDuplicate(*bucket, key, entry);
+                    continue;
+                }
+                if (auto replica =
+                        MakeRecoveredReplica(key, bucket_id, entry)) {
+                    recovered_replicas_.push_back(std::move(*replica));
+                }
+            }
+        }
+    }
+    const auto read_merge_finished = Clock::now();
+    const auto index_build_time = read_merge_finished - index_started;
+
+    // Invalidate older versions *before* removing the only snapshot that
+    // proves a newer, unavailable version exists. Never publish an index
+    // after an inconclusive cleanup or directory sync.
+    if (!same_root()) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    const auto can_persist = [&] {
+        return !cancelled.load(std::memory_order_acquire) && same_root();
+    };
+    const auto cleanup_failed = [this](ErrorCode error) {
+        recovery_cleanup_unsafe_.store(true, std::memory_order_release);
+        return tl::make_unexpected(error);
+    };
+    for (const int64_t id : persist_before_cleanup) {
+        auto& bucket = *recovered_buckets.at(id);
+        const auto snapshot = SnapshotLocked(bucket);
+        if (auto persisted = PersistMetadata(snapshot, can_persist); !persisted)
+            return cleanup_failed(persisted.error());
+        ReleasePersistedRecoveryDiscards(bucket, snapshot);
+        bucket.meta_dirty = false;
+    }
+    discarded_ids.insert(io_failures.begin(), io_failures.end());
+    std::unordered_set<int64_t> residual;
+    for (const auto id : discarded_ids) {
+        if (!can_persist())
+            return cleanup_failed(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        bool invalidated = false;
+        const auto removed = DeleteBucketFiles(id, &cancelled, &invalidated);
+        if (!invalidated) {
+            LOG(ERROR) << "DFS recovery cannot invalidate bucket " << id
+                       << "; keeping DFS offline until cleanup is safe";
+            return cleanup_failed(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (!removed) residual.insert(id);
+    }
+    if (!discarded_ids.empty()) {
+        if (!can_persist())
+            return cleanup_failed(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        if (auto synced = fs_adapter_->SyncDirectory(fsdir_, true); !synced)
+            return cleanup_failed(synced.error());
+        MasterMetricManager::instance().add_dfs_bucket_recovery_isolated(
+            discarded_ids.size());
+        std::lock_guard lock(pool_mutex_);
+        recovery_isolated_bucket_ids_ = discarded_ids;
+        pending_cleanup_ids_ = residual;
+        pending_cleanup_count_.store(residual.size(), std::memory_order_release);
+        UpdateBucketPoolMetricsLocked();
+    }
+    for (auto id : residual) QueueRecoveryCleanup(id);
     for (const int64_t data_id : data_ids) {
-        if (buckets_.count(data_id) > 0) continue;
+        if (cancelled.load(std::memory_order_acquire)) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (recovered_buckets.contains(data_id)) continue;
         if (discarded_ids.count(data_id) > 0) continue;
         LOG(WARNING) << "Removing orphaned DFS bucket data file for bucket_id="
                      << data_id << " (no metadata, lost on an unclean restart)";
-        DeleteBucketFiles(data_id);
+        if (!DeleteBucketFiles(data_id, &cancelled)) QueueRecoveryCleanup(data_id);
+    }
+
+    // Pin each winning entry before exposing the recovered buckets. It stays
+    // committed on disk until every older copy's tombstone is durable.
+    {
+        std::unique_lock lock(pending_recovery_duplicates_mutex_);
+        size_t protected_winners = 0;
+        for (auto& [key, pending] : pending_recovery_duplicates_) {
+            const auto& shard = shard_for(key);
+            const auto winner = shard.find(key);
+            if (winner == shard.end()) continue;
+            pending.winner = recovered_buckets.at(winner->second);
+            pending.winner->entries.at(key).recovery_discard.store(
+                RecoveryDiscardState::kProtectedWinner,
+                std::memory_order_relaxed);
+            ++pending.winner->pending_recovery_discards;
+            ++protected_winners;
+        }
+        pending_recovery_discards_.fetch_add(protected_winners,
+                                             std::memory_order_release);
     }
 
     next_bucket_id_ = std::max(next_bucket_id_, max_seen_id + 1);
@@ -3995,27 +5400,89 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         std::max(cur_gen, std::max<uint64_t>(1, max_generation)),
         std::memory_order_relaxed);
 
-    // Every recovered bucket is sealed, so none of them is resumed: the next
-    // allocation opens a fresh bucket. This is what keeps a sealed bucket's
-    // `.meta` final, written once when the bucket stopped growing. The cost is
-    // the unused tail of the bucket that was active before the restart.
+    // Recovered buckets stay sealed. The next allocation opens a fresh bucket.
     active_bucket_id_.store(-1, std::memory_order_relaxed);
 
     // Seed the LRU newest-first so recovered buckets have a defined order.
     std::vector<int64_t> ordered;
-    ordered.reserve(buckets_.size());
-    for (const auto& [bucket_id, bucket] : buckets_) {
+    ordered.reserve(recovered_buckets.size());
+    for (const auto& [bucket_id, bucket] : recovered_buckets) {
         (void)bucket;
         ordered.push_back(bucket_id);
     }
     std::sort(ordered.begin(), ordered.end());
-    for (const int64_t bucket_id : ordered) {
-        lru_list_.push_front(bucket_id);
-        lru_index_[bucket_id] = lru_list_.begin();
-        TrackLowUtilizationLocked(*buckets_.at(bucket_id));
+    {
+        std::lock_guard lru_lock(lru_mutex_);
+        for (const int64_t bucket_id : ordered) {
+            lru_list_.push_front(bucket_id);
+            lru_index_[bucket_id] = lru_list_.begin();
+            TrackLowUtilizationLocked(*recovered_buckets.at(bucket_id));
+        }
     }
 
-    PublishBucketIdSnapshotLocked();
+    const auto read_parse_time = meta_ids.empty()
+                                     ? Clock::duration::zero()
+                                     : last_read_finished - first_read_started;
+    const auto duration_ms = [](Clock::duration duration) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(duration)
+            .count();
+    };
+    bool index_grew_after_reserve = false;
+    if (!fallback) {
+        for (size_t i = 0; i < index.size(); ++i) {
+            if (index_reserved_buckets[i] != 0 &&
+                index[i].bucket_count() > index_reserved_buckets[i]) {
+                index_grew_after_reserve = true;
+                break;
+            }
+        }
+    }
+    const size_t restored_buckets = recovered_buckets.size();
+    Clock::time_point merged_at;
+    {
+        std::lock_guard pool_lock(pool_mutex_);
+        std::unique_lock buckets_lock(buckets_mutex_);
+        buckets_.swap(recovered_buckets);
+        key_index_.SwapOut(index);
+        total_used_bytes_.store(recovered_used_bytes,
+                                std::memory_order_release);
+        SyncBucketCountLocked();
+        tracking_recovered_replica_states_.store(!recovered_replicas_.empty(),
+                                                 std::memory_order_release);
+        if (!fallback && !recovered_replicas_.empty()) {
+            recovered_replicas_state_version_ =
+                recovered_replica_state_version_.load(
+                    std::memory_order_relaxed);
+        }
+        PublishBucketIdSnapshotLocked();
+        merged_at = Clock::now();
+        recovery_merged_at_ = merged_at;
+    }
+    LOG(INFO) << "DFS bucket recovery merged, fsdir=" << fsdir_
+              << ", workers=" << worker_count
+              << ", merge_workers=" << merge_worker_count
+              << ", buckets=" << restored_buckets
+              << ", replicas=" << recovered_replicas_.size()
+              << ", discarded_buckets=" << discarded_ids.size()
+              << ", read_parse_ms=" << duration_ms(read_parse_time)
+              << ", merge_parse_ms="
+              << duration_ms(bucket_merge_time + index_build_time)
+              << ", read_merge_ms="
+              << duration_ms(read_merge_finished - read_merge_started)
+              << ", elapsed_ms=" << duration_ms(merged_at - started)
+              << ", bucket_rebuild_worker_ms="
+              << duration_ms(bucket_rebuild_worker_time)
+              << ", dedup_ms=" << duration_ms(dedup_time)
+              << ", index_build_ms=" << duration_ms(index_build_time)
+              << ", index_reserve_entries=" << index_reserve_entries
+              << ", index_reserve_ms=" << duration_ms(index_reserve_time)
+              << ", index_grew_after_reserve=" << index_grew_after_reserve
+              << ", winner_table_fallback=" << fallback.has_value();
+    if (fallback) {
+        const auto release_started = Clock::now();
+        fallback.reset();
+        winner_table_release_time = Clock::now() - release_started;
+    }
     return {};
 }
 
