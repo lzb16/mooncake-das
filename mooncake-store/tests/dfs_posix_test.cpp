@@ -30,6 +30,7 @@
 #include "storage/distributed/dfs_read_probe.h"
 #include "storage/distributed/dfs_write_probe.h"
 #include "storage/distributed/shard_allocator.h"
+#include "l4/storage/dfs_backend_l4_extension.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #include "storage_backend.h"

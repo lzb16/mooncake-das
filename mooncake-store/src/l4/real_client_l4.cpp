@@ -832,38 +832,11 @@ RealClientL4Extension::AllocatePrefetchArenaRegion(size_t size,
 
 std::vector<int> RealClient::batch_get_session_prefetch(
     const std::vector<std::string> &keys) {
-    // Session prefetch is a bucket-mode feature: only the bucket session
-    // kernel consumes the prefetch cache, so other allocator types reject
-    // the request up front instead of reading whole objects for nothing.
-    {
-        // Scope the lock: the kernel takes the same shared_mutex again.
-        std::shared_lock<std::shared_mutex> dfs_read_lock(
-            l4_ext_->DfsReadLifecycleMutex());
-        if (!IsBucketDfsMode()) {
-            return std::vector<int>(keys.size(),
-                                    toInt(ErrorCode::NOT_SUPPORTED));
-        }
-    }
     return l4_ext_->PrefetchSessionKeys<false>(keys, nullptr);
 }
 
 std::vector<std::vector<int>> RealClient::batch_get_session_prefetch_batch(
     const std::vector<std::vector<std::string>> &requests) {
-    // Same bucket-only contract as batch_get_session_prefetch().
-    {
-        // Scope the lock: the kernel takes the same shared_mutex again.
-        std::shared_lock<std::shared_mutex> dfs_read_lock(
-            l4_ext_->DfsReadLifecycleMutex());
-        if (!IsBucketDfsMode()) {
-            std::vector<std::vector<int>> results;
-            results.reserve(requests.size());
-            for (const auto &request : requests) {
-                results.emplace_back(request.size(),
-                                     toInt(ErrorCode::NOT_SUPPORTED));
-            }
-            return results;
-        }
-    }
     return l4_ext_->BatchGetSessionPrefetchBatchInternal(requests);
 }
 
@@ -941,6 +914,20 @@ std::vector<int> RealClientL4Extension::PrefetchSessionKeys(
             if (!replica.is_dfs_replica()) {
                 // The ordinary session range-get path handles memory replicas.
                 results[i] = 0;
+                continue;
+            }
+            // Session prefetch has a DFS implementation for the bucket
+            // allocator only (the shard session read path never consumes this
+            // cache). Decide per key after the session checks above so memory
+            // hits, missing sessions and expired leases keep their own codes.
+            if (!client_->client_->GetDfsStorageBackend()) {
+                results[i] = static_cast<int>(
+                    toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+                continue;
+            }
+            if (!client_->IsBucketDfsMode()) {
+                results[i] =
+                    static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED));
                 continue;
             }
             results[i] = 0;
@@ -1267,8 +1254,20 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
             // critical section as the publish so stale content never lands.
             auto session_it = client_->get_sessions_.find(entry->key);
             if (session_it != client_->get_sessions_.end() &&
-                CompatibleSessionCacheRefresh(session_it->second,
-                                              entry->query_result)) {
+                !CompatibleSessionCacheRefresh(session_it->second,
+                                               entry->query_result)) {
+                // The session was refreshed to another replica while this
+                // read was running: keep the final re-check's classification
+                // (INVALID_REPLICA, not INVALID_PARAMS) and make sure no old
+                // bytes stay in the key-indexed cache.
+                DetachPrefetchedSessionBuffer(
+                    get_session_prefetch_cache_, entry->key,
+                    detached_prefetch_buffers);
+                results[entry->original_idx] = static_cast<int>(
+                    toInt(ErrorCode::INVALID_REPLICA));
+                return;
+            }
+            if (session_it != client_->get_sessions_.end()) {
                 auto cache_it = get_session_prefetch_cache_.find(entry->key);
                 if (cache_it != get_session_prefetch_cache_.end()) {
                     // Move the old handle out before replacing it so a
