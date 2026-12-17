@@ -226,6 +226,16 @@ using l4::DfsH2dStreamPool;
 using l4::FilterQueryResult;
 using l4::NextDfsReadTraceId;
 using l4::RealClientL4Extension;
+
+namespace {
+// Backing slot for the test-only session prefetch stage seam. The hook runs
+// once before the lifecycle lock (after_snapshot=false) and once after the
+// mode snapshot (after_snapshot=true).
+std::function<void(bool)> &SessionPrefetchStageHookForTestingSlot() {
+    static std::function<void(bool)> hook;
+    return hook;
+}
+}  // namespace
 using l4::SameGetSessionSnapshot;
 
 class RealClientL4Extension::DfsAsyncScatterContext {
@@ -860,17 +870,39 @@ RealClientL4Extension::BatchGetSessionPrefetchBatchInternal(
     return results;
 }
 
+void RealClientL4Extension::SetSessionPrefetchStageHookForTesting(
+    std::function<void(bool after_snapshot)> hook) {
+    SessionPrefetchStageHookForTestingSlot() = std::move(hook);
+}
+
 template <bool Grouped>
 std::vector<int> RealClientL4Extension::PrefetchSessionKeys(
     const std::vector<std::string> &keys,
     const std::vector<size_t> *request_ids) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!client_->client_) {
-        LOG(ERROR) << "Client is not initialized";
-        return results;
-    }
     if (keys.empty()) return {};
+    if (auto &hook = SessionPrefetchStageHookForTestingSlot()) hook(false);
+
+    // Teardown holds the exclusive lifecycle lock while it resets the
+    // underlying client and never clears the session table. Check the client
+    // and snapshot the mode under that lock (before the session lock, matching
+    // the teardown lock order): nothing below dereferences the client, and a
+    // teardown that completes before this point is observed as "not
+    // initialized" instead of racing with the reset.
+    bool dfs_backend_ready = false;
+    bool bucket_dfs_mode = false;
+    {
+        std::shared_lock<std::shared_mutex> dfs_read_lock(
+            dfs_read_lifecycle_mutex_);
+        if (!client_->client_) {
+            LOG(ERROR) << "Client is not initialized";
+            return results;
+        }
+        dfs_backend_ready = client_->client_->GetDfsStorageBackend() != nullptr;
+        bucket_dfs_mode = client_->IsBucketDfsMode();
+    }
+    if (auto &hook = SessionPrefetchStageHookForTestingSlot()) hook(true);
 
     auto now = std::chrono::steady_clock::now();
     std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
@@ -919,13 +951,14 @@ std::vector<int> RealClientL4Extension::PrefetchSessionKeys(
             // Session prefetch has a DFS implementation for the bucket
             // allocator only (the shard session read path never consumes this
             // cache). Decide per key after the session checks above so memory
-            // hits, missing sessions and expired leases keep their own codes.
-            if (!client_->client_->GetDfsStorageBackend()) {
+            // hits, missing sessions and expired leases keep their own codes;
+            // only the lifecycle-locked snapshots are read here.
+            if (!dfs_backend_ready) {
                 results[i] = static_cast<int>(
                     toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
                 continue;
             }
-            if (!client_->IsBucketDfsMode()) {
+            if (!bucket_dfs_mode) {
                 results[i] =
                     static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED));
                 continue;
@@ -950,8 +983,6 @@ std::vector<int> RealClientL4Extension::PrefetchSessionKeys(
         // This call blocks only its caller. SGLang submits it from a bounded
         // background prefetch worker, while scheduler admission waits for the
         // prefetch to reach READY on every rank before consuming the session.
-        const uint64_t trace_id =
-            dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
         if constexpr (Grouped) {
             std::shared_lock lock(dfs_read_lifecycle_mutex_);
             if (client_->closed_.load(std::memory_order_acquire) ||
@@ -961,6 +992,12 @@ std::vector<int> RealClientL4Extension::PrefetchSessionKeys(
                         toInt(ErrorCode::TRANSFER_FAIL);
                 }
             } else {
+                // The non-grouped path mints its own id in
+                // ProcessSessionDiskDfsReads; mint only when it is used so a
+                // prefetch does not burn two ids from the global sequence.
+                const uint64_t trace_id =
+                    dfs_read_trace_enabled() ? NextDfsReadTraceId()
+                                             : uint64_t{0};
                 execute_session_dfs_range_reads_batch<true>(
                     dfs_entries, results, trace_id, true, 1, 1, 0, 0,
                     request_ids, &duplicate_of);
@@ -2129,7 +2166,7 @@ void RealClientL4Extension::CollectOrphanedSessionPrefetchBuffers(
 
 void RealClientL4Extension::BucketDfsReadHandler(
     const std::vector<SessionRangeReadRequest>& requests,
-    std::vector<int>& results) {
+    std::vector<int>& results, uint64_t trace_id) {
     if (requests.empty()) return;
 
     // The caller's vector may reference session state that this read can
@@ -2144,8 +2181,6 @@ void RealClientL4Extension::BucketDfsReadHandler(
     // read lifecycle lock and has already rejected closed or shutting-down
     // clients, so the chunk loop below may touch client state directly.
 
-    const uint64_t trace_id =
-        dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
     const size_t chunk_limit_bytes = dfs_read_chunk_size_;
 
     size_t request_planned_bytes = 0;
@@ -2194,6 +2229,7 @@ void RealClientL4Extension::ProcessSessionDiskDfsReads(
         }
         return;
     }
+    // Prefetch mints its own id: the non-grouped path has no summary line.
     const uint64_t trace_id =
         dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
     // The caller holds the session state for these entries; the kernel takes

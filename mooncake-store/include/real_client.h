@@ -435,7 +435,7 @@ class RealClient : public PyClient {
 
     void execute_session_dfs_range_reads(
         std::vector<SessionRangeReadRequest> &requests,
-        std::vector<int> &results);
+        std::vector<int> &results, uint64_t trace_id);
 
     struct DfsSessionStagingArena {
         std::shared_ptr<BufferHandle> staging_buffer;

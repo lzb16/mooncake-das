@@ -8320,7 +8320,8 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         classify_session_range_read_requests(std::move(requests), results);
     execute_session_memory_range_reads(plan.memory_requests, results);
     context.memory_done = std::chrono::steady_clock::now();
-    execute_session_dfs_range_reads(plan.dfs_requests, results);
+    execute_session_dfs_range_reads(plan.dfs_requests, results,
+                                  context.trace_id);
     execute_session_local_disk_range_reads(plan.local_disk_requests, results);
     execute_session_disk_range_reads(plan.disk_requests, results);
     record_session_range_accesses(keys, all_buffers, all_sizes, all_src_offsets,
@@ -8388,7 +8389,8 @@ l4::RealClientL4Extension& RealClient::GetL4Extension() {
 }
 
 void RealClient::execute_session_dfs_range_reads(
-    std::vector<SessionRangeReadRequest> &requests, std::vector<int> &results) {
+    std::vector<SessionRangeReadRequest> &requests, std::vector<int> &results,
+    uint64_t trace_id) {
     if (requests.empty()) return;
 
     // Both modes touch client_, the staging arena and the DFS backend under
@@ -8405,7 +8407,9 @@ void RealClient::execute_session_dfs_range_reads(
         return;
     }
     if (IsBucketDfsMode()) {
-        l4_ext_->BucketDfsReadHandler(requests, results);
+        // The caller's trace id continues into the chunk logs so the summary
+        // line and its chunk lines can be correlated, as before decoupling.
+        l4_ext_->BucketDfsReadHandler(requests, results, trace_id);
         return;
     }
     execute_shard_dfs_range_reads(requests, results);

@@ -13,6 +13,8 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <condition_variable>
+#include <mutex>
 #include <fcntl.h>
 #include <algorithm>
 #include <limits>
@@ -915,6 +917,78 @@ class RealClientDfsPrefetchTest : public RealClientTest {
         EXPECT_EQ(py_client_->file_storage_->UnifiedBufferReport()
                       .totalFreeSpace,
                   capacity);
+    }
+
+    // Holds a session prefetch either before the read lifecycle lock
+    // (after_snapshot=false: the former unprotected client check) or after
+    // its lifecycle-locked mode snapshot (after_snapshot=true), runs a full
+    // teardown, then lets the prefetch continue. It must report an error for
+    // every key instead of touching the reset client: "not initialized"
+    // (INVALID_PARAMS) when the teardown finished before the lock, or the
+    // shutdown error (TRANSFER_FAIL) when the snapshot was already taken.
+    void CheckPrefetchSurvivesConcurrentTeardown(bool grouped,
+                                                 bool after_snapshot) {
+        DfsPrefetchTestEnv dfs_env;
+        ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                    "24576");
+        const std::vector<std::string> keys{"prefetch_teardown_race"};
+        ASSERT_NO_FATAL_FAILURE(
+            StartDfsClientWithObjects("localhost:17841", keys));
+        ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+        if (IsSkipped()) return;
+        ASSERT_EQ(py_client_->batch_get_session_start(keys),
+                  std::vector<int>{0});
+        SetSessionDeadline(keys[0],
+                           std::chrono::steady_clock::time_point::max());
+
+        std::promise<void> reached_lock_point;
+        std::mutex release_mutex;
+        std::condition_variable release_cv;
+        bool released = false;
+        l4::RealClientL4Extension::SetSessionPrefetchStageHookForTesting(
+            [&](bool stage_after_snapshot) {
+                if (stage_after_snapshot != after_snapshot) return;
+                reached_lock_point.set_value();
+                std::unique_lock<std::mutex> lock(release_mutex);
+                release_cv.wait(lock, [&] { return released; });
+            });
+        struct HookGuard {
+            ~HookGuard() {
+                l4::RealClientL4Extension::
+                    SetSessionPrefetchStageHookForTesting(nullptr);
+            }
+        } hook_guard;
+
+        std::vector<int> single_result;
+        std::vector<std::vector<int>> grouped_result;
+        std::thread prefetch([&] {
+            if (grouped) {
+                grouped_result =
+                    py_client_->batch_get_session_prefetch_batch({keys});
+            } else {
+                single_result = py_client_->batch_get_session_prefetch(keys);
+            }
+        });
+        reached_lock_point.get_future().wait();
+        // The teardown takes the exclusive lifecycle lock, clears the prefetch
+        // cache under the session lock and resets the underlying client while
+        // the prefetch waits above; the session table itself stays populated.
+        EXPECT_EQ(py_client_->tearDownAll(), 0);
+        {
+            std::lock_guard<std::mutex> lock(release_mutex);
+            released = true;
+        }
+        release_cv.notify_all();
+        prefetch.join();
+        const auto expected = static_cast<int>(toInt(
+            after_snapshot ? ErrorCode::TRANSFER_FAIL
+                           : ErrorCode::INVALID_PARAMS));
+        if (grouped) {
+            ASSERT_EQ(grouped_result.size(), 1u);
+            EXPECT_EQ(grouped_result[0], std::vector<int>{expected});
+        } else {
+            EXPECT_EQ(single_result, std::vector<int>{expected});
+        }
     }
 
     std::optional<ScopedEnvVar> dfs_root_;
@@ -2137,6 +2211,31 @@ TEST_F(RealClientLeasePrefetchTest,
         EXPECT_TRUE(py_client_->GetL4Extension().prefetch_cache().empty());
         ExpectArenaReleased();
     }
+}
+
+TEST_F(RealClientDfsPrefetchTest, PrefetchSurvivesConcurrentTeardown) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckPrefetchSurvivesConcurrentTeardown(false, true));
+}
+
+TEST_F(RealClientDfsPrefetchTest,
+       PrefetchBatchSurvivesConcurrentTeardown) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckPrefetchSurvivesConcurrentTeardown(true, true));
+}
+
+// The client check now runs under the lifecycle lock: a teardown that
+// completes while the prefetch waits before the lock is observed as "not
+// initialized" instead of racing with the client reset.
+TEST_F(RealClientDfsPrefetchTest, PrefetchAfterTeardownReportsNotInitialized) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckPrefetchSurvivesConcurrentTeardown(false, false));
+}
+
+TEST_F(RealClientDfsPrefetchTest,
+       PrefetchBatchAfterTeardownReportsNotInitialized) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckPrefetchSurvivesConcurrentTeardown(true, false));
 }
 
 TEST_F(RealClientDfsPrefetchTest, TearDownWithLivePrefetchedBuffers) {

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -91,9 +92,11 @@ class RealClientL4Extension {
     // ---- Bucket DFS read entry (single Guard target) ----
     // The caller must hold DfsReadLifecycleMutex() (shared) and has already
     // rejected a closed or shutting-down client; the handler does not lock.
+    // trace_id is minted by the range-read entry and shared by its summary
+    // line and the chunk logs emitted here.
     void BucketDfsReadHandler(
         const std::vector<SessionRangeReadRequest>& requests,
-        std::vector<int>& results);
+        std::vector<int>& results, uint64_t trace_id);
 
     // ---- RealClient public API forwarding ----
     void SetDfsReadChunkSize(size_t chunk_size);
@@ -116,6 +119,14 @@ class RealClientL4Extension {
     bool PrefetchedSessionBufferCompatible(
         const std::string& key, const QueryResult& current_session,
         const QueryResult& refreshed_session);
+
+    // Test-only seam: invoked by session prefetch once before the read
+    // lifecycle lock (after_snapshot=false) and once after its lifecycle-
+    // locked mode snapshot (after_snapshot=true), both before the session
+    // lock, so a test can hold a prefetch at either point while a teardown
+    // runs concurrently.
+    static void SetSessionPrefetchStageHookForTesting(
+        std::function<void(bool after_snapshot)> hook);
 
    private:
     class DfsAsyncScatterContext;
