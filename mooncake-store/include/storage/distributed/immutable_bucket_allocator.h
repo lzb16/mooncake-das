@@ -357,7 +357,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::optional<uint64_t>* state_version = nullptr);
     std::optional<std::chrono::steady_clock::time_point> RecoveryMergedAt()
         const;
-    // A frozen bucket must wait for its eviction decision before registration.
     enum class RecoveredReplicaState { kMissing, kFrozen, kCommitted };
     RecoveredReplicaState GetRecoveredReplicaState(
         const RecoveredReplica& replica);

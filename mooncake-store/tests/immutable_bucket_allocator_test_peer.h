@@ -95,6 +95,27 @@ class ImmutableBucketAllocatorTestPeer {
         allocator.fs_adapter_ = std::move(adapter);
     }
 
+    static void SetRecoveryFlushRetryAt(
+        ImmutableBucketAllocator& allocator, int64_t id,
+        std::chrono::steady_clock::time_point retry_at) {
+        ImmutableBucketAllocator::BucketPtr bucket;
+        {
+            std::shared_lock<std::shared_mutex> buckets_lock(
+                allocator.buckets_mutex_);
+            const auto it = allocator.buckets_.find(id);
+            if (it == allocator.buckets_.end()) return;
+            bucket = it->second;
+        }
+        std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+        bucket->recovery_flush_retry_at = retry_at;
+    }
+
+    static void SetMetadataFlushWorker(
+        ImmutableBucketAllocator& allocator,
+        std::weak_ptr<BackgroundWorker> worker) {
+        allocator.metadata_flush_worker_ = std::move(worker);
+    }
+
     static auto RetryState(ImmutableBucketAllocator& allocator, int64_t id) {
         ImmutableBucketAllocator::BucketPtr bucket;
         {

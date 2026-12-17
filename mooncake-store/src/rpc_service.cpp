@@ -1407,8 +1407,12 @@ long WrappedMasterService::RemoveAll(bool force, const std::string& tenant_id) {
         LOG_EVERY_N(WARNING, 100)
             << "Legacy RemoveAll rejected, tenant_id=" << tenant_id
             << ", error=" << result.error();
+        // The legacy RPC has only a scalar result. Return the negative error
+        // code so clients can distinguish rejection from a successful no-op;
+        // MasterClient decodes negative legacy results for old masters too.
+        return static_cast<long>(static_cast<int32_t>(result.error()));
     }
-    return result.value_or(0L);
+    return *result;
 }
 
 tl::expected<long, ErrorCode> WrappedMasterService::RemoveAllV2(

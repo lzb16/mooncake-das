@@ -4788,7 +4788,8 @@ auto MasterService::BatchReplicaClear(
     const TenantId& normalized_tenant =
         ResolveRequestTenantId(requested_tenant);
 
-    if (normalized_tenant.IsDefault() && DfsBucketMetadataRecoveryPending()) {
+    if (normalized_tenant.IsDefault() &&
+        (DfsBucketMetadataRecoveryPending() || DfsRecoveryCleanupUnsafe())) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     for (const auto& key : object_keys) {
@@ -6537,7 +6538,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
             if (object_id.tenant_id.IsDefault() &&
                 (DfsBucketMetadataRecoveryPending() ||
-                 DfsRecoveryDiscardPending(key))) {
+                 DfsRecoveryCleanupUnsafe() || DfsRecoveryDiscardPending(key))) {
                 return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
             }
             if (auto admitted = accessor.Grow(0); !admitted) {
@@ -7967,7 +7968,7 @@ auto MasterService::RemoveObject(const std::string& key,
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
     if (object_id.tenant_id.IsDefault() &&
-        (DfsBucketMetadataRecoveryPending() ||
+        (DfsBucketMetadataRecoveryPending() || DfsRecoveryCleanupUnsafe() ||
          DfsRecoveryDiscardPending(key))) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
@@ -8131,7 +8132,7 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
         return std::regex_search(key, pattern);
     };
     if (resolved_tenant.IsDefault() &&
-        (DfsBucketMetadataRecoveryPending() ||
+        (DfsBucketMetadataRecoveryPending() || DfsRecoveryCleanupUnsafe() ||
          (bucket_allocator_ &&
           bucket_allocator_->HasMatchingRecoveryDiscard(matches)))) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -8156,7 +8157,8 @@ tl::expected<long, ErrorCode> MasterService::RemoveAllWithStatus(bool force) {
     long removed_count = 0;
     int64_t total_freed_size = 0;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    if (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending()) {
+    if (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending() ||
+        DfsRecoveryCleanupUnsafe()) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     auto now = std::chrono::system_clock::now();
@@ -8221,7 +8223,8 @@ tl::expected<long, ErrorCode> MasterService::RemoveAllWithStatus(
     auto now = std::chrono::system_clock::now();
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     if (normalized_tenant.IsDefault() &&
-        (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending())) {
+        (DfsBucketMetadataRecoveryPending() || DfsRecoveryDiscardsPending() ||
+         DfsRecoveryCleanupUnsafe())) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     // This overload knows its tenant up front, so the epoch can be read before
@@ -8258,7 +8261,8 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
 
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
 
-    if (normalized_tenant.IsDefault() && DfsBucketMetadataRecoveryPending()) {
+    if (normalized_tenant.IsDefault() &&
+        (DfsRecoveryCleanupUnsafe() || DfsBucketMetadataRecoveryPending())) {
         results.assign(keys.size(),
                        tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
         return results;

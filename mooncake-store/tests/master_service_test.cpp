@@ -7758,6 +7758,61 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
         EXPECT_EQ(unavailable_batch.front().error(),
                   ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
+        ReplicateConfig memory_only;
+        memory_only.replica_num = 1;
+        auto memory_put = service.PutStart(
+            context.client_id, "cleanup_unknown_memory_key",
+            TenantId::Default(), 4096, memory_only);
+        ASSERT_TRUE(memory_put) << toString(memory_put.error());
+        ASSERT_EQ(memory_put->size(), 1u);
+        EXPECT_TRUE(memory_put->front().is_memory_replica());
+        ASSERT_TRUE(service.PutEnd(context.client_id,
+                                   "cleanup_unknown_memory_key",
+                                   TenantId::Default(), ReplicaType::MEMORY));
+
+        auto& retry_allocator =
+            MasterServiceTestPeer::BucketAllocator(service);
+        auto memory_during_cleanup_failure = service.PutStart(
+            context.client_id, "cleanup_unknown_memory_key",
+            TenantId::Default(), 4096, memory_only);
+        ASSERT_TRUE(memory_during_cleanup_failure)
+            << toString(memory_during_cleanup_failure.error());
+        ASSERT_TRUE(service.PutEnd(context.client_id,
+                                   "cleanup_unknown_memory_key",
+                                   TenantId::Default(), ReplicaType::MEMORY));
+        MasterServiceTestPeer::SetRecoveryCleanupUnsafe(retry_allocator, true);
+        const auto blocked_remove = service.Remove(
+            "cleanup_unknown_memory_key", TenantId::Default(), true);
+        ASSERT_FALSE(blocked_remove);
+        EXPECT_EQ(blocked_remove.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        const auto blocked_batch = service.BatchRemove(
+            {"cleanup_unknown_memory_key"}, TenantId::Default(), true);
+        ASSERT_EQ(blocked_batch.size(), 1u);
+        ASSERT_FALSE(blocked_batch.front());
+        EXPECT_EQ(blocked_batch.front().error(),
+                  ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        const auto blocked_clear = service.BatchReplicaClear(
+            {"cleanup_unknown_memory_key"}, context.client_id, "");
+        ASSERT_FALSE(blocked_clear);
+        EXPECT_EQ(blocked_clear.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        const auto blocked_remove_all = service.RemoveAllWithStatus(true);
+        ASSERT_FALSE(blocked_remove_all);
+        EXPECT_EQ(blocked_remove_all.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        const auto blocked_tenant_remove_all = service.RemoveAllWithStatus(
+            TenantId::Default(), true);
+        ASSERT_FALSE(blocked_tenant_remove_all);
+        EXPECT_EQ(blocked_tenant_remove_all.error(),
+                  ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        auto memory_only_request = ReplicateConfig{};
+        memory_only_request.replica_num = 1;
+        auto allowed_memory_put = service.PutStart(
+            context.client_id, "new_memory_during_cleanup_failure",
+            TenantId::Default(), 4096, memory_only_request);
+        ASSERT_TRUE(allowed_memory_put) << toString(allowed_memory_put.error());
+        ASSERT_TRUE(service.PutEnd(context.client_id,
+                                   "new_memory_during_cleanup_failure",
+                                   TenantId::Default(), ReplicaType::MEMORY));
+        MasterServiceTestPeer::SetRecoveryCleanupUnsafe(retry_allocator, false);
         auto conflict_start = service.PutStart(
             context.client_id, "retry_conflict", TenantId::Default(), 4096,
             config);
@@ -7796,6 +7851,32 @@ TEST_F(MasterServiceTest, DfsAllocatorRetriesInitializationAfterRecovery) {
             service.RemoveByRegex("retry_.*", TenantId::Default(), true);
         ASSERT_FALSE(remove_by_regex);
         EXPECT_EQ(remove_by_regex.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+
+        ReplicateConfig memory_only;
+        memory_only.replica_num = 1;
+        auto memory_during_cleanup_failure = service.PutStart(
+            context.client_id, "cleanup_unknown_memory_key",
+            TenantId::Default(), 4096, memory_only);
+        ASSERT_TRUE(memory_during_cleanup_failure)
+            << toString(memory_during_cleanup_failure.error());
+        ASSERT_TRUE(service.PutEnd(context.client_id,
+                                   "cleanup_unknown_memory_key",
+                                   TenantId::Default(), ReplicaType::MEMORY));
+
+        auto& retry_allocator =
+            MasterServiceTestPeer::BucketAllocator(service);
+        MasterServiceTestPeer::SetRecoveryCleanupUnsafe(retry_allocator, true);
+        const auto blocked_remove = service.Remove(
+            "retry_existing", TenantId::Default(), true);
+        ASSERT_FALSE(blocked_remove);
+        EXPECT_EQ(blocked_remove.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        auto partial_cleanup_remove = service.RemoveByRegex(
+            "^cleanup_unknown_memory_key$", TenantId::Default(), true);
+        ASSERT_FALSE(partial_cleanup_remove);
+        EXPECT_EQ(partial_cleanup_remove.error(),
+                  ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        MasterServiceTestPeer::SetRecoveryCleanupUnsafe(retry_allocator, false);
+
         EXPECT_EQ(service.RemoveAll(true), 0);
         EXPECT_EQ(service.RemoveAll(TenantId::Default(), true), 0);
         const auto remove_all = service.RemoveAllWithStatus(true);
@@ -8347,16 +8428,27 @@ TEST_F(MasterServiceTest, DfsRecoveryDeadlineDrainsOnlyAdmittedGroup) {
                                       TenantId::Default(), 4096, config);
         ASSERT_TRUE(fresh) << toString(fresh.error());
         EXPECT_NE(FindDfsDescriptor(*fresh), nullptr);
-        auto& allocator = MasterServiceTestPeer::BucketAllocator(service);
-        EXPECT_TRUE(allocator.HasPendingRecoveryDiscard(skipped_key));
-        const auto unrelated = service.RemoveByRegex(
-            "^unrelated_to_deadline$", TenantId::Default(), true);
-        ASSERT_TRUE(unrelated);
-        EXPECT_EQ(*unrelated, 0);
-        const auto protected_match = service.RemoveByRegex(
+        auto memory_only = ReplicateConfig{};
+        memory_only.replica_num = 1;
+        auto new_memory = service.PutStart(
+            context.client_id, "cleanup_unknown_memory_key",
+            TenantId::Default(), 4096, memory_only);
+        ASSERT_TRUE(new_memory) << toString(new_memory.error());
+        ASSERT_TRUE(service.PutEnd(context.client_id,
+                                   "cleanup_unknown_memory_key",
+                                   TenantId::Default(), ReplicaType::MEMORY));
+        EXPECT_TRUE(retry_allocator.HasPendingRecoveryDiscard(skipped_key));
+        auto protected_write = service.PutStart(
+            context.client_id, skipped_key, TenantId::Default(), 4096, config);
+        ASSERT_FALSE(protected_write);
+        EXPECT_EQ(protected_write.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        MasterServiceTestPeer::SetRecoveryCleanupUnsafe(retry_allocator, true);
+        const auto unrelated_remove = service.RemoveByRegex(
             ".*", TenantId::Default(), true);
-        ASSERT_FALSE(protected_match);
-        EXPECT_EQ(protected_match.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        ASSERT_FALSE(unrelated_remove);
+        EXPECT_EQ(unrelated_remove.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        MasterServiceTestPeer::SetRecoveryCleanupUnsafe(retry_allocator, false);
+        EXPECT_TRUE(retry_allocator.HasPendingRecoveryDiscard(skipped_key));
         EXPECT_EQ(service.RemoveAll(true), 0);
         const auto remove_all = service.RemoveAllWithStatus(true);
         ASSERT_FALSE(remove_all);

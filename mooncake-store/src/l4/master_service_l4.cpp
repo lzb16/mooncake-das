@@ -1493,8 +1493,7 @@ bool MasterService::DfsBucketMetadataRecoveryPending() const {
 
 bool MasterService::DfsRecoveryDiscardPending(const std::string& key) const {
     const auto* allocator = bucket_allocator_.get();
-    return allocator && (allocator->RecoveryCleanupUnsafe() ||
-                         allocator->HasPendingRecoveryDiscard(key));
+    return allocator && allocator->HasPendingRecoveryDiscard(key);
 }
 
 namespace {
@@ -1583,6 +1582,11 @@ void MasterService::ReleaseDfsRecoveryWritesIfFinished() {
 bool MasterService::DfsRecoveryDiscardsPending() const {
     const auto* allocator = bucket_allocator_.get();
     return allocator && allocator->HasPendingRecoveryDiscards();
+}
+
+bool MasterService::DfsRecoveryCleanupUnsafe() const {
+    const auto* allocator = bucket_allocator_.get();
+    return allocator && allocator->RecoveryCleanupUnsafe();
 }
 
 uint8_t MasterService::DfsAccessMask() const {
@@ -2022,8 +2026,16 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                     state_version)) {
                 state = allocator.GetRecoveredReplicaState(entry);
             }
-            if (state == ReplicaState::kFrozen)
+            if (state == ReplicaState::kFrozen) {
+                if (allocator.HasPendingRecoveryDiscard(entry.key)) {
+                    // A duplicate winner stays fenced until older copies are
+                    // durable, but must not hold up unrelated registration.
+                    allocator.DiscardUnregisteredRecoveredReplicas(
+                        std::span(&entry, 1));
+                    return RegistrationResult::kDiscarded;
+                }
                 return RegistrationResult::kRetry;
+            }
             if (state == ReplicaState::kMissing)
                 return RegistrationResult::kDiscarded;
             if (key.IsPublished()) {

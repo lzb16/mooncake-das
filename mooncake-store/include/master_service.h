@@ -1795,6 +1795,7 @@ class MasterService {
     void ReleaseDfsRecoveryWritesIfFinished();
     bool DfsRecoveryDiscardPending(const std::string& key) const;
     bool DfsRecoveryDiscardsPending() const;
+    bool DfsRecoveryCleanupUnsafe() const;
     uint8_t DfsAccessMask() const;
     bool DfsReadAllowed() const { return (DfsAccessMask() & 1) != 0; }
     bool DfsWriteAllowed() const { return (DfsAccessMask() & 2) != 0; }
