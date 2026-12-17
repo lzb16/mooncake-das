@@ -1136,23 +1136,6 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
     size_t chunk_count, size_t chunk_limit_bytes, size_t request_planned_bytes,
     const std::vector<size_t> *request_ids,
     const std::vector<size_t> *key_indices) {
-    // Client::BatchGet gated every DFS read on the access policy and on the
-    // backend being present before touching the file system. The kernel
-    // reads the backend directly, so restore and prefetch apply that gate
-    // here; nothing is cached on this path because no I/O was performed.
-    if (!client_->client_->DfsReadAllowed() ||
-        !client_->client_->GetDfsStorageBackend()) {
-        for (const auto *entry : entries) {
-            client_->client_->RecordServiceReadFailure(ReplicaType::DFS);
-            if (auto *dfs_metric = client_->client_->GetDfsMetricPtr()) {
-                dfs_metric->RecordReadErrors(
-                    toString(ErrorCode::DFS_SERVICE_UNAVAILABLE));
-            }
-            results[entry->original_idx] = static_cast<int>(
-                toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE));
-        }
-        return ErrorCode::DFS_SERVICE_UNAVAILABLE;
-    }
     const auto timing_start = std::chrono::steady_clock::now();
     const auto chunk_entries = entries;
     const bool trace_enabled = trace_id != 0;
@@ -1252,8 +1235,13 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
         bool buffered_for_session = false;
         if (prefetch_only) {
             std::lock_guard<std::mutex> lock(client_->session_mutex_);
-            if (client_->get_sessions_.find(entry->key) !=
-                client_->get_sessions_.end()) {
+            // The session may have been refreshed to another replica while
+            // this read was running; decide compatibility inside the same
+            // critical section as the publish so stale content never lands.
+            auto session_it = client_->get_sessions_.find(entry->key);
+            if (session_it != client_->get_sessions_.end() &&
+                CompatibleSessionCacheRefresh(session_it->second,
+                                              entry->query_result)) {
                 auto cache_it = get_session_prefetch_cache_.find(entry->key);
                 if (cache_it != get_session_prefetch_cache_.end()) {
                     // Move the old handle out before replacing it so a
@@ -1326,7 +1314,6 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
 
     // 2. Cache miss: allocate + BatchGet
     std::vector<std::string> disk_batch_keys;
-    std::vector<DistributedFSDescriptor> disk_batch_descriptors;
     std::vector<std::vector<Slice>> disk_batch_slices;
     std::vector<std::shared_ptr<BufferHandle>> disk_temp_handles;
 
@@ -1588,10 +1575,6 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
         allocateSlices(disk_slices, view.entry->replica, handle->ptr());
 
         disk_batch_keys.push_back(view.entry->key);
-        // Each view is already pinned to its selected replica; the bucket
-        // kernel hands the descriptor straight to the DFS backend.
-        disk_batch_descriptors.push_back(
-            view.entry->replica.get_dfs_descriptor());
         // A key can appear in multiple range requests with different targets.
         // Keep each arena view aligned with its own read and completion.
         disk_batch_slices.push_back(std::move(disk_slices));
@@ -1622,47 +1605,30 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
         std::vector<std::shared_ptr<void>> disk_buffer_owners(
             disk_temp_handles.begin(), disk_temp_handles.end());
         const auto io_start = std::chrono::steady_clock::now();
-        // The bucket kernel reads straight from the DFS backend: every
-        // arena view is already pinned to its selected replica, so no
-        // Client::BatchGet replica selection is needed. disk_buffer_owners
-        // keeps each destination alive for the duration of the read.
-        auto *read_metric = client_->client_->GetDfsMetricPtr();
+        // The kernel hands already-selected DFS replicas to Client, which
+        // applies the policy gate, metrics, checksum verification, the
+        // missing-bucket report and the single stale-handle re-query retry
+        // for the sub-batch (the contract Client::BatchGet gave the kernel
+        // before the decoupling). disk_buffer_owners keeps each destination
+        // alive for the duration of the read.
         auto submit = [&](size_t begin, size_t end) {
-            std::vector<DfsReadRequest> requests;
-            requests.reserve(end - begin);
+            std::vector<std::string> keys(disk_batch_keys.begin() + begin,
+                                          disk_batch_keys.begin() + end);
+            std::vector<QueryResult> queries;
+            std::vector<std::vector<Slice>> slices;
+            std::vector<std::shared_ptr<void>> owners;
+            queries.reserve(end - begin);
+            slices.reserve(end - begin);
+            owners.reserve(end - begin);
             for (size_t i = begin; i < end; ++i) {
-                requests.push_back(
-                    DfsReadRequest{disk_batch_keys[i],
-                                   disk_batch_descriptors[i],
-                                   disk_batch_slices[i],
-                                   disk_buffer_owners[i]});
+                queries.push_back(FilterQueryResult(
+                    arena_views[i].entry->query_result,
+                    arena_views[i].entry->replica));
+                slices.push_back(disk_batch_slices[i]);
+                owners.push_back(disk_buffer_owners[i]);
             }
-            const auto submit_start = std::chrono::steady_clock::now();
-            auto submitted = client_->client_->GetDfsStorageBackend()
-                                 ->GetL4Extension()
-                                 .BucketBatchRead(requests);
-            // Client::BatchGet recorded one DFS read observation per actual
-            // batch, with the logical object sizes of the delivered keys.
-            if (read_metric) {
-                size_t delivered_keys = 0;
-                uint64_t delivered_bytes = 0;
-                for (size_t i = begin; i < end && i - begin < submitted.size();
-                     ++i) {
-                    if (!submitted[i - begin]) continue;
-                    ++delivered_keys;
-                    delivered_bytes += disk_batch_descriptors[i].object_size;
-                }
-                if (delivered_keys > 0) {
-                    read_metric->ObserveRead(
-                        static_cast<int64_t>(delivered_keys),
-                        static_cast<int64_t>(delivered_bytes),
-                        std::chrono::duration_cast<
-                            std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - submit_start)
-                            .count());
-                }
-            }
-            return submitted;
+            return client_->client_->BatchReadSelectedDfsReplicas(
+                keys, queries, slices, owners);
         };
         auto read_batch = [&] {
             if constexpr (Grouped) {
@@ -1708,29 +1674,9 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
             }
         };
         auto disk_results = read_batch();
-        // Client::BatchGet folded checksum failures into its results before
-        // the kernel accounted for them. Keep that order so every metric and
-        // the trace below observe the effective (I/O + checksum) outcome.
-        std::vector<bool> checksum_failed(disk_batch_keys.size(), false);
-        if (disk_results.size() == disk_batch_keys.size()) {
-            for (size_t i = 0; i < disk_results.size(); ++i) {
-                if (!disk_results[i]) continue;
-                auto checksum_result = client_->client_->VerifyObjectChecksum(
-                    disk_batch_keys[i], disk_batch_slices[i],
-                    disk_batch_descriptors[i].object_size,
-                    arena_views[i].entry->query_result.object_checksum);
-                if (checksum_result) continue;
-                // Same failure accounting Client::BatchGet performed for a
-                // rejected payload; the result loop must not record it again.
-                client_->client_->RecordServiceReadFailure(ReplicaType::DFS);
-                if (auto *dfs_metric = client_->client_->GetDfsMetricPtr()) {
-                    dfs_metric->RecordReadErrors(
-                        toString(checksum_result.error()));
-                }
-                disk_results[i] = tl::make_unexpected(checksum_result.error());
-                checksum_failed[i] = true;
-            }
-        }
+        // Client already folded policy failures, checksum mismatches and the
+        // stale-handle retry into disk_results, so every metric and the trace
+        // below observe the effective (I/O + checksum) outcome.
         const double io_duration =
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                           io_start)
@@ -1756,43 +1702,22 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
         client_->client_->ObserveL4Read(prefetch_only, dfs_read_success,
                                          dfs_read_bytes, io_duration);
 
-        // Build a copy plan before submitting any DMA. Destination pointers are
-        // resolved once, adjacent compatible ranges are merged, and operations
-        // are grouped by accelerator and physical device.
-        std::vector<DfsMissingBucketReport> missing_bucket_reports;
         for (size_t di = 0; di < disk_batch_keys.size(); ++di) {
-            const auto &key = disk_batch_keys[di];
             auto *entry = arena_views[di].entry;
 
-            // A short backend response is a failure for the missing entries;
-            // do not index past the returned vector.
+            // A short response is a failure for the missing entries; do not
+            // index past the returned vector.
             if (di >= disk_results.size()) {
                 results[entry->original_idx] =
                     static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
                 continue;
             }
 
+            // Failure accounting (metrics, logs, missing-bucket report)
+            // happened in Client on behalf of the kernel.
             if (!disk_results[di]) {
-                const auto disk_error = disk_results[di].error();
                 results[entry->original_idx] =
-                    static_cast<int>(toInt(disk_error));
-                if (checksum_failed[di]) continue;  // recorded above
-                // Same failure accounting Client::BatchGet performed on behalf
-                // of the kernel before it read from the backend directly.
-                client_->client_->RecordServiceReadFailure(ReplicaType::DFS);
-                if (disk_error == ErrorCode::FILE_NOT_FOUND) {
-                    missing_bucket_reports.push_back(DfsMissingBucketReport{
-                        disk_batch_descriptors[di].shard_idx});
-                }
-                LOG(WARNING) << "DFS read failed, action=batch_read, key="
-                             << key << ", offset="
-                             << disk_batch_descriptors[di].offset
-                             << ", size="
-                             << disk_batch_descriptors[di].object_size
-                             << ", error=" << disk_error;
-                if (auto *dfs_metric = client_->client_->GetDfsMetricPtr()) {
-                    dfs_metric->RecordReadErrors(toString(disk_error));
-                }
+                    static_cast<int>(toInt(disk_results[di].error()));
                 continue;
             }
 
@@ -1800,15 +1725,13 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
             if (!valid_source_handle(entry, handle)) {
                 LOG(ERROR) << "DFS read buffer is smaller than the replica, "
                               "key: "
-                           << key;
+                           << disk_batch_keys[di];
                 results[entry->original_idx] =
                     static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
                 continue;
             }
             queue_loaded_object(entry, handle);
         }
-        client_->client_->ReportDfsMissingBuckets(
-            std::move(missing_bucket_reports));
     }
 
     t_scatter_plan_done = std::chrono::steady_clock::now();

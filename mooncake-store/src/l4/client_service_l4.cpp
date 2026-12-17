@@ -172,6 +172,17 @@ void Client::ReportDfsMissingBuckets(
     }
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+Client::BatchReadSelectedDfsReplicas(
+    const std::vector<std::string>& object_keys,
+    const std::vector<QueryResult>& query_results,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const std::vector<std::shared_ptr<void>>& dfs_buffer_owners) {
+    return BatchGetInternal(object_keys, query_results, batched_slices,
+                            /*prefer_same_node=*/false, &dfs_buffer_owners,
+                            /*group_by_target=*/false);
+}
+
 void Client::ObserveL4Restore(bool prefetched, uint64_t ranges,
                               uint64_t bytes) {
     if (metrics_ != nullptr) {
