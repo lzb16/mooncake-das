@@ -1460,6 +1460,10 @@ bool PreallocateTimeoutTestShard(const DistributedStorageConfig& config,
     return adapter.PreallocateFile(path, config.shard_capacity).has_value();
 }
 
+// Admission, the I/O timeout and the timeout latch live in the L4 read
+// pipeline (DistributedStorageBackendL4Extension::BucketBatchRead); the public
+// DistributedStorageBackend::BatchRead keeps the v0.3.14 shard behaviour
+// without them, so these tests enter through the pipeline directly.
 TEST(DfsBackendTimeoutTest, RequiresOwnerForTimeoutAndQuarantinesIt) {
     TempDir tmp("dfs_read_timeout");
     ASSERT_TRUE(WriteTestDfsRootIdentity(tmp.path()));
@@ -1495,7 +1499,7 @@ TEST(DfsBackendTimeoutTest, RequiresOwnerForTimeoutAndQuarantinesIt) {
     std::vector<tl::expected<void, ErrorCode>> ownerless_result;
     adapter_ptr->BlockReads();
     std::thread ownerless_reader([&] {
-        ownerless_result = backend->BatchRead(
+        ownerless_result = backend->GetL4Extension().BucketBatchRead(
             {{"timeout_read", descriptor,
               {{destination.data(), destination.size()}}}});
         ownerless_returned.store(true);
@@ -1516,7 +1520,7 @@ TEST(DfsBackendTimeoutTest, RequiresOwnerForTimeoutAndQuarantinesIt) {
                                           owner_released.store(true);
                                       });
     adapter_ptr->BlockReads();
-    auto reads = backend->BatchRead({{"timeout_read", descriptor,
+    auto reads = backend->GetL4Extension().BucketBatchRead({{"timeout_read", descriptor,
                                      {{destination.data(), destination.size()}},
                                      owner}});
     owner.reset();
@@ -1587,7 +1591,7 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
     adapter_ptr->BlockReads();
     auto read = [&](size_t shard, std::string& destination,
                     std::shared_ptr<void> owner) {
-        return backend->BatchRead({{"limited_read",
+        return backend->GetL4Extension().BucketBatchRead({{"limited_read",
                                     descriptors[shard],
                                     {{destination.data(), destination.size()}},
                                     std::move(owner)}})[0];
@@ -1603,7 +1607,7 @@ TEST(DfsBackendTimeoutTest, LimitsTimedReadsUntilRealCompletion) {
     std::atomic<bool> third_returned{false};
     std::vector<tl::expected<void, ErrorCode>> third_result;
     std::thread third_reader([&] {
-        third_result = backend->BatchRead(
+        third_result = backend->GetL4Extension().BucketBatchRead(
             {{"limited_read", descriptors[2], {{third.data(), third.size()}}}});
         third_returned.store(true);
     });
@@ -1664,14 +1668,14 @@ TEST(DfsBackendTimeoutTest, TimeoutLatchWakesInflightAdmissionWaiter) {
 
     adapter_ptr->BlockReads();
     std::thread first_reader([&] {
-        first_results = backend->BatchRead(
+        first_results = backend->GetL4Extension().BucketBatchRead(
             {{"latched_read", descriptor,
               {{first.data(), first.size()}}, first_owner}});
     });
     EXPECT_TRUE(adapter_ptr->WaitUntilStarted(1, std::chrono::seconds(2)));
 
     std::thread queued_reader([&] {
-        queued_results = backend->BatchRead(
+        queued_results = backend->GetL4Extension().BucketBatchRead(
             {{"latched_read", descriptor,
               {{queued.data(), queued.size()}}, queued_owner}});
     });
@@ -1723,7 +1727,7 @@ TEST(DfsBackendTimeoutTest, RejectsReadThatExceedsInflightByteLimit) {
         {{"large_read", descriptor, {{source.data(), source.size()}}}})[0]);
 
     std::string destination(4096, 'D');
-    auto read = backend->BatchRead(
+    auto read = backend->GetL4Extension().BucketBatchRead(
         {{"large_read", descriptor,
           {{destination.data(), destination.size()}}}});
     ASSERT_EQ(read.size(), 1u);

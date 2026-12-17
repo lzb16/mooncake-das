@@ -832,11 +832,38 @@ RealClientL4Extension::AllocatePrefetchArenaRegion(size_t size,
 
 std::vector<int> RealClient::batch_get_session_prefetch(
     const std::vector<std::string> &keys) {
+    // Session prefetch is a bucket-mode feature: only the bucket session
+    // kernel consumes the prefetch cache, so other allocator types reject
+    // the request up front instead of reading whole objects for nothing.
+    {
+        // Scope the lock: the kernel takes the same shared_mutex again.
+        std::shared_lock<std::shared_mutex> dfs_read_lock(
+            l4_ext_->DfsReadLifecycleMutex());
+        if (!IsBucketDfsMode()) {
+            return std::vector<int>(keys.size(),
+                                    toInt(ErrorCode::NOT_SUPPORTED));
+        }
+    }
     return l4_ext_->PrefetchSessionKeys<false>(keys, nullptr);
 }
 
 std::vector<std::vector<int>> RealClient::batch_get_session_prefetch_batch(
     const std::vector<std::vector<std::string>> &requests) {
+    // Same bucket-only contract as batch_get_session_prefetch().
+    {
+        // Scope the lock: the kernel takes the same shared_mutex again.
+        std::shared_lock<std::shared_mutex> dfs_read_lock(
+            l4_ext_->DfsReadLifecycleMutex());
+        if (!IsBucketDfsMode()) {
+            std::vector<std::vector<int>> results;
+            results.reserve(requests.size());
+            for (const auto &request : requests) {
+                results.emplace_back(request.size(),
+                                     toInt(ErrorCode::NOT_SUPPORTED));
+            }
+            return results;
+        }
+    }
     return l4_ext_->BatchGetSessionPrefetchBatchInternal(requests);
 }
 
