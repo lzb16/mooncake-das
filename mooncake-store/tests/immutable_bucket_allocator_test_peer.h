@@ -95,6 +95,16 @@ class ImmutableBucketAllocatorTestPeer {
         allocator.fs_adapter_ = std::move(adapter);
     }
 
+    static void SetRecoveryCleanupUnsafe(ImmutableBucketAllocator& allocator,
+                                         bool unsafe) {
+        allocator.recovery_cleanup_unsafe_.store(unsafe, std::memory_order_release);
+    }
+
+    static void QueueRecoveryCleanup(ImmutableBucketAllocator& allocator,
+                                     int64_t id) {
+        allocator.QueueRecoveryCleanup(id);
+    }
+
     static void SetRecoveryFlushRetryAt(
         ImmutableBucketAllocator& allocator, int64_t id,
         std::chrono::steady_clock::time_point retry_at) {

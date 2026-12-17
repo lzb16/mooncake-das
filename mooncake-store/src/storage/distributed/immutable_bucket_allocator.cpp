@@ -3480,7 +3480,16 @@ bool ImmutableBucketAllocator::HasMatchingRecoveryDiscard(
 }
 
 void ImmutableBucketAllocator::QueueRecoveryCleanup(int64_t bucket_id) {
-    std::lock_guard lock(recovery_cleanup_mutex_);
+    // Disabled recovery starts with a fresh budget. Otherwise retain one
+    // reservation per ID until both unlinks and the directory sync succeed.
+    std::lock_guard pool_lock(pool_mutex_);
+    std::lock_guard cleanup_lock(recovery_cleanup_mutex_);
+    if (bucket_recovery_enabled_) {
+        if (!pending_cleanup_ids_.insert(bucket_id).second) return;
+        pending_cleanup_count_.store(pending_cleanup_ids_.size(),
+                                     std::memory_order_release);
+        UpdateBucketPoolMetricsLocked();
+    }
     recovery_cleanup_queue_.push_back(bucket_id);
 }
 
@@ -5232,6 +5241,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         }
 
         max_generation = std::max(max_generation, result->next_generation);
+        // Invalid snapshots have no BucketState, but still need cleanup.
+        if (result->discard_files) discarded_ids.insert(bucket_id);
         auto& bucket = result->bucket;
         if (!bucket) continue;
         bucket->last_access_ns = CurrentTimeNs();
@@ -5241,7 +5252,6 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             if (!start_fallback()) {
                 return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
             }
-            discarded_ids.insert(bucket_id);
             // Keep committed versions in winner selection. A missing/truncated
             // data bucket itself never contributes a publishable replica.
             merge_bucket_serial(*bucket);
@@ -5383,6 +5393,16 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             return cleanup_failed(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
         if (!removed) residual.insert(id);
+    }
+    if (!discarded_ids.empty()) {
+        if (!can_persist())
+            return cleanup_failed(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        if (auto synced = fs_adapter_->SyncDirectory(fsdir_, true); !synced)
+            return cleanup_failed(synced.error());
+        MasterMetricManager::instance().add_dfs_bucket_recovery_isolated(
+            discarded_ids.size());
+        std::lock_guard lock(pool_mutex_);
+        recovery_isolated_bucket_ids_ = discarded_ids;
     }
     for (auto id : residual) QueueRecoveryCleanup(id);
     for (const int64_t data_id : data_ids) {

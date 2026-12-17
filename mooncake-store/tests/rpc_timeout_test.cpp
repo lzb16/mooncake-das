@@ -181,12 +181,16 @@ TEST_F(RpcTimeoutEnvTest, RemoveAllFallbackHonorsLegacyErrors) {
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
     };
-    for (bool supports_v2 : {false, true}) {
+    struct Scenario {
+        bool supports_v2;
+        long legacy_result;
+    };
+    const Scenario scenarios[] = {
+        {true, 3}, {false, toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE)},
+        {false, 3}, {false, 0}};
+    for (const auto& [supports_v2, legacy_result] : scenarios) {
         RemoveAllHandlers handlers;
-        handlers.legacy_result = supports_v2
-                                     ? 3
-                                     : static_cast<long>(static_cast<int32_t>(
-                                           ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        handlers.legacy_result = legacy_result;
         coro_rpc::coro_rpc_server server(1, 0, "127.0.0.1");
         server.register_handler<&RemoveAllHandlers::Legacy>(
             &handlers, coro_rpc::func_id<&WrappedMasterService::RemoveAll>());
@@ -200,14 +204,13 @@ TEST_F(RpcTimeoutEnvTest, RemoveAllFallbackHonorsLegacyErrors) {
         MasterClientTestPeer::InstallRoute(
             client, "127.0.0.1:" + std::to_string(server.port()));
         const auto result = client.RemoveAll(true);
-        if (supports_v2) {
+        EXPECT_EQ(handlers.legacy_calls.load(), supports_v2 ? 0 : 1);
+        if (supports_v2 || legacy_result < 0) {
             ASSERT_FALSE(result);
             EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
-            EXPECT_EQ(handlers.legacy_calls.load(), 0);
         } else {
             ASSERT_TRUE(result) << toString(result.error());
-            EXPECT_EQ(*result, 3);
-            EXPECT_EQ(handlers.legacy_calls.load(), 1);
+            EXPECT_EQ(*result, legacy_result);
         }
     }
 }
