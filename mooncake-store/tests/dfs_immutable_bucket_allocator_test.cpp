@@ -2973,20 +2973,32 @@ TEST(ImmutableBucketAllocatorTest, RecoveryFlushUsesBackoffAndRetries) {
             tmp, MakeMetadataSnapshot(id, key, 0, id + 1)));
     }
     auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
-    ImmutableBucketAllocator allocator;
-    ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+    std::mutex worker_mutex;
+    std::condition_variable worker_cv;
+    size_t callbacks = 0;
+    ImmutableBucketAllocator* allocator_ptr = nullptr;
+    auto worker = std::make_shared<BackgroundWorker>([&] {
+        allocator_ptr->FlushRuntimeMetadata([] { return true; });
+        {
+            std::lock_guard lock(worker_mutex);
+            ++callbacks;
+        }
+        worker_cv.notify_one();
+    });
+    ImmutableBucketAllocator allocator(worker);
+    allocator_ptr = &allocator;
     auto adapter = std::make_unique<RejectMetadataUntilEnabled>(
         BucketMetaFile(tmp, 0));
     auto* io = adapter.get();
     ASSERT_TRUE(adapter->Init(tmp.path()));
     ImmutableBucketAllocatorTestPeer::SetAdapter(allocator,
                                                   std::move(adapter));
+    ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
     const std::atomic<bool> cancelled{false};
     ASSERT_TRUE(allocator.PrepareRecovery(cancelled));
 
-    // The older duplicate bucket has a dirty tombstone after its first failed
-    // write. Runtime maintenance honors the retry deadline; a later tick
-    // retries and releases the winner after the durable handoff.
+    // The first failed write sets the retry deadline. Background maintenance
+    // must honor it, then retry after the test advances the deadline.
     allocator.FlushDirtyMetadata();
     ASSERT_EQ(io->attempts.load(), 1);
     EXPECT_TRUE(allocator.HasPendingRecoveryDiscards());
@@ -2994,19 +3006,6 @@ TEST(ImmutableBucketAllocatorTest, RecoveryFlushUsesBackoffAndRetries) {
                           std::chrono::hours(1);
     ImmutableBucketAllocatorTestPeer::SetRecoveryFlushRetryAt(allocator, 0,
                                                                retry_at);
-    std::mutex worker_mutex;
-    std::condition_variable worker_cv;
-    size_t callbacks = 0;
-    auto worker = std::make_shared<BackgroundWorker>([&] {
-        allocator.FlushRuntimeMetadata([] { return true; });
-        {
-            std::lock_guard lock(worker_mutex);
-            ++callbacks;
-        }
-        worker_cv.notify_one();
-    });
-    ImmutableBucketAllocatorTestPeer::SetMetadataFlushWorker(allocator,
-                                                              worker);
     worker->Start();
     allocator.RequestMetadataFlush();
     {

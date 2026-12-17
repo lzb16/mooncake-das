@@ -110,12 +110,6 @@ class ImmutableBucketAllocatorTestPeer {
         bucket->recovery_flush_retry_at = retry_at;
     }
 
-    static void SetMetadataFlushWorker(
-        ImmutableBucketAllocator& allocator,
-        std::weak_ptr<BackgroundWorker> worker) {
-        allocator.metadata_flush_worker_ = std::move(worker);
-    }
-
     static auto RetryState(ImmutableBucketAllocator& allocator, int64_t id) {
         ImmutableBucketAllocator::BucketPtr bucket;
         {

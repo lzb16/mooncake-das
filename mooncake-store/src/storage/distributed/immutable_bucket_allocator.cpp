@@ -5311,12 +5311,28 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                     if (winner == fallback->end() ||
                         winner->second.bucket_id != bucket_id ||
                         winner->second.entry_offset != entry.entry_offset) {
-                        if (winner != fallback->end() &&
+                        const bool unavailable_winner =
+                            winner != fallback->end() &&
                             (discarded_ids.contains(winner->second.bucket_id) ||
-                             io_failures.contains(winner->second.bucket_id))) {
+                             io_failures.contains(winner->second.bucket_id));
+                        if (unavailable_winner) {
                             persist_before_cleanup.insert(bucket_id);
+                            {
+                                std::unique_lock lock(
+                                    pending_recovery_duplicates_mutex_);
+                                auto& pending = pending_recovery_duplicates_[key];
+                                ++pending.remaining_losers;
+                            }
+                            ++bucket->pending_recovery_discards;
+                            pending_recovery_discards_.fetch_add(
+                                1, std::memory_order_release);
+                            TombstoneRecoveredEntry(
+                                *bucket, entry,
+                                RecoveryDiscardState::kDuplicateTombstone);
+                            MarkMetaDirty(*bucket);
+                        } else {
+                            DiscardRecoveredDuplicate(*bucket, key, entry);
                         }
-                        DiscardRecoveredDuplicate(*bucket, key, entry);
                         continue;
                     }
                     shard_for(key).insert_or_assign(std::string_view(key),
