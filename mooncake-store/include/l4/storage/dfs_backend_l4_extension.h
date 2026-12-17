@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 #include "types.h"
@@ -15,6 +16,9 @@ namespace mooncake {
 
 class DistributedStorageBackend;
 struct DfsReadRequest;
+struct DfsRootBinding;
+struct DfsWriteRequest;
+struct DfsWriteStageTimings;
 
 namespace l4::storage {
 
@@ -50,6 +54,28 @@ class DistributedStorageBackendL4Extension {
     std::vector<tl::expected<void, ErrorCode>> BucketBatchRead(
         const std::vector<DfsReadRequest>& requests);
 
+    /**
+     * @brief Bucket-mode / object-storage DFS write: initialization check,
+     * object-storage branch, epoch acquisition, root identity fencing and the
+     * bucket batch write (with stage timings).
+     */
+    std::vector<tl::expected<void, ErrorCode>> BucketBatchWrite(
+        const std::vector<DfsWriteRequest>& requests,
+        DfsWriteStageTimings* timings);
+
+    /** @brief Observe an epoch before using its bucket locations; the
+     * returned guard keeps a heartbeat or another request from changing
+     * epochs during I/O. */
+    tl::expected<std::shared_lock<std::shared_mutex>, ErrorCode>
+    AcquireBucketEpoch(const UUID& epoch);
+
+    /** @brief Root identity fencing (both overloads); forwarded from
+     * DistributedStorageBackend::ValidateRootIdentity. */
+    tl::expected<void, ErrorCode> ValidateRootIdentity(
+        const UUID& guarded_epoch = {});
+    tl::expected<void, ErrorCode> ValidateRootIdentity(
+        const DfsRootBinding& binding, const std::string& root);
+
    private:
     std::vector<tl::expected<void, ErrorCode>> BatchReadInternal(
         const std::vector<DfsReadRequest>& requests);
@@ -64,6 +90,9 @@ class DistributedStorageBackendL4Extension {
         const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results,
         std::chrono::steady_clock::time_point timing_start);
+    std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
+        const std::vector<DfsWriteRequest>& requests,
+        DfsWriteStageTimings* timings);
 
     ErrorCode AcquireInflightReadUntil(
         uint64_t bytes, std::chrono::steady_clock::time_point deadline);

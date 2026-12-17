@@ -1276,15 +1276,13 @@ class Client {
         const std::vector<std::shared_ptr<void>>* dfs_buffer_owners,
         bool group_by_target);
 
-    // Original BatchPut body, extracted so the public BatchPut can route
-    // through l4_ext_->BatchPut() when ShouldHandleBatchPut() is true.
+    // Shared body of the stager-aware BatchPut / BatchUpsert overloads.
     std::vector<tl::expected<void, ErrorCode>> BatchPutInternal(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target);
 
-    // Original BatchUpsert body, extracted for symmetric routing.
     std::vector<tl::expected<void, ErrorCode>> BatchUpsertInternal(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,

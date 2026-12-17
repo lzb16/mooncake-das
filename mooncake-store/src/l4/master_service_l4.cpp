@@ -26,6 +26,8 @@
 
 namespace mooncake {
 
+using l4::MasterL4Extension;
+
 thread_local std::string MasterService::dfs_last_tuning_error_;
 
 bool MasterService::ValidateDfsRootFilesystem(const std::string& root,
@@ -740,6 +742,114 @@ MasterService::ReserveDfsSpaceForBatch(
             DfsBatchReservation{std::move(result.descriptor), source_allocator});
     }
     return reservations;
+}
+
+std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+MasterL4Extension::BatchPutStart(const UUID& client_id,
+                                 const std::vector<std::string>& keys,
+                                 const TenantId& tenant_id,
+                                 const std::vector<uint64_t>& slice_lengths,
+                                 const ReplicateConfig& config) {
+    // Relocated from MasterService::BatchPutStart (T3 L4 decoupling); the
+    // public entry keeps only parameter validation and the per-key shard path.
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+        results;
+    results.reserve(keys.size());
+    const uint8_t dfs_filter_mode = GetDfsFilterMode();
+    const bool dfs_allocation_allowed_snapshot =
+        (dfs_filter_mode & 1) == 0 && !IsDfsRootRecoveryInProgress();
+    // Requests without DFS replicas or while DFS allocation is paused retain
+    // the per-key allocation, failure, and rollback behavior of PutStart.
+    if (config.dfs_replica_num == 0 || !dfs_allocation_allowed_snapshot) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            results.emplace_back(master_->PutStartInternal(
+                client_id, keys[i], tenant_id, slice_lengths[i],
+                config.ForSingleKey(i), std::nullopt,
+                /*skip_dfs_replica=*/false, std::nullopt,
+                dfs_allocation_allowed_snapshot));
+        }
+        return results;
+    }
+
+    // Keys that will carry a DFS replica. Batch reservation only applies to
+    // them; everything else follows the ordinary single-key path.
+    std::vector<bool> needs_dfs(keys.size(), false);
+    bool any_dfs = false;
+    if (config.dfs_replica_num > 0 && master_->enable_dfs_ &&
+        HasDfsAllocator() && GetDfsAllocator()->IsInitialized()) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            needs_dfs[i] = !keys[i].empty() && slice_lengths[i] > 0;
+            any_dfs = any_dfs || needs_dfs[i];
+        }
+    }
+
+    std::unordered_map<std::string, MasterService::DfsBatchReservation>
+        reservations;
+    std::unordered_map<std::string, ErrorCode> reservation_errors;
+    if (any_dfs) {
+        // One allocator call for the whole batch keeps its entries in a single
+        // contiguous run that concurrent batches cannot interleave with.
+        reservations = master_->ReserveDfsSpaceForBatch(
+            keys, slice_lengths, needs_dfs, reservation_errors);
+        if (master_->dfs_batch_reservation_hook_) {
+            master_->dfs_batch_reservation_hook_();
+        }
+    }
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto key_config = config.ForSingleKey(i);
+        std::optional<MasterService::DfsBatchReservation> preallocated;
+        if (needs_dfs[i]) {
+            auto it = reservations.find(keys[i]);
+            if (it != reservations.end()) {
+                preallocated = it->second;
+            } else {
+                auto error_it = reservation_errors.find(keys[i]);
+                const ErrorCode error = error_it != reservation_errors.end()
+                                            ? error_it->second
+                                            : ErrorCode::NO_AVAILABLE_HANDLE;
+                if (error == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                    results.emplace_back(master_->PutStart(
+                        client_id, keys[i], tenant_id, slice_lengths[i],
+                        key_config));
+                } else if (error_it != reservation_errors.end() &&
+                           l4::IsDfsReplicaFallbackError(error)) {
+                    results.emplace_back(master_->PutStartInternal(
+                        client_id, keys[i], tenant_id, slice_lengths[i],
+                        key_config, std::nullopt, /*skip_dfs_replica=*/true,
+                        error, std::nullopt));
+                } else {
+                    results.emplace_back(tl::make_unexpected(error));
+                }
+                continue;
+            }
+        }
+
+        auto result =
+            master_->PutStartInternal(client_id, keys[i], tenant_id,
+                                      slice_lengths[i], key_config,
+                                      preallocated,
+                                      /*skip_dfs_replica=*/false, std::nullopt,
+                                      dfs_allocation_allowed_snapshot);
+        if (!result && preallocated.has_value()) {
+            // PutStart rejected this key (duplicate, quota, ...) after we had
+            // already reserved its space; give the reservation back.
+            preallocated->source_allocator->Free(keys[i],
+                                                  preallocated->descriptor);
+        } else if (result && preallocated.has_value() &&
+                   std::none_of(result->begin(), result->end(),
+                                [](const Replica::Descriptor& descriptor) {
+                                    return descriptor.is_dfs_replica();
+                                })) {
+            // The reservation became stale while root recovery replaced the
+            // allocator. PutStart fell back to memory, so release it from the
+            // generation that created it rather than from the new allocator.
+            preallocated->source_allocator->Free(keys[i],
+                                                  preallocated->descriptor);
+        }
+        results.emplace_back(std::move(result));
+    }
+    return results;
 }
 
 tl::expected<bool, ErrorCode> MasterService::IsDfsBucketDataFilePresent(

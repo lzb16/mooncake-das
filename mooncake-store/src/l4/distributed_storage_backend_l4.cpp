@@ -99,6 +99,21 @@ void LogDirectWriteUnsupported(const std::string& detail) {
     }
 }
 
+// Mirrors the file-local helper in distributed_storage_backend.cpp; used by
+// DistributedStorageBackendL4Extension::BucketBatchWrite().
+tl::expected<uint64_t, ErrorCode> CalculateSliceBytes(
+    std::span<const Slice> slices) {
+    uint64_t total = 0;
+    for (const auto& slice : slices) {
+        if ((slice.ptr == nullptr && slice.size != 0) ||
+            slice.size > std::numeric_limits<uint64_t>::max() - total) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        total += slice.size;
+    }
+    return total;
+}
+
 }  // namespace
 
 using l4::kBucketFilePrefix;
@@ -109,6 +124,7 @@ using l4::ExecuteDfeAdapterIo;
 using l4::kFallbackThreads;
 using l4::LogDfeBaselineFallback;
 using l4::RunParallel;
+using l4::storage::DistributedStorageBackendL4Extension;
 
 tl::expected<void, ErrorCode> DistributedStorageBackend::EnsureInitialized() {
     if (initialized_.load(std::memory_order_acquire)) {
@@ -131,15 +147,16 @@ DistributedStorageBackend::TryEnsureInitialized() {
     return InitLocked();
 }
 
-tl::expected<void, ErrorCode> DistributedStorageBackend::ValidateRootIdentity(
-    const UUID& guarded_epoch) const {
-    const auto binding = std::atomic_load(&root_binding_);
+tl::expected<void, ErrorCode>
+DistributedStorageBackendL4Extension::ValidateRootIdentity(
+    const UUID& guarded_epoch) {
+    const auto binding = std::atomic_load(&backend_->root_binding_);
     if (guarded_epoch != UUID{} &&
-        (bucket_epoch_ != guarded_epoch ||
-         bucket_epoch_identity_ != binding->identity)) {
+        (backend_->bucket_epoch_ != guarded_epoch ||
+         backend_->bucket_epoch_identity_ != binding->identity)) {
         return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
     }
-    return ValidateRootIdentity(*binding, root_dir_);
+    return ValidateRootIdentity(*binding, backend_->root_dir_);
 }
 
 bool DistributedStorageBackend::UpdateDfsRootBinding(
@@ -173,18 +190,19 @@ bool DistributedStorageBackend::UpdateDfsRootBinding(
     return true;
 }
 
-tl::expected<void, ErrorCode> DistributedStorageBackend::ValidateRootIdentity(
-    const DfsRootBinding& binding, const std::string& root) const {
-    if (UsesObjectStorage()) return {};
+tl::expected<void, ErrorCode>
+DistributedStorageBackendL4Extension::ValidateRootIdentity(
+    const DfsRootBinding& binding, const std::string& root) {
+    if (backend_->UsesObjectStorage()) return {};
     const auto& identity = binding.identity;
     if (identity.empty() || identity.size() > kMaxDfsRootIdentitySize ||
-        !fs_adapter_) {
+        !backend_->fs_adapter_) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
 
     std::vector<char> contents(identity.size() + 1);
     const std::string marker_path = root + "/" + kDfsRootIdentityFileName;
-    auto read_result = fs_adapter_->ReadFile(
+    auto read_result = backend_->fs_adapter_->ReadFile(
         marker_path, contents.data(), contents.size());
     if (!read_result || *read_result != identity.size() ||
         std::memcmp(contents.data(), identity.data(), identity.size()) != 0) {
@@ -695,21 +713,23 @@ DistributedStorageBackend::CleanupBucketFd(int64_t bucket_id) {
 }
 
 tl::expected<std::shared_lock<std::shared_mutex>, ErrorCode>
-DistributedStorageBackend::AcquireBucketEpoch(const UUID& epoch) {
+DistributedStorageBackendL4Extension::AcquireBucketEpoch(
+    const UUID& epoch) {
     // Heartbeats may arrive before a degraded backend finishes initialization.
-    if (!initialized_.load(std::memory_order_acquire)) {
+    if (!backend_->initialized_.load(std::memory_order_acquire)) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
-    std::shared_lock read_lock(bucket_epoch_mutex_);
-    auto binding = std::atomic_load(&root_binding_);
-    if (epoch == bucket_epoch_ && binding->identity == bucket_epoch_identity_) {
-        if (epoch == UUID{} && master_epoch_provider_) {
+    std::shared_lock read_lock(backend_->bucket_epoch_mutex_);
+    auto binding = std::atomic_load(&backend_->root_binding_);
+    if (epoch == backend_->bucket_epoch_ &&
+        binding->identity == backend_->bucket_epoch_identity_) {
+        if (epoch == UUID{} && backend_->master_epoch_provider_) {
             return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
         }
         return read_lock;
     }
-    if (!master_epoch_provider_ || epoch == UUID{} ||
-        retired_bucket_epochs_.contains(epoch)) {
+    if (!backend_->master_epoch_provider_ || epoch == UUID{} ||
+        backend_->retired_bucket_epochs_.contains(epoch)) {
         return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
     }
     read_lock.unlock();
@@ -717,62 +737,66 @@ DistributedStorageBackend::AcquireBucketEpoch(const UUID& epoch) {
     // Serialize confirmations without excluding current-epoch cache hits.
     // Cold opens do not take this mutex: they already hold a shared I/O guard
     // that a confirmed transition must wait for before clearing the caches.
-    std::unique_lock confirmation_lock(bucket_epoch_confirmation_mutex_);
+    std::unique_lock confirmation_lock(
+        backend_->bucket_epoch_confirmation_mutex_);
     read_lock.lock();
-    binding = std::atomic_load(&root_binding_);
-    if (retired_bucket_epochs_.contains(epoch)) {
+    binding = std::atomic_load(&backend_->root_binding_);
+    if (backend_->retired_bucket_epochs_.contains(epoch)) {
         return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
     }
-    if (epoch == bucket_epoch_ && binding->identity == bucket_epoch_identity_) {
+    if (epoch == backend_->bucket_epoch_ &&
+        binding->identity == backend_->bucket_epoch_identity_) {
         return read_lock;
     }
     read_lock.unlock();
-    if (bucket_epoch_confirmation_error_ &&
+    if (backend_->bucket_epoch_confirmation_error_ &&
         std::chrono::steady_clock::now() <
-            bucket_epoch_confirmation_retry_after_) {
-        return tl::make_unexpected(*bucket_epoch_confirmation_error_);
+            backend_->bucket_epoch_confirmation_retry_after_) {
+        return tl::make_unexpected(*backend_->bucket_epoch_confirmation_error_);
     }
     // A delayed response is not evidence of a newer master: UUIDs have no
     // order. Network confirmation must not hold the exclusive I/O lock.
-    auto current_epoch = master_epoch_provider_();
+    auto current_epoch = backend_->master_epoch_provider_();
     if (!current_epoch) {
         // Waiting confirmations share this failure instead of each consuming
         // another RPC timeout while the master is unavailable.
-        bucket_epoch_confirmation_error_ = current_epoch.error();
-        bucket_epoch_confirmation_retry_after_ =
+        backend_->bucket_epoch_confirmation_error_ = current_epoch.error();
+        backend_->bucket_epoch_confirmation_retry_after_ =
             std::chrono::steady_clock::now() + std::chrono::seconds(1);
         return tl::make_unexpected(current_epoch.error());
     }
-    bucket_epoch_confirmation_error_.reset();
+    backend_->bucket_epoch_confirmation_error_.reset();
     if (*current_epoch != epoch) {
         return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
     }
-    binding = std::atomic_load(&root_binding_);
-    auto canonical_root = CanonicalizePath(root_dir_);
+    binding = std::atomic_load(&backend_->root_binding_);
+    auto canonical_root = CanonicalizePath(backend_->root_dir_);
     if (canonical_root.empty()) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     auto validated = ValidateRootIdentity(*binding, canonical_root);
     if (!validated) return tl::make_unexpected(validated.error());
     {
-        std::unique_lock write_lock(bucket_epoch_mutex_);
-        if (std::atomic_load(&root_binding_) != binding ||
-            retired_bucket_epochs_.contains(epoch)) {
+        std::unique_lock write_lock(backend_->bucket_epoch_mutex_);
+        if (std::atomic_load(&backend_->root_binding_) != binding ||
+            backend_->retired_bucket_epochs_.contains(epoch)) {
             return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
         }
-        auto invalidated = InvalidateAllBucketFds();
+        auto invalidated = backend_->InvalidateAllBucketFds();
         if (!invalidated) return tl::make_unexpected(invalidated.error());
-        canonical_root_dir_ = std::move(canonical_root);
-        if (bucket_epoch_ != UUID{} && bucket_epoch_ != epoch)
-            retired_bucket_epochs_.insert(bucket_epoch_);
-        bucket_epoch_ = epoch;
+        backend_->canonical_root_dir_ = std::move(canonical_root);
+        if (backend_->bucket_epoch_ != UUID{} &&
+            backend_->bucket_epoch_ != epoch)
+            backend_->retired_bucket_epochs_.insert(backend_->bucket_epoch_);
+        backend_->bucket_epoch_ = epoch;
         // A restarted Master may run a different private-extension build, so
         // the cached "write context unavailable" decision must be re-probed.
         {
-            std::lock_guard<std::mutex> cache_lock(bucket_cache_mutex_);
-            bucket_write_context_unavailable_ = false;
+            std::lock_guard<std::mutex> cache_lock(
+                backend_->bucket_cache_mutex_);
+            backend_->bucket_write_context_unavailable_ = false;
         }
-        bucket_epoch_identity_ = binding->identity;
+        backend_->bucket_epoch_identity_ = binding->identity;
         LOG(INFO) << "Invalidated " << *invalidated
                   << " DFS bucket handles before using a changed Master epoch";
     }
@@ -921,7 +945,7 @@ DistributedStorageBackend::GetOrOpenBucketDirect(int64_t bucket_id,
 }
 
 std::vector<tl::expected<void, ErrorCode>>
-DistributedStorageBackend::BatchWriteBucket(
+DistributedStorageBackendL4Extension::BatchWriteBucket(
     const std::vector<DfsWriteRequest>& requests,
     DfsWriteStageTimings* timings) {
     std::vector<tl::expected<void, ErrorCode>> results(
@@ -937,7 +961,7 @@ DistributedStorageBackend::BatchWriteBucket(
 
     struct Prepared {
         size_t index;
-        ResolvedTarget target;
+        DistributedStorageBackend::ResolvedTarget target;
         uint64_t offset;
         std::vector<char> payload;
         std::unique_ptr<char, decltype(&std::free)> aligned_payload{nullptr,
@@ -955,7 +979,7 @@ DistributedStorageBackend::BatchWriteBucket(
     prepared.reserve(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
-        auto target = ResolveTarget(request.descriptor, request.key);
+        auto target = backend_->ResolveTarget(request.descriptor, request.key);
         if (!target) {
             results[i] = tl::make_unexpected(target.error());
             continue;
@@ -966,7 +990,7 @@ DistributedStorageBackend::BatchWriteBucket(
         Prepared item{i, std::move(*target), request.descriptor.offset};
         if (item.target.direct_write) {
             void* raw = nullptr;
-            if (::posix_memalign(&raw, distributed_config_.alignment,
+            if (::posix_memalign(&raw, backend_->distributed_config_.alignment,
                                  payload_size) != 0) {
                 results[i] = tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
                 continue;
@@ -1020,10 +1044,10 @@ DistributedStorageBackend::BatchWriteBucket(
             iovec iov{const_cast<char*>(payload) + written,
                       static_cast<size_t>(item.payload_size - written)};
             auto result = direct_write
-                              ? fs_adapter_->DirectWriteAt(
+                              ? backend_->fs_adapter_->DirectWriteAt(
                                     fd, &iov, 1,
                                     static_cast<int64_t>(item.offset + written))
-                              : fs_adapter_->WriteAt(
+                              : backend_->fs_adapter_->WriteAt(
                                     fd, &iov, 1,
                                     static_cast<int64_t>(item.offset + written));
             if (!result) {
@@ -1050,7 +1074,8 @@ DistributedStorageBackend::BatchWriteBucket(
     // The private extension plans merged runs and delegates each physical
     // adapter call through ExecuteDfeAdapterIo. Write runs execute serially in
     // the provider; the public adapter remains the owner of positional I/O.
-    if (!prepared.empty() && DfeDataPlaneAvailable(distributed_config_)) {
+    if (!prepared.empty() &&
+        DfeDataPlaneAvailable(backend_->distributed_config_)) {
         std::vector<mooncake_ext_iovec> iovecs(prepared.size());
         std::vector<mooncake_ext_io_request> io_requests(prepared.size());
         for (size_t i = 0; i < prepared.size(); ++i) {
@@ -1066,7 +1091,7 @@ DistributedStorageBackend::BatchWriteBucket(
             request.iovecs = &iovecs[i];
             request.iovec_count = 1;
             request.executor = &ExecuteDfeAdapterIo;
-            request.executor_context = fs_adapter_.get();
+            request.executor_context = backend_->fs_adapter_.get();
         }
         std::vector<mooncake_ext_io_result> io_results(prepared.size());
         const auto record_io = [&]() {
@@ -1125,6 +1150,125 @@ DistributedStorageBackend::BatchWriteBucket(
     for (size_t i = 0; i < prepared.size(); ++i) write_one(i);
     if (timings != nullptr) timings->io_us = stage_us() - prepare_us;
     return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+DistributedStorageBackendL4Extension::BucketBatchWrite(
+    const std::vector<DfsWriteRequest>& requests,
+    DfsWriteStageTimings* timings) {
+    std::vector<tl::expected<void, ErrorCode>> results(requests.size());
+    if (timings != nullptr) {
+        *timings = DfsWriteStageTimings{};
+    }
+    const auto stage_start = timings ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+    const auto stage_us = [&stage_start]() -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - stage_start)
+                .count());
+    };
+
+    if (!backend_->initialized_.load(std::memory_order_acquire)) {
+        if (timings) timings->aborted_before_io = true;
+        return std::vector<tl::expected<void, ErrorCode>>(
+            requests.size(),
+            tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    }
+    if (backend_->UsesObjectStorage()) {
+        results.assign(requests.size(), tl::expected<void, ErrorCode>{});
+        std::vector<ObjectPutRequest> object_requests;
+        std::vector<std::vector<iovec>> iov_storage;
+        std::vector<size_t> request_indices;
+        object_requests.reserve(requests.size());
+        iov_storage.reserve(requests.size());
+        request_indices.reserve(requests.size());
+        for (size_t index = 0; index < requests.size(); ++index) {
+            const auto& request = requests[index];
+            const auto& desc = request.descriptor;
+            auto total_size = CalculateSliceBytes(request.slices);
+            if (request.slices.empty() || !total_size ||
+                request.slices.size() >
+                    static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                desc.object_size == 0 || *total_size != desc.object_size) {
+                results[index] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            auto& iovs = iov_storage.emplace_back();
+            iovs.reserve(request.slices.size());
+            for (const auto& slice : request.slices)
+                iovs.push_back({slice.ptr, slice.size});
+            object_requests.push_back(
+                {request.key, iovs.data(), static_cast<int>(iovs.size())});
+            request_indices.push_back(index);
+        }
+
+        auto object_results =
+            backend_->object_storage_adapter_->PutBatch(object_requests);
+        if (object_results.size() != object_requests.size()) {
+            for (size_t index : request_indices) {
+                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            return results;
+        }
+        for (size_t index = 0; index < object_results.size(); ++index) {
+            results[request_indices[index]] = std::move(object_results[index]);
+        }
+        return results;
+    }
+
+    if (!backend_->initialized_.load(std::memory_order_acquire)) {
+        if (timings) timings->aborted_before_io = true;
+        results.assign(requests.size(),
+                       tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+        return results;
+    }
+    // Build validated entry payloads first, including the reserved zero
+    // padding, then issue one write per contiguous bounded-size run. SHARD
+    // keeps the original one-request path because its allocator does not
+    // promise contiguity.
+    if (backend_->IsBucketMode()) {
+        if (requests.empty()) return results;
+        const auto epoch = requests.front().descriptor.MasterEpoch();
+        if (std::any_of(requests.begin(), requests.end(),
+                        [&](const auto& request) {
+                            return request.descriptor.MasterEpoch() != epoch;
+                        })) {
+            results.assign(requests.size(),
+                           tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+            if (timings != nullptr) {
+                timings->aborted_before_io = true;
+                timings->epoch_validate_us = stage_us();
+            }
+            return results;
+        }
+        auto guard = AcquireBucketEpoch(epoch);
+        if (!guard) {
+            results.assign(requests.size(), tl::make_unexpected(guard.error()));
+            if (timings != nullptr) {
+                timings->aborted_before_io = true;
+                timings->epoch_validate_us = stage_us();
+            }
+            return results;
+        }
+        auto validated = ValidateRootIdentity(epoch);
+        if (!validated) {
+            results.assign(requests.size(),
+                           tl::make_unexpected(validated.error()));
+            if (timings != nullptr) {
+                timings->aborted_before_io = true;
+                timings->epoch_validate_us = stage_us();
+            }
+            return results;
+        }
+        if (timings != nullptr) {
+            timings->epoch_validate_us = stage_us();
+        }
+        return BatchWriteBucket(requests, timings);
+    }
+    // The public BatchWrite() only routes object-storage or bucket requests
+    // here; reaching this point means the backend switched modes in flight.
+    return backend_->BatchWriteShard(requests);
 }
 
 tl::expected<void, ErrorCode>

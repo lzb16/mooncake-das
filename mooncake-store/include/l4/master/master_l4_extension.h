@@ -19,8 +19,10 @@
 
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_root_identity.h"
+#include "replica.h"
 #include "segment/usage.h"
 #include "types.h"
+#include "ylt/util/tl/expected.hpp"
 
 namespace mooncake {
 
@@ -32,6 +34,19 @@ struct DistributedStorageConfig;
 struct ReplicateConfig;
 
 namespace l4 {
+
+/**
+ * @brief DFS allocation errors that let a write degrade to memory-only
+ * replicas when the caller allows it (bucket allocator exhaustion policy).
+ *
+ * Shared by MasterService::AllocateReplicas and the L4 BatchPutStart path.
+ */
+inline bool IsDfsReplicaFallbackError(ErrorCode error) {
+    return error == ErrorCode::FILE_OPEN_FAIL ||
+           error == ErrorCode::FILE_WRITE_FAIL ||
+           error == ErrorCode::NO_AVAILABLE_HANDLE ||
+           error == ErrorCode::DFS_SERVICE_UNAVAILABLE;
+}
 
 /**
  * @brief Single companion object owned by MasterService.
@@ -575,12 +590,22 @@ class MasterL4Extension {
     bool PrepareDfsRootForInitialization(const DistributedStorageConfig& dfs_config);
 
     /**
-     * @brief Returns true if L4 owns this PutStart call (DFS bucket mode).
-     *
-     * Returns whether the extension should handle the request; future implementations
-     * evaluate dfs_replica_num > 0 && bucket allocator conditions here.
+     * @brief Returns true when BatchPutStart must take the L4 bucket path
+     * (DFS bucket allocator present on this master).
      */
-    bool ShouldHandleWriteStart(const ReplicateConfig& config) const;
+    bool ShouldHandleBatchPutStart(const ReplicateConfig& config) const;
+
+    /**
+     * @brief L4-side BatchPutStart: batch DFS reservation through
+     * ReserveDfsSpaceForBatch() followed by the per-key PutStart loop that
+     * consumes the reservation (memory-only fallback on DFS exhaustion,
+     * reservation release after PutStart).
+     */
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchPutStart(const UUID& client_id, const std::vector<ObjectKey>& keys,
+                  const TenantId& tenant_id,
+                  const std::vector<uint64_t>& slice_lengths,
+                  const ReplicateConfig& config);
 
     /**
      * @brief Mutex guarding bucket recovery critical sections.

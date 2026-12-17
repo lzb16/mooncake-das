@@ -387,11 +387,12 @@ bool MasterL4Extension::PrepareDfsRootForInitialization(
     return dfs_root_guard_runner_->PrepareRootForInitialization(dfs_config);
 }
 
-bool MasterL4Extension::ShouldHandleWriteStart(const ReplicateConfig& config) const {
-    // Returns whether the extension should handle PutStart
-    // continues on the MasterService path. Future units flip to real DFS
-    // bucket conditions (dfs_replica_num > 0 && HasBucketAllocator()).
-    return false;
+bool MasterL4Extension::ShouldHandleBatchPutStart(
+    const ReplicateConfig& config) const {
+    // Instance-level routing: the batch DFS reservation is a bucket allocator
+    // optimization; a shard master never takes the L4 path.
+    (void)config;
+    return HasBucketAllocator();
 }
 
 std::mutex& MasterL4Extension::DfsBucketRecoveryMutexRef() {
