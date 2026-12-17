@@ -1674,26 +1674,38 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
         // for the sub-batch (the contract Client::BatchGet gave the kernel
         // before the decoupling). disk_buffer_owners keeps each destination
         // alive for the duration of the read.
-        auto submit = [&](size_t begin, size_t end) {
+        // Client takes the batch vectors by reference, so an unsplit batch
+        // submits the kernel's own key, slice and owner vectors directly;
+        // only a sub-batch split off by the admission limit materializes its
+        // own sub-range copies. The filtered queries are built once for the
+        // whole batch either way.
+        auto submit = [&](const std::vector<QueryResult> &queries,
+                          size_t begin, size_t end) {
+            if (begin == 0 && end == disk_batch_keys.size()) {
+                return client_->client_->BatchReadSelectedDfsReplicas(
+                    disk_batch_keys, queries, disk_batch_slices,
+                    disk_buffer_owners);
+            }
             std::vector<std::string> keys(disk_batch_keys.begin() + begin,
                                           disk_batch_keys.begin() + end);
-            std::vector<QueryResult> queries;
-            std::vector<std::vector<Slice>> slices;
-            std::vector<std::shared_ptr<void>> owners;
-            queries.reserve(end - begin);
-            slices.reserve(end - begin);
-            owners.reserve(end - begin);
-            for (size_t i = begin; i < end; ++i) {
-                queries.push_back(FilterQueryResult(
-                    arena_views[i].entry->query_result,
-                    arena_views[i].entry->replica));
-                slices.push_back(disk_batch_slices[i]);
-                owners.push_back(disk_buffer_owners[i]);
-            }
+            std::vector<QueryResult> sub_queries(queries.begin() + begin,
+                                                 queries.begin() + end);
+            std::vector<std::vector<Slice>> slices(
+                disk_batch_slices.begin() + begin,
+                disk_batch_slices.begin() + end);
+            std::vector<std::shared_ptr<void>> owners(
+                disk_buffer_owners.begin() + begin,
+                disk_buffer_owners.begin() + end);
             return client_->client_->BatchReadSelectedDfsReplicas(
-                keys, queries, slices, owners);
+                keys, sub_queries, slices, owners);
         };
         auto read_batch = [&] {
+            std::vector<QueryResult> queries;
+            queries.reserve(arena_views.size());
+            for (const auto &view : arena_views) {
+                queries.push_back(FilterQueryResult(
+                    view.entry->query_result, view.entry->replica));
+            }
             if constexpr (Grouped) {
                 std::vector<tl::expected<void, ErrorCode>> combined;
                 size_t batch_begin = 0;
@@ -1708,7 +1720,7 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
                     }
                     if (first != batch_begin &&
                         batch_bytes > admission_limit - bytes) {
-                        auto part = submit(batch_begin, first);
+                        auto part = submit(queries, batch_begin, first);
                         if (part.size() != first - batch_begin) {
                             part.assign(
                                 first - batch_begin,
@@ -1723,7 +1735,8 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
                     first = end;
                 }
                 if (batch_begin < disk_batch_keys.size()) {
-                    auto part = submit(batch_begin, disk_batch_keys.size());
+                    auto part =
+                        submit(queries, batch_begin, disk_batch_keys.size());
                     if (part.size() != disk_batch_keys.size() - batch_begin) {
                         part.assign(
                             disk_batch_keys.size() - batch_begin,
@@ -1733,7 +1746,7 @@ ErrorCode RealClientL4Extension::execute_session_dfs_range_reads_batch(
                 }
                 return combined;
             } else {
-                return submit(0, disk_batch_keys.size());
+                return submit(queries, 0, disk_batch_keys.size());
             }
         };
         auto disk_results = read_batch();
@@ -2165,17 +2178,17 @@ void RealClientL4Extension::CollectOrphanedSessionPrefetchBuffers(
 // ---- Bucket DFS read entry ----
 
 void RealClientL4Extension::BucketDfsReadHandler(
-    const std::vector<SessionRangeReadRequest>& requests,
+    std::vector<SessionRangeReadRequest>& requests,
     std::vector<int>& results, uint64_t trace_id) {
     if (requests.empty()) return;
 
-    // The caller's vector may reference session state that this read can
-    // retire; operate on an owned copy so chunk processing stays stable.
-    std::vector<SessionRangeReadRequest> owned(requests.begin(),
-                                               requests.end());
+    // The chunk kernel indexes the batch through non-const request pointers.
+    // The caller (the range-read entry) hands over a plan-local vector that
+    // outlives this call, so borrow it in place instead of deep-copying every
+    // request under the lifecycle lock; no request field is modified here.
     std::vector<SessionRangeReadRequest *> entries;
-    entries.reserve(owned.size());
-    for (auto &request : owned) entries.push_back(&request);
+    entries.reserve(requests.size());
+    for (auto &request : requests) entries.push_back(&request);
 
     // The caller (RealClient::execute_session_dfs_range_reads) holds the
     // read lifecycle lock and has already rejected closed or shutting-down

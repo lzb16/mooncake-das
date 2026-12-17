@@ -8396,11 +8396,13 @@ void RealClient::execute_session_dfs_range_reads(
     // Both modes touch client_, the staging arena and the DFS backend under
     // the read lifecycle lock; teardown takes it exclusively before resetting
     // them, and the bucket handler relies on the caller holding it.
+    // requests is non-const only because the bucket chunk kernel indexes the
+    // batch through non-const request pointers; neither branch modifies it.
     std::shared_lock<std::shared_mutex> dfs_read_lock(
         l4_ext_->DfsReadLifecycleMutex());
     if (closed_.load(std::memory_order_acquire) ||
         l4_ext_->DfsReadShuttingDown() || !l4_ext_->HasDfsReadStreamPool()) {
-        for (auto &request : requests) {
+        for (const auto &request : requests) {
             results[request.original_idx] =
                 static_cast<int>(toInt(ErrorCode::TRANSFER_FAIL));
         }
