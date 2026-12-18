@@ -317,14 +317,6 @@ class DistributedStorageBackend
     std::vector<tl::expected<void, ErrorCode>> BatchWriteShard(
         const std::vector<DfsWriteRequest>& requests);
 
-    std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
-        const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchWriteBlocking(
-        const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
-
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
         int64_t bucket_id, const UUID& epoch);
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
@@ -455,6 +447,7 @@ class DistributedStorageBackend
 
     tl::expected<void, ErrorCode> InitBucketModeLocked();
     tl::expected<void, ErrorCode> InitLocked();
+    // Both overloads forward to l4_ext_; the bodies live in the L4 companion.
     tl::expected<void, ErrorCode> ValidateRootIdentity(
         const UUID& guarded_epoch = {}) const;
     tl::expected<void, ErrorCode> ValidateRootIdentity(

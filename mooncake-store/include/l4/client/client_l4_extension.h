@@ -47,37 +47,33 @@ class ClientL4Extension {
     void OnClientStop();
 
     /**
-     * @brief Returns true if L4 owns this BatchPut call (DFS bucket mode).
+     * @brief Returns true when DFS writes take the L4 bucket path.
      *
-     * Uses the effective DFS configuration attached to the client.
+     * True iff the client's DFS storage backend uses the bucket allocator.
+     * Client::SubmitDfsWrites() and Client::SubmitDfsWriteChunk() query this
+     * instead of inlining the allocator type check.
      */
-    bool ShouldHandleBatchPut(const ReplicateConfig& config) const;
+    bool ShouldHandleDfsWrites() const;
 
     /**
-     * @brief L4-side BatchPut entry, invoked when ShouldHandleBatchPut() is true.
+     * @brief Whether a missing DFS allocation may degrade to memory-only
+     * success.
      *
-     * Currently forwards to Client::BatchPutInternal().
+     * Bucket allocator policy: the master may hand out memory-only replicas
+     * when DFS space is exhausted, so FinalizeBatchPut() must not fail such
+     * writes. Mirrors the former inline bucket check at the FinalizeBatchPut()
+     * call sites.
      */
-    std::vector<tl::expected<void, ErrorCode>> BatchPut(
-        const std::vector<ObjectKey>& keys,
-        std::vector<std::vector<Slice>>& batched_slices,
-        const ReplicateConfig& config,
-        const std::function<tl::expected<std::vector<Slice>, ErrorCode>(
-            const std::vector<Slice>&)>& stager,
-        bool group_by_target);
+    bool AllowMemoryOnlyDfsFallback() const;
 
     /**
-     * @brief L4-side BatchUpsert entry, invoked when ShouldHandleBatchPut() is true.
+     * @brief Whether BatchPut skips the foreground checksum so that the L4
+     * write path can compute it from the DFS staging copy.
      *
-     * Currently forwards to Client::BatchUpsertInternal().
+     * Mirrors the former `reuse_dfs_staging` decision in
+     * Client::BatchPutInternal().
      */
-    std::vector<tl::expected<void, ErrorCode>> BatchUpsert(
-        const std::vector<ObjectKey>& keys,
-        std::vector<std::vector<Slice>>& batched_slices,
-        const ReplicateConfig& config,
-        const std::function<tl::expected<std::vector<Slice>, ErrorCode>(
-            const std::vector<Slice>&)>& stager,
-        bool group_by_target);
+    bool ShouldDeferBatchChecksum(const ReplicateConfig& config) const;
 
    private:
     Client* client_;  // non-owning

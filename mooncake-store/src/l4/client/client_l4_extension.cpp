@@ -15,37 +15,26 @@ void ClientL4Extension::OnClientStop() {
     // client lifecycle.
 }
 
-bool ClientL4Extension::ShouldHandleBatchPut(const ReplicateConfig& config) const {
-    // Active routing. Returns true when the call is a DFS bucket
-    // write (dfs_replica_num > 0 + bucket allocator type). The L4 BatchPut
-    // method currently forwards to BatchPutInternal(), so behavior is unchanged
-    // even though the route is now active.
-    if (config.dfs_replica_num == 0) return false;
-    if (!client_->dfs_storage_backend_) return false;
-    return client_->dfs_storage_backend_->GetAllocatorType() ==
-           DfsAllocatorType::BUCKET;
+bool ClientL4Extension::ShouldHandleDfsWrites() const {
+    // Snapshot the backend before inspecting it: the pointer may be swapped
+    // concurrently by SetDfsStorageBackend().
+    const auto backend = client_->dfs_storage_backend_;
+    if (!backend) return false;
+    return backend->GetAllocatorType() == DfsAllocatorType::BUCKET;
 }
 
-std::vector<tl::expected<void, ErrorCode>> ClientL4Extension::BatchPut(
-    const std::vector<ObjectKey>& keys,
-    std::vector<std::vector<Slice>>& batched_slices,
-    const ReplicateConfig& config,
-    const std::function<tl::expected<std::vector<Slice>, ErrorCode>(
-        const std::vector<Slice>&)>& stager,
-    bool group_by_target) {
-    // Forwards to the original DFS bucket write implementation.
-    return client_->BatchPutInternal(keys, batched_slices, config, stager, group_by_target);
+bool ClientL4Extension::AllowMemoryOnlyDfsFallback() const {
+    // Memory-only fallback on DFS exhaustion is a bucket allocator policy.
+    return ShouldHandleDfsWrites();
 }
 
-std::vector<tl::expected<void, ErrorCode>> ClientL4Extension::BatchUpsert(
-    const std::vector<ObjectKey>& keys,
-    std::vector<std::vector<Slice>>& batched_slices,
-    const ReplicateConfig& config,
-    const std::function<tl::expected<std::vector<Slice>, ErrorCode>(
-        const std::vector<Slice>&)>& stager,
-    bool group_by_target) {
-    // Forwards to the original DFS bucket upsert implementation.
-    return client_->BatchUpsertInternal(keys, batched_slices, config, stager, group_by_target);
+bool ClientL4Extension::ShouldDeferBatchChecksum(
+    const ReplicateConfig& config) const {
+    // Same condition as the former `reuse_dfs_staging` in
+    // Client::BatchPutInternal().
+    return client_->object_checksum_enabled_ &&
+           !config.prefer_alloc_in_same_node && config.dfs_replica_num > 0 &&
+           ShouldHandleDfsWrites();
 }
 
 }  // namespace l4

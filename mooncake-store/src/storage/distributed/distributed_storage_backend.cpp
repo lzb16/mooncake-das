@@ -37,19 +37,6 @@ namespace mooncake {
 
 namespace {
 
-tl::expected<uint64_t, ErrorCode> CalculateSliceBytes(
-    std::span<const Slice> slices) {
-    uint64_t total = 0;
-    for (const auto& slice : slices) {
-        if ((slice.ptr == nullptr && slice.size != 0) ||
-            slice.size > std::numeric_limits<uint64_t>::max() - total) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        total += slice.size;
-    }
-    return total;
-}
-
 std::optional<int> ParseShardFileName(std::string_view name) {
     constexpr std::string_view prefix = "dfs_shard_";
     constexpr std::string_view suffix = ".data";
@@ -527,142 +514,34 @@ void DistributedStorageBackend::SubmitBatchIo(
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWrite(
     const std::vector<DfsWriteRequest>& requests) {
-    return BatchWriteBlocking(requests, nullptr);
+    return BatchWrite(requests, nullptr);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWrite(
     const std::vector<DfsWriteRequest>& requests,
     DfsWriteStageTimings* timings) {
-    return BatchWriteBlocking(requests, timings);
-}
-
-std::vector<tl::expected<void, ErrorCode>>
-DistributedStorageBackend::BatchWriteBlocking(
-    const std::vector<DfsWriteRequest>& requests,
-    DfsWriteStageTimings* timings) {
-    std::vector<tl::expected<void, ErrorCode>> results(requests.size());
-    if (timings != nullptr) {
-        *timings = DfsWriteStageTimings{};
-    }
-    const auto stage_start = timings ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
-    const auto stage_us = [&stage_start]() -> uint64_t {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - stage_start)
-                .count());
-    };
-
-    if (!initialized_.load(std::memory_order_acquire)) {
-        if (timings) timings->aborted_before_io = true;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            requests.size(), tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
-    }
-    if (UsesObjectStorage()) {
-        results.assign(requests.size(), tl::expected<void, ErrorCode>{});
-        std::vector<ObjectPutRequest> object_requests;
-        std::vector<std::vector<iovec>> iov_storage;
-        std::vector<size_t> request_indices;
-        object_requests.reserve(requests.size());
-        iov_storage.reserve(requests.size());
-        request_indices.reserve(requests.size());
-        for (size_t index = 0; index < requests.size(); ++index) {
-            const auto& request = requests[index];
-            const auto& desc = request.descriptor;
-            auto total_size = CalculateSliceBytes(request.slices);
-            if (request.slices.empty() || !total_size ||
-                request.slices.size() >
-                    static_cast<size_t>(std::numeric_limits<int>::max()) ||
-                desc.object_size == 0 || *total_size != desc.object_size) {
-                results[index] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
-            auto& iovs = iov_storage.emplace_back();
-            iovs.reserve(request.slices.size());
-            for (const auto& slice : request.slices)
-                iovs.push_back({slice.ptr, slice.size});
-            object_requests.push_back(
-                {request.key, iovs.data(), static_cast<int>(iovs.size())});
-            request_indices.push_back(index);
-        }
-
-        auto object_results =
-            object_storage_adapter_->PutBatch(object_requests);
-        if (object_results.size() != object_requests.size()) {
-            for (size_t index : request_indices) {
-                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-            }
-            return results;
-        }
-        for (size_t index = 0; index < object_results.size(); ++index) {
-            results[request_indices[index]] = std::move(object_results[index]);
-        }
-        return results;
-    }
-
-    if (!initialized_.load(std::memory_order_acquire)) {
-        if (timings) timings->aborted_before_io = true;
-        results.assign(requests.size(),
-                       tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
-        return results;
-    }
-    // Build validated entry payloads first, including the reserved zero
-    // padding, then issue one write per contiguous bounded-size run. SHARD
-    // keeps the original one-request path because its allocator does not
-    // promise contiguity.
-    if (IsBucketMode()) {
-        if (requests.empty()) return results;
-        const auto epoch = requests.front().descriptor.MasterEpoch();
-        if (std::any_of(requests.begin(), requests.end(),
-                        [&](const auto& request) {
-                            return request.descriptor.MasterEpoch() != epoch;
-                        })) {
-            results.assign(requests.size(),
-                           tl::make_unexpected(ErrorCode::INVALID_PARAMS));
-            if (timings != nullptr) {
-                timings->aborted_before_io = true;
-                timings->epoch_validate_us = stage_us();
-            }
-            return results;
-        }
-        auto guard = AcquireBucketEpoch(epoch);
-        if (!guard) {
-            results.assign(requests.size(), tl::make_unexpected(guard.error()));
-            if (timings != nullptr) {
-                timings->aborted_before_io = true;
-                timings->epoch_validate_us = stage_us();
-            }
-            return results;
-        }
-        auto validated = ValidateRootIdentity(epoch);
-        if (!validated) {
-            results.assign(requests.size(),
-                           tl::make_unexpected(validated.error()));
-            if (timings != nullptr) {
-                timings->aborted_before_io = true;
-                timings->epoch_validate_us = stage_us();
-            }
-            return results;
-        }
-        if (timings != nullptr) {
-            timings->epoch_validate_us = stage_us();
-        }
-        return BatchWriteBucket(requests, timings);
-    }
-    auto validated = ValidateRootIdentity();
-    if (!validated) {
-        results.assign(requests.size(), tl::make_unexpected(validated.error()));
-        if (timings != nullptr) {
-            timings->aborted_before_io = true;
-            timings->epoch_validate_us = stage_us();
-        }
-        return results;
-    }
-    if (timings != nullptr) {
-        timings->epoch_validate_us = stage_us();
+    // Object storage and bucket writes are owned by the L4 companion; shard
+    // writes stay on the mainline synchronous path.
+    if (UsesObjectStorage() || IsBucketMode()) {
+        return l4_ext_->BucketBatchWrite(requests, timings);
     }
     return BatchWriteShard(requests);
+}
+
+tl::expected<std::shared_lock<std::shared_mutex>, ErrorCode>
+DistributedStorageBackend::AcquireBucketEpoch(const UUID& epoch) {
+    return l4_ext_->AcquireBucketEpoch(epoch);
+}
+
+tl::expected<void, ErrorCode> DistributedStorageBackend::ValidateRootIdentity(
+    const UUID& guarded_epoch) const {
+    return l4_ext_->ValidateRootIdentity(guarded_epoch);
+}
+
+tl::expected<void, ErrorCode> DistributedStorageBackend::ValidateRootIdentity(
+    const DfsRootBinding& binding, const std::string& root) const {
+    return l4_ext_->ValidateRootIdentity(binding, root);
 }
 
 std::vector<tl::expected<void, ErrorCode>>

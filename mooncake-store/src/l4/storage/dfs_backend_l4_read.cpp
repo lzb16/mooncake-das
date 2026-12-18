@@ -400,14 +400,14 @@ void DistributedStorageBackendL4Extension::BatchReadBucket(
                   tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE));
         return;
     }
-    auto guard = backend_->AcquireBucketEpoch(epoch);
+    auto guard = AcquireBucketEpoch(epoch);
     if (!guard) {
         std::fill(results.begin(), results.end(),
                   tl::make_unexpected(guard.error()));
         return;
     }
 
-    auto validated = backend_->ValidateRootIdentity(epoch);
+    auto validated = ValidateRootIdentity(epoch);
     if (!validated) {
         std::fill(results.begin(), results.end(),
                   tl::make_unexpected(validated.error()));
@@ -807,7 +807,7 @@ DistributedStorageBackendL4Extension::BatchReadBlocking(
         return results;
     }
     if (!backend_->IsBucketMode()) {
-        auto validated = backend_->ValidateRootIdentity();
+        auto validated = ValidateRootIdentity();
         if (!validated) {
             std::fill(results.begin(), results.end(),
                       tl::make_unexpected(validated.error()));
