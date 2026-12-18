@@ -27,6 +27,10 @@
 
 namespace mooncake {
 
+namespace l4::storage {
+class DistributedStorageBackendL4Extension;
+}
+
 // Filesystem mode is the descriptor-based shard/offset DFS data path. Object
 // storage remains a separate, logical-key-oriented I/O mode.
 enum class DistributedStorageMode {
@@ -85,6 +89,8 @@ class DistributedStorageBackend
     : public StorageBackendInterface,
       public std::enable_shared_from_this<DistributedStorageBackend> {
    public:
+    friend class l4::storage::DistributedStorageBackendL4Extension;
+
     DistributedStorageBackend(
         const FileStorageConfig& file_storage_config,
         const DistributedStorageConfig& distributed_config,
@@ -110,6 +116,10 @@ class DistributedStorageBackend
         return storage_mode_ == DistributedStorageMode::kObjectStorage;
     }
 
+    // Inflight byte limit enforced by the L4 read pipeline's admission. Only
+    // bucket requests pass that admission; object storage reports no limit,
+    // and plain shard reads via the public BatchRead() keep the v0.3.14
+    // behaviour without admission, so this limit does not apply to them.
     uint64_t BatchReadAdmissionByteLimit() const {
         return UsesObjectStorage()
                    ? std::numeric_limits<uint64_t>::max()
@@ -201,12 +211,13 @@ class DistributedStorageBackend
         return distributed_config_.allocator_type;
     }
 
-    void SetBatchTimeoutFixedMs(uint64_t timeout_ms) {
-        batch_timeout_fixed_ms_.store(timeout_ms, std::memory_order_release);
+    // L4 companion (bucket DFS I/O). Never null: created in the constructor.
+    l4::storage::DistributedStorageBackendL4Extension& GetL4Extension() const {
+        return *l4_ext_;
     }
-    [[nodiscard]] uint64_t GetBatchTimeoutFixedMs() const {
-        return batch_timeout_fixed_ms_.load(std::memory_order_acquire);
-    }
+
+    void SetBatchTimeoutFixedMs(uint64_t timeout_ms);
+    [[nodiscard]] uint64_t GetBatchTimeoutFixedMs() const;
 
     tl::expected<size_t, ErrorCode> InvalidateAllBucketFds();
     // Configured before I/O starts; consulted on epoch changes and cache
@@ -225,6 +236,9 @@ class DistributedStorageBackend
     tl::expected<bool, ErrorCode> CleanupBucketFd(int64_t bucket_id);
 
    private:
+    std::unique_ptr<l4::storage::DistributedStorageBackendL4Extension>
+        l4_ext_;
+
     struct ShardFile {
         std::string path;
         int read_fd = -1;
@@ -317,20 +331,6 @@ class DistributedStorageBackend
     std::vector<tl::expected<void, ErrorCode>> BatchWriteShard(
         const std::vector<DfsWriteRequest>& requests);
 
-    std::vector<tl::expected<void, ErrorCode>> BatchReadShard(
-        const std::vector<DfsReadRequest>& requests);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchReadBlocking(
-        const std::vector<DfsReadRequest>& requests);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
-        const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
-
-    std::vector<tl::expected<void, ErrorCode>> BatchWriteBlocking(
-        const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
-
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
         int64_t bucket_id, BucketOpenBatch& batch);
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
@@ -389,6 +389,10 @@ class DistributedStorageBackend
         const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results);
 
+    // Shard-replica implementation behind BatchRead(); bucket and object
+    // storage requests are routed to the L4 companion first.
+    std::vector<tl::expected<void, ErrorCode>> BatchReadShard(
+        const std::vector<DfsReadRequest>& requests);
     tl::expected<ResolvedTarget, ErrorCode> ResolveBufferedReadFallback(
         const DfsReadRequest& request);
 
@@ -409,26 +413,15 @@ class DistributedStorageBackend
         const std::vector<DfsReadRequest>& requests,
         std::vector<tl::expected<void, ErrorCode>>& results);
 
-    ErrorCode AcquireInflightReadUntil(
-        uint64_t bytes, std::chrono::steady_clock::time_point deadline);
-    void ReleaseInflightRead(uint64_t bytes);
-    void SetDfsReadTimedOut(bool timed_out);
-
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
     std::unique_ptr<ObjectStorageAdapter> object_storage_adapter_;
     DistributedStorageConfig distributed_config_;
-    std::atomic<uint64_t> batch_timeout_fixed_ms_;
     std::shared_ptr<const DfsRootBinding> root_binding_;
     std::function<tl::expected<std::string, ErrorCode>()> root_identity_provider_;
     std::string root_dir_;
     std::string health_probe_path_prefix_;
     std::string active_health_probe_path_;
     uint64_t health_probe_generation_{0};
-    std::atomic<bool> dfs_read_timed_out_{false};
-    mutable std::mutex inflight_read_mutex_;
-    std::condition_variable inflight_read_cv_;
-    uint64_t inflight_read_batches_{0};
-    uint64_t inflight_read_bytes_{0};
     std::mutex health_probe_write_mutex_;
     std::string canonical_root_dir_;
     std::mutex shard_files_mutex_;
@@ -468,6 +461,7 @@ class DistributedStorageBackend
 
     tl::expected<void, ErrorCode> InitBucketModeLocked();
     tl::expected<void, ErrorCode> InitLocked();
+    // Both overloads forward to l4_ext_; the bodies live in the L4 companion.
     tl::expected<void, ErrorCode> ValidateRootIdentity(
         const UUID& guarded_epoch = {}) const;
     tl::expected<void, ErrorCode> ValidateRootIdentity(

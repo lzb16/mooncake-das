@@ -1,6 +1,5 @@
 #pragma once
 
-#include "real_client.h"
 #include "device/accelerator_registry.h"
 #include "ext/ahe_loader.h"
 #include "ext/mooncake_private_ext_abi.h"
@@ -13,7 +12,10 @@
 #include <memory>
 #include <mutex>
 
+#include <glog/logging.h>
+
 namespace mooncake {
+namespace l4 {
 
 // Public façade over the accelerator host-to-device extension.
 //
@@ -23,7 +25,7 @@ namespace mooncake {
 // drains every handle on shutdown. When no provider is loaded the leases stay
 // usable: the caller falls back to the public per-range copy on the implicit
 // stream.
-class RealClient::DfsH2dStreamPool {
+class DfsH2dStreamPool {
    private:
     struct DeviceKey {
         const device::AcceleratorDevice *device = nullptr;
@@ -182,4 +184,5 @@ class RealClient::DfsH2dStreamPool {
     bool shutdown_succeeded_ = true;
 };
 
+}  // namespace l4
 }  // namespace mooncake
