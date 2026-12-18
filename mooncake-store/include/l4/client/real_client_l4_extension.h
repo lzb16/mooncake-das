@@ -94,9 +94,12 @@ class RealClientL4Extension {
     // rejected a closed or shutting-down client; the handler does not lock.
     // trace_id is minted by the range-read entry and shared by its summary
     // line and the chunk logs emitted here.
-    void BucketDfsReadHandler(
-        const std::vector<SessionRangeReadRequest>& requests,
-        std::vector<int>& results, uint64_t trace_id);
+    // requests is non-const only because the chunk kernel indexes the batch
+    // through non-const request pointers (the interface the session prefetch
+    // path already uses); no request field is modified and the vector is
+    // borrowed in place rather than copied under the lifecycle lock.
+    void BucketDfsReadHandler(std::vector<SessionRangeReadRequest>& requests,
+                              std::vector<int>& results, uint64_t trace_id);
 
     // ---- RealClient public API forwarding ----
     void SetDfsReadChunkSize(size_t chunk_size);
