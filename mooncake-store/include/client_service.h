@@ -1043,6 +1043,24 @@ class Client {
         return metrics_ ? &metrics_->dfs_metric : nullptr;
     }
 
+    /**
+     * @brief Reports DFS buckets whose files are missing so the master can
+     * invalidate them. Reports are deduplicated by bucket id; an empty list is
+     * a no-op.
+     */
+    void ReportDfsMissingBuckets(std::vector<DfsMissingBucketReport> reports);
+
+    // Reads a sub-batch of already-selected DFS replicas on behalf of callers
+    // that own the session view (the L4 session kernel). Applies the same
+    // policy gate, metrics, checksum verification, missing-bucket report and
+    // single stale-handle re-query retry as BatchGet(); never re-selects the
+    // replica and keeps the caller's slices, buffer owners and indices.
+    std::vector<tl::expected<void, ErrorCode>> BatchReadSelectedDfsReplicas(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const std::vector<std::shared_ptr<void>>& dfs_buffer_owners);
+
     [[nodiscard]] std::string GetTransportEndpoint() {
         return transfer_engine_->getLocalIpAndPort();
     }
@@ -1203,6 +1221,9 @@ class Client {
         const std::vector<Replica::Descriptor>& replicas,
         const std::vector<Slice>& windows,
         const std::vector<uint64_t>& value_offsets);
+
+    // DFS storage backend owned by this client. Null until DFS is set up.
+    std::shared_ptr<DistributedStorageBackend> GetDfsStorageBackend() const;
 
    protected:
     /**

@@ -1,5 +1,6 @@
 #include "l4/distributed_storage_internal.h"
 #include "l4/storage/dfe_io_internal.h"
+#include "l4/storage/dfs_backend_l4_extension.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/dfs_log_limiter.h"
 
@@ -273,7 +274,7 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeRead() {
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
     }
-    SetDfsReadTimedOut(false);
+    l4_ext_->SetDfsReadTimedOut(false);
     return {};
 }
 
@@ -1124,65 +1125,6 @@ DistributedStorageBackend::BatchWriteBucket(
     for (size_t i = 0; i < prepared.size(); ++i) write_one(i);
     if (timings != nullptr) timings->io_us = stage_us() - prepare_us;
     return results;
-}
-
-ErrorCode DistributedStorageBackend::AcquireInflightReadUntil(
-    uint64_t bytes, std::chrono::steady_clock::time_point deadline) {
-    if (bytes > distributed_config_.batch_get_max_inflight_bytes) {
-        return ErrorCode::DFS_BATCH_GET_ADMISSION_TIMEOUT;
-    }
-
-    std::unique_lock lock(inflight_read_mutex_);
-    const auto capacity_available = [this, bytes] {
-        return inflight_read_batches_ <
-                   distributed_config_.batch_get_max_inflight_batches &&
-               inflight_read_bytes_ <=
-                   distributed_config_.batch_get_max_inflight_bytes - bytes;
-    };
-    const auto capacity_available_or_dfs_timed_out =
-        [this, &capacity_available] {
-            return capacity_available() ||
-                   dfs_read_timed_out_.load(std::memory_order_acquire);
-        };
-    while (true) {
-        if (dfs_read_timed_out_.load(std::memory_order_acquire)) {
-            return ErrorCode::DFS_BATCH_GET_TIMEOUT;
-        }
-        if (capacity_available()) {
-            ++inflight_read_batches_;
-            inflight_read_bytes_ += bytes;
-            return ErrorCode::OK;
-        }
-        if (deadline == std::chrono::steady_clock::time_point::max()) {
-            inflight_read_cv_.wait(lock,
-                                   capacity_available_or_dfs_timed_out);
-        } else if (!inflight_read_cv_.wait_until(
-                       lock, deadline, capacity_available_or_dfs_timed_out)) {
-            return ErrorCode::DFS_BATCH_GET_ADMISSION_TIMEOUT;
-        }
-    }
-}
-
-void DistributedStorageBackend::ReleaseInflightRead(uint64_t bytes) {
-    {
-        std::lock_guard lock(inflight_read_mutex_);
-        CHECK_GT(inflight_read_batches_, 0);
-        CHECK_GE(inflight_read_bytes_, bytes);
-        --inflight_read_batches_;
-        inflight_read_bytes_ -= bytes;
-    }
-    inflight_read_cv_.notify_all();
-}
-
-void DistributedStorageBackend::SetDfsReadTimedOut(bool timed_out) {
-    {
-        // Serialize latch changes with admission so a request cannot acquire a
-        // slot between observing the old latch value and incrementing the
-        // in-flight counters.
-        std::lock_guard lock(inflight_read_mutex_);
-        dfs_read_timed_out_.store(timed_out, std::memory_order_release);
-    }
-    inflight_read_cv_.notify_all();
 }
 
 tl::expected<void, ErrorCode>
