@@ -1,5 +1,6 @@
 #include "master_service.h"
 #include "config/replica_selection_config.h"
+#include "l4/master/master_l4_extension.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_probe_gc.h"
@@ -115,13 +116,6 @@ bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
     }
     return allocated_memory_replicas == config.replica_num &&
            allocated_nof_replicas == config.nof_replica_num;
-}
-
-bool IsDfsReplicaFallbackError(ErrorCode error) {
-    return error == ErrorCode::FILE_OPEN_FAIL ||
-           error == ErrorCode::FILE_WRITE_FAIL ||
-           error == ErrorCode::NO_AVAILABLE_HANDLE ||
-           error == ErrorCode::DFS_SERVICE_UNAVAILABLE;
 }
 
 std::optional<ErrorCode> InitialDfsReplicaFallbackReason(
@@ -472,7 +466,7 @@ struct MasterService::KvcsDfsEviction {
             const eviction::Plan& plan,
             const eviction::Report& report) override {
             auto deleted =
-                service_.dfs_kvcs_capacity_provider_->DeleteObject(hold.key());
+                service_.l4_ext_->GetDfsKvcsCapacityProvider()->DeleteObject(hold.key());
             if (deleted) return metadata_.Apply(ns, hold, plan, report);
             ++failures_;
             LOG(ERROR) << "KVCS DFS watermark provider delete failed, key="
@@ -586,55 +580,51 @@ MasterService::MasterService(const MasterServiceConfig& config)
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
           }) {
-    dfs_epoch_history_.push_back(generate_uuid());
-    dfs_snapshot_epoch_.store(&dfs_epoch_history_.back(),
-                              std::memory_order_release);
-    dfs_heartbeat_interval_seconds_.store(
-        std::max<uint32_t>(
-            Environ::ReadOr(
-                FileStorageEnvironmentVariables::
-                    MOONCAKE_OFFLOAD_DFS_HEARTBEAT_INTERVAL_SECONDS,
-                uint32_t{30}),
-            1),
-        std::memory_order_release);
-    dfs_batch_timeout_fixed_ms_.store(
+    // L4 companion object: created unconditionally (D2: no feature switch).
+    // Behavior-neutral companion object for L4-specific state.
+    l4_ext_ = std::make_unique<l4::MasterL4Extension>(this);
+    l4_ext_->SetDfsSnapshotEpoch(generate_uuid());
+    l4_ext_->SetDfsHeartbeatIntervalSeconds(std::max<uint32_t>(
         Environ::ReadOr(
-            DistributedStorageEnvironmentVariables::
-                MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS,
-            kDefaultDfsBatchTimeoutFixedMs),
-        std::memory_order_release);
-    dfs_root_guard_interval_ = std::chrono::seconds(std::max(
+            FileStorageEnvironmentVariables::
+                MOONCAKE_OFFLOAD_DFS_HEARTBEAT_INTERVAL_SECONDS,
+            uint32_t{30}),
+        1));
+    l4_ext_->SetDfsBatchTimeoutFixedMs(Environ::ReadOr(
+        DistributedStorageEnvironmentVariables::
+            MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS,
+        kDefaultDfsBatchTimeoutFixedMs));
+    l4_ext_->SetDfsRootGuardInterval(std::chrono::seconds(std::max(
         Environ::ReadOr(
             DistributedStorageEnvironmentVariables::
                 MOONCAKE_DFS_ROOT_GUARD_INTERVAL_SECONDS,
             5),
-        1));
-    dfs_health_probe_ttl_ =
+        1)));
+    l4_ext_->SetDfsHealthProbeTtl(
         std::chrono::seconds(dfs_probe_gc::NormalizeDurationSeconds(
             "MOONCAKE_DFS_HEALTH_PROBE_TTL_SECONDS",
             Environ::ReadOr(DistributedStorageEnvironmentVariables::
                                 MOONCAKE_DFS_HEALTH_PROBE_TTL_SECONDS,
-                            3600)));
-    dfs_health_probe_cleanup_interval_ =
+                            3600))));
+    l4_ext_->SetDfsHealthProbeCleanupInterval(
         std::chrono::seconds(dfs_probe_gc::NormalizeDurationSeconds(
             "MOONCAKE_DFS_HEALTH_PROBE_CLEANUP_INTERVAL_SECONDS",
             Environ::ReadOr(DistributedStorageEnvironmentVariables::
                                 MOONCAKE_DFS_HEALTH_PROBE_CLEANUP_INTERVAL_SECONDS,
-                            7200)));
+                            7200))));
     // Defer the first scan, including the one-time legacy-root scan, until a
     // full configured cleanup interval has elapsed.
-    next_dfs_health_probe_cleanup_ = std::chrono::steady_clock::now() +
-                                     dfs_health_probe_cleanup_interval_;
+    l4_ext_->NextDfsHealthProbeCleanupRef() =
+        std::chrono::steady_clock::now() +
+        l4_ext_->GetDfsHealthProbeCleanupInterval();
     LOG(INFO) << "DFS write-probe cleanup initialized, ttl_seconds="
-              << dfs_health_probe_ttl_.count() << ", interval_seconds="
-              << dfs_health_probe_cleanup_interval_.count();
+              << l4_ext_->GetDfsHealthProbeTtl().count()
+              << ", interval_seconds="
+              << l4_ext_->GetDfsHealthProbeCleanupInterval().count();
     LOG(INFO) << "DFS heartbeat interval initialized to "
-              << dfs_heartbeat_interval_seconds_.load(
-                     std::memory_order_acquire)
-              << "s";
+              << l4_ext_->GetDfsHeartbeatIntervalSeconds() << "s";
     LOG(INFO) << "DFS batch timeout fixed budget initialized to "
-              << dfs_batch_timeout_fixed_ms_.load(std::memory_order_acquire)
-              << "ms";
+              << l4_ext_->GetDfsBatchTimeoutFixedMs() << "ms";
 
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
@@ -860,7 +850,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // normally instead of encountering joinable thread destructors.
     client_offboarding_worker_.Start();
     VLOG(1) << "action=start_client_offboarding_worker";
-    if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    if (l4_ext_->HasDfsKvcsCapacityProvider()) kvcs_capacity_refresh_worker_.Start();
     if (enable_dfs_bucket_recovery_) dfs_metadata_flush_worker_->Start();
 
     eviction_running_ = true;
@@ -935,11 +925,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
             << static_cast<int>(result);
         VLOG(1) << "action=start_cxl_global_allocator";
     }
-    if (dfs_retry_needed_.load(std::memory_order_acquire)) {
-        dfs_retry_running_.store(true, std::memory_order_release);
-        dfs_retry_thread_ =
-            std::thread(&MasterService::DfsAllocatorRetryThreadFunc, this);
-    }
+    l4_ext_->StartDfsRetryThreadIfNeeded();
 }
 
 tl::expected<int, ErrorCode> MasterService::GetDfsShardCount() const {
@@ -958,8 +944,7 @@ tl::expected<int, ErrorCode> MasterService::ExpandDfsShards(int shard_count) {
 
 MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     const MasterServiceConfig& config) {
-    dfs_restore_from_bucket_metadata_ =
-        !config.enable_ha;
+    l4_ext_->SetRestoreFromBucketMetadata(!config.enable_ha);
     auto dfs_config = DistributedStorageConfig::FromEnvironment();
     dfs_config.bucket_recovery_enabled = enable_dfs_bucket_recovery_;
     const bool dfs_enabled = DfsEnablementConfig::FromEnvironment().enabled ||
@@ -971,7 +956,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         std::memory_order_release);
     if (!dfs_enabled) {
         enable_dfs_.store(false, std::memory_order_release);
-        dfs_retry_needed_.store(false, std::memory_order_release);
+        l4_ext_->NotifyDfsRetryNeeded(false);
         return DfsInitResult::kDisabled;
     }
 
@@ -981,28 +966,28 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         throw std::invalid_argument("DFS is incompatible with oplog recovery");
     }
 
-    dfs_bucket_low_utilization_threshold_ =
-        dfs_config.low_utilization_threshold;
-    dfs_bucket_low_utilization_evictions_per_tick_ =
-        dfs_config.low_utilization_evictions_per_tick;
-    dfs_bucket_low_utilization_attempts_per_tick_ =
-        dfs_config.low_utilization_eviction_attempts_per_tick;
+    l4_ext_->SetDfsBucketLowUtilizationThreshold(
+        dfs_config.low_utilization_threshold);
+    l4_ext_->SetDfsBucketLowUtilizationEvictionsPerTick(
+        dfs_config.low_utilization_evictions_per_tick);
+    l4_ext_->SetDfsBucketLowUtilizationAttemptsPerTick(
+        dfs_config.low_utilization_eviction_attempts_per_tick);
     constexpr int kMaxDfsEvictionConcurrency = 64;
     if (dfs_config.eviction_concurrency < 0) {
         LOG(WARNING) << "Invalid MOONCAKE_DFS_EVICTION_CONCURRENCY="
                      << dfs_config.eviction_concurrency
                      << "; clamping to 1 (inline)";
-        dfs_eviction_concurrency_ = 1;
+        l4_ext_->SetDfsEvictionConcurrency(1);
     } else if (dfs_config.eviction_concurrency == 0) {
-        dfs_eviction_concurrency_ = 1;
+        l4_ext_->SetDfsEvictionConcurrency(1);
     } else if (dfs_config.eviction_concurrency > kMaxDfsEvictionConcurrency) {
         LOG(WARNING) << "MOONCAKE_DFS_EVICTION_CONCURRENCY="
                      << dfs_config.eviction_concurrency
                      << " exceeds max " << kMaxDfsEvictionConcurrency
                      << "; clamping to " << kMaxDfsEvictionConcurrency;
-        dfs_eviction_concurrency_ = kMaxDfsEvictionConcurrency;
+        l4_ext_->SetDfsEvictionConcurrency(kMaxDfsEvictionConcurrency);
     } else {
-        dfs_eviction_concurrency_ = dfs_config.eviction_concurrency;
+        l4_ext_->SetDfsEvictionConcurrency(dfs_config.eviction_concurrency);
     }
     if (!dfs_config.allocator_type_valid) {
         // An unknown allocator type is a configuration error, not something to
@@ -1015,7 +1000,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         LOG(ERROR) << "Currently, DFS backend is not supported in "
                       "multi-tenant mode";
         enable_dfs_ = false;
-        dfs_retry_needed_.store(false, std::memory_order_release);
+        l4_ext_->NotifyDfsRetryNeeded(false);
         return DfsInitResult::kPermanentFailure;
     }
 
@@ -1050,11 +1035,11 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
             use_kvcs_ = false;
             return DfsInitResult::kPermanentFailure;
         }
-        dfs_kvcs_capacity_provider_ = std::move(*provider);
-        dfs_kvcs_capacity_check_interval_ = dfs_config.eviction_check_interval;
-        dfs_kvcs_eviction_enabled_ = dfs_config.eviction_enabled;
-        dfs_kvcs_eviction_high_watermark_ = dfs_config.eviction_high_watermark;
-        dfs_kvcs_eviction_low_watermark_ = dfs_config.eviction_low_watermark;
+        l4_ext_->SetDfsKvcsCapacityProvider(std::move(*provider));
+        l4_ext_->SetDfsKvcsCapacityCheckInterval(dfs_config.eviction_check_interval);
+        l4_ext_->SetDfsKvcsEvictionEnabled(dfs_config.eviction_enabled);
+        l4_ext_->SetDfsKvcsEvictionHighWatermark(dfs_config.eviction_high_watermark);
+        l4_ext_->SetDfsKvcsEvictionLowWatermark(dfs_config.eviction_low_watermark);
         InitKvcsDfsEviction();
         LOG(INFO) << "KVCS distributed object storage initialized without "
                      "DFS extent allocator, config={"
@@ -1064,7 +1049,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
 
     if (!dfs_config.ValidateForAllocator()) {
         enable_dfs_ = false;
-        dfs_retry_needed_.store(false, std::memory_order_release);
+        l4_ext_->NotifyDfsRetryNeeded(false);
         return DfsInitResult::kPermanentFailure;
     }
     if (!PrepareDfsRootForInitialization(dfs_config)) {
@@ -1085,7 +1070,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     }
 
     auto init_result =
-        bucket_allocator && dfs_restore_from_bucket_metadata_
+        bucket_allocator && l4_ext_->ShouldRestoreFromBucketMetadata()
             ? bucket_allocator->InitWithDeferredRecovery(dfs_config)
             : allocator->Init(dfs_config);
     if (!init_result) {
@@ -1100,15 +1085,16 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         // The root has already been verified. Keep valid client configuration
         // available on transient allocator failures, but never enable DFS I/O.
         const bool permanent =
-            (init_result.error() == ErrorCode::INVALID_PARAMS ||
-             init_result.error() == ErrorCode::NOT_SUPPORTED);
+            init_result.error() == ErrorCode::INVALID_PARAMS ||
+            init_result.error() == ErrorCode::NOT_SUPPORTED;
+        l4_ext_->NotifyDfsRetryNeeded(!permanent);
         if (bucket_allocator && dfs_config.bucket_recovery_enabled) {
             RecordDfsBucketRecoveryOutcome(init_result.error());
         }
-        dfs_retry_needed_.store(!permanent, std::memory_order_release);
         if (bucket_allocator && !permanent) {
             SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kUnavailable);
-            if (InitializeDfsRootGuard(dfs_config.fsdir, dfs_root_identity_)) {
+            if (InitializeDfsRootGuard(dfs_config.fsdir,
+                                       l4_ext_->GetDfsRootIdentity())) {
                 LOG(WARNING) << "DFS allocator unavailable; allowing memory-only "
                                 "client initialization, root=" << dfs_config.fsdir;
             }
@@ -1117,7 +1103,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
                          : DfsInitResult::kRetryableFailure;
     }
 
-    if (!InitializeDfsRootGuard(dfs_config.fsdir, dfs_root_identity_)) {
+    if (!InitializeDfsRootGuard(dfs_config.fsdir,
+                                l4_ext_->GetDfsRootIdentity())) {
         static DfsLogLimiter guard_log_limiter;
         if (auto suppressed = guard_log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to initialize DFS root file guard for "
@@ -1128,22 +1115,26 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         if (bucket_allocator && dfs_config.bucket_recovery_enabled) {
             RecordDfsBucketRecoveryOutcome(ErrorCode::FILE_READ_FAIL);
         }
-        dfs_retry_needed_.store(true, std::memory_order_release);
+        l4_ext_->NotifyDfsRetryNeeded(true);
         return DfsInitResult::kRetryableFailure;
     }
 
-    dfs_allocator_owner_ = std::move(allocator);
+    // Publish the allocator before recovery because the recovery helper uses
+    // the member pointer when releasing stale recovered extents.
+    DfsAllocatorInterface* allocator_ptr = allocator.get();
+    l4_ext_->SetDfsAllocatorOwner(std::move(allocator));
     shard_allocator_ = shard_allocator;
-    bucket_allocator_.store(bucket_allocator.get());
-    dfs_allocator_.store(dfs_allocator_owner_.get());
+    l4_ext_->SetBucketAllocator(bucket_allocator.get());
+    l4_ext_->SetDfsAllocator(allocator_ptr);
 
     if (bucket_allocator) {
         dfs_eviction_worker_pool_.Start(
-            static_cast<size_t>(dfs_eviction_concurrency_));
+            static_cast<size_t>(l4_ext_->GetDfsEvictionConcurrency()));
     }
     if (bucket_allocator && bucket_allocator->HasRecoveryData()) {
         StartDfsBucketRecovery(bucket_allocator,
-                               dfs_restore_from_bucket_metadata_, dfs_config);
+                               l4_ext_->ShouldRestoreFromBucketMetadata(),
+                               dfs_config);
     } else {
         if (bucket_allocator) {
             // In HA, object metadata is owned by snapshot restore and replay.
@@ -1153,7 +1144,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kInactive);
         enable_dfs_.store(true, std::memory_order_release);
     }
-    dfs_retry_needed_.store(false, std::memory_order_release);
+    l4_ext_->NotifyDfsRetryNeeded(false);
     ReleaseDfsRecoveryWritesIfFinished();
 
     LOG(INFO) << "DFS allocator initialized, type="
@@ -1164,9 +1155,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
 }
 
 MasterService::~MasterService() {
-    dfs_retry_running_.store(false, std::memory_order_release);
-    dfs_retry_cv_.notify_all();
-    if (dfs_retry_thread_.joinable()) dfs_retry_thread_.join();
+    // Give the L4 companion a chance to stop L4-owned threads first.
+    if (l4_ext_) l4_ext_->OnMasterStop();
     // Stop and join the threads
     eviction_running_ = false;
     client_monitor_running_ = false;
@@ -1264,17 +1254,17 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         .nof = nof_segment_manager_.GetUsageSnapshot(),
         .dfs = {},
     };
-    auto* allocator = dfs_allocator_.get();
-    if (enable_dfs_ && allocator && allocator->IsInitialized()) {
+    if (enable_dfs_ && l4_ext_->HasDfsAllocator() &&
+        l4_ext_->GetDfsAllocator()->IsInitialized()) {
         snapshot.dfs = {
             .enabled = true,
-            .used_bytes = allocator->GetUsedBytes(),
-            .capacity_bytes = allocator->GetTotalCapacity(),
-            .file_count = allocator->GetFileCount(),
+            .used_bytes = l4_ext_->GetDfsAllocator()->GetUsedBytes(),
+            .capacity_bytes = l4_ext_->GetDfsAllocator()->GetTotalCapacity(),
+            .file_count = l4_ext_->GetDfsAllocator()->GetFileCount(),
         };
-    } else if (enable_dfs_ && dfs_kvcs_capacity_provider_) {
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        snapshot.dfs = dfs_kvcs_usage_;
+    } else if (enable_dfs_ && l4_ext_->HasDfsKvcsCapacityProvider()) {
+        std::lock_guard lock(l4_ext_->DfsKvcsUsageMutexRef());
+        snapshot.dfs = l4_ext_->GetDfsKvcsUsage();
     }
     return snapshot;
 }
@@ -3589,8 +3579,9 @@ bool MasterService::ShouldDiscardStandbyDfsReplica(
     const DistributedFSDescriptor& descriptor) const {
     return !use_kvcs_ &&
            (!enable_dfs_bucket_recovery_ ||
-            (bucket_allocator_ && bucket_allocator_->IsRecoveryIsolatedBucket(
-                                      descriptor.shard_idx)));
+            (l4_ext_->GetBucketAllocator() &&
+             l4_ext_->GetBucketAllocator()->IsRecoveryIsolatedBucket(
+                 descriptor.shard_idx)));
 }
 
 void MasterService::NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
@@ -3874,7 +3865,7 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                                             local_disk_desc.client_id)));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
-                if ((!use_kvcs_ && (!enable_dfs_bucket_recovery_ || !bucket_allocator_)) ||
+                if ((!use_kvcs_ && (!enable_dfs_bucket_recovery_ || !l4_ext_->HasBucketAllocator())) ||
                     dfs_desc.object_size != standby_meta.size) {
                     NoteLegacyStandbyRejection(ctx, entry,
                                                "invalid_dfs_descriptor");
@@ -4460,7 +4451,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         ++dropped_stale_replica_count;
                         continue;
                     }
-                    if ((!use_kvcs_ && !bucket_allocator_) ||
+                    if ((!use_kvcs_ && !l4_ext_->HasBucketAllocator()) ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)
                             << "RestoreFromStandbySnapshot: invalid DFS "
@@ -5024,7 +5015,7 @@ std::vector<Replica::Descriptor> MasterService::GetReadableReplicaDescriptors(
 bool MasterService::IsReplicaReadable(const Replica& replica) const {
     return IsReplicaReadableForGet(replica) &&
            (!replica.is_dfs_replica() ||
-            (dfs_filter_mode_.load(std::memory_order_acquire) & 1) == 0);
+            (l4_ext_->GetDfsFilterMode() & 1) == 0);
 }
 
 bool MasterService::HasReadableReplica(const ObjectMetadata& metadata) const {
@@ -5167,10 +5158,11 @@ auto MasterService::GetReplicaList(const std::string& key,
 
 void MasterService::UpdateDfsAccess(
     const std::string& key, const std::vector<Replica::Descriptor>& replicas) {
-    if (!dfs_allocator_) return;
+    if (!l4_ext_->HasDfsAllocator()) return;
     for (const auto& replica : replicas) {
         if (replica.is_dfs_replica()) {
-            dfs_allocator_->UpdateAccess(key, replica.get_dfs_descriptor());
+            l4_ext_->GetDfsAllocator()->UpdateAccess(
+                key, replica.get_dfs_descriptor());
         }
     }
 }
@@ -5339,7 +5331,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     ReadFollowUps follow_ups;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    ImmutableBucketAllocator::BatchScope batch_scope(bucket_allocator_.get());
+    ImmutableBucketAllocator::BatchScope batch_scope(l4_ext_->GetBucketAllocator());
     for (size_t i = 0; i < keys.size(); ++i) {
         MasterMetricManager::instance().inc_total_get_nums();
         {
@@ -5612,8 +5604,8 @@ auto MasterService::AllocateReplicas(const std::string& key,
                                   ReplicaStatus::PROCESSING);
         } else if (preallocated_dfs) {
             replicas.emplace_back(preallocated_dfs->descriptor, ReplicaStatus::PROCESSING);
-        } else if (!DfsWriteAllowed() || !dfs_allocator_ ||
-                   !dfs_allocator_->IsInitialized()) {
+        } else if (!DfsWriteAllowed() || !l4_ext_->HasDfsAllocator() ||
+                   !l4_ext_->GetDfsAllocator()->IsInitialized()) {
             LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
                        << ", error=dfs_allocator_not_initialized";
             if (dfs_allocation_failed != nullptr) {
@@ -5621,13 +5613,13 @@ auto MasterService::AllocateReplicas(const std::string& key,
             }
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         } else {
-            auto alloc = dfs_allocator_->Allocate(key, value_length);
+            auto alloc = l4_ext_->GetDfsAllocator()->Allocate(key, value_length);
             if (!alloc) {
                 // PutStart already checked the object under its key lock.
                 // A bucket index alone (e.g. after metadata-only invalidation)
                 // is not an idempotent success. Batch collisions also retry
                 // through PutStart. Leave real object duplicates unchanged.
-                if (bucket_allocator_ &&
+                if (l4_ext_->HasBucketAllocator() &&
                     alloc.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
                     return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
                 }
@@ -5652,7 +5644,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                     // evictor on its watermark instead.
                     *dfs_allocation_failed =
                         !memory_allocation_exhausted &&
-                        IsDfsReplicaFallbackError(alloc.error());
+                        l4::IsDfsReplicaFallbackError(alloc.error());
                 }
                 return tl::make_unexpected(alloc.error());
             }
@@ -5923,8 +5915,8 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     // the key. Serialize recovery and re-admit before deciding whether this
     // request still needs to evict one bucket.
     if (!result && dfs_allocation_failed && result.error() == ErrorCode::NO_AVAILABLE_HANDLE && config.dfs_replica_num > 0 &&
-        bucket_allocator_ != nullptr) {
-        std::lock_guard recovery_lock(dfs_bucket_recovery_mutex_);
+        l4_ext_->HasBucketAllocator()) {
+        std::lock_guard recovery_lock(l4_ext_->DfsBucketRecoveryMutexRef());
         dfs_allocation_failed = false;
         result = admit(&dfs_allocation_failed);
         if (!result && dfs_allocation_failed && result.error() == ErrorCode::NO_AVAILABLE_HANDLE &&
@@ -6054,7 +6046,7 @@ auto MasterService::PutEndWithGeneration(
         return tl::make_unexpected(ErrorCode::CHECKSUM_MISMATCH);
     }
 
-    if (bucket_allocator_ != nullptr && (replica_type == ReplicaType::ALL ||
+    if (l4_ext_->HasBucketAllocator() && (replica_type == ReplicaType::ALL ||
                                          replica_type == ReplicaType::DFS)) {
         std::vector<DistributedFSDescriptor> pending_descriptors;
         metadata.VisitReplicas(
@@ -6071,7 +6063,7 @@ auto MasterService::PutEndWithGeneration(
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         }
         for (const auto& descriptor : pending_descriptors) {
-            if (!bucket_allocator_->MarkCommitted(key, descriptor)) {
+            if (!l4_ext_->GetBucketAllocator()->MarkCommitted(key, descriptor)) {
                 LOG(ERROR) << "key=" << key
                            << ", error=dfs_runtime_commit_failed, bucket_id="
                            << descriptor.shard_idx;
@@ -6097,8 +6089,8 @@ auto MasterService::PutEndWithGeneration(
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
-            if (replica.is_dfs_replica() && dfs_allocator_) {
-                dfs_allocator_->UpdateAccess(key, replica.get_dfs_descriptor());
+            if (replica.is_dfs_replica() && l4_ext_->HasDfsAllocator()) {
+                l4_ext_->GetDfsAllocator()->UpdateAccess(key, replica.get_dfs_descriptor());
             }
         });
 
@@ -6493,11 +6485,12 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     if (config.dfs_replica_num > 0 &&
-        (dfs_filter_mode_.load(std::memory_order_acquire) & 1) != 0)
+        (l4_ext_->GetDfsFilterMode() & 1) != 0)
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     bool skip_dfs_replica = config.dfs_replica_num > 0 && !use_kvcs_ &&
-                            (!DfsWriteAllowed() || !dfs_allocator_ ||
-                             !dfs_allocator_->IsInitialized());
+                            (!DfsWriteAllowed() || !enable_dfs_ ||
+                             !l4_ext_->HasDfsAllocator() ||
+                             !l4_ext_->GetDfsAllocator()->IsInitialized());
     std::optional<ErrorCode> dfs_fallback_reason = skip_dfs_replica
         ? std::optional<ErrorCode>(ErrorCode::DFS_SERVICE_UNAVAILABLE) : std::nullopt;
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -6713,7 +6706,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         const size_t existing_nof_replicas =
                             metadata.CountReplicas(&Replica::fn_is_nof_replica);
                         restore_missing_bucket_dfs =
-                            (bucket_allocator_ != nullptr || skip_dfs_replica) &&
+                            (l4_ext_->HasBucketAllocator() || skip_dfs_replica) &&
                             existing_memory_replicas == config.replica_num &&
                             existing_nof_replicas == config.nof_replica_num &&
                             existing_dfs_replicas == 0 &&
@@ -6749,7 +6742,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 }
 
                 const bool has_bucket_dfs_replica =
-                    bucket_allocator_ != nullptr &&
+                    l4_ext_->HasBucketAllocator() &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
@@ -7453,7 +7446,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
 
     // S2b's persistent allocator defers metadata I/O. Validate and mark this
     // copy's extents under the same key before publishing COMPLETE.
-    if (auto* allocator = bucket_allocator_.get()) {
+    if (auto* allocator = l4_ext_->GetBucketAllocator()) {
         for (const auto id : commit_target_ids) {
             auto* replica = metadata.GetReplicaByID(id);
             if (replica && replica->is_dfs_replica() && replica->is_processing() &&
@@ -8139,8 +8132,8 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
     };
     if (resolved_tenant.IsDefault() &&
         (DfsBucketMetadataRecoveryPending() || DfsRecoveryCleanupUnsafe() ||
-         (bucket_allocator_ &&
-          bucket_allocator_->HasMatchingRecoveryDiscard(matches)))) {
+         (l4_ext_->GetBucketAllocator() &&
+          l4_ext_->GetBucketAllocator()->HasMatchingRecoveryDiscard(matches)))) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
     const RemoveResult result = RemoveTenantObjects(
@@ -8410,10 +8403,10 @@ bool MasterService::CleanupStaleHandles(
 
 void MasterService::FreeDfsReplicas(const std::string& key,
                                     std::span<const Replica> replicas) {
-    if (!dfs_allocator_) return;
+    if (!l4_ext_->HasDfsAllocator()) return;
     for (const auto& replica : replicas) {
         if (!replica.is_dfs_replica()) continue;
-        dfs_allocator_->Free(key, replica.get_dfs_descriptor());
+        l4_ext_->GetDfsAllocator()->Free(key, replica.get_dfs_descriptor());
     }
 }
 
@@ -8423,11 +8416,11 @@ void MasterService::RunBucketDfsEviction() {
 }
 
 bool MasterService::TryRecoverDfsSpaceAfterAllocationFailure() {
-    if (!DfsWriteAllowed() || bucket_allocator_ == nullptr ||
-        !bucket_allocator_->IsEvictionEnabled()) {
+    if (!DfsWriteAllowed() || !l4_ext_->HasBucketAllocator() ||
+        !l4_ext_->GetBucketAllocator()->IsEvictionEnabled()) {
         return false;
     }
-    if (bucket_allocator_->WaitForAnyAsyncDeleteCompletion(
+    if (l4_ext_->GetBucketAllocator()->WaitForAnyAsyncDeleteCompletion(
             std::chrono::milliseconds(300))) {
         return true;
     }
@@ -8441,7 +8434,21 @@ bool MasterService::RunBucketDfsEvictionInternal(
     double low_utilization_threshold, int low_utilization_eviction_limit,
     int low_utilization_attempt_limit,
     const ImmutableBucketAllocator* expected_allocator, bool respect_lease) {
-    auto* allocator = bucket_allocator_.get();
+    return l4_ext_->RunDfsEviction(
+        force_one, invalidated_bucket_id, low_utilization_threshold,
+        low_utilization_eviction_limit, low_utilization_attempt_limit,
+        expected_allocator, respect_lease);
+}
+
+bool MasterService::RunBucketDfsEvictionImpl(
+    bool force_one, std::optional<int64_t> invalidated_bucket_id,
+    double low_utilization_threshold, int low_utilization_eviction_limit,
+    int low_utilization_attempt_limit,
+    const ImmutableBucketAllocator* expected_allocator, bool respect_lease,
+    l4::DfsEvictionInitResult init) {
+    // Entry guard (allocator + recovery) now lives in MasterDfsEvictionRunner
+    // Retry + force-one fast path moved to Runner.
+    auto* allocator = init.allocator;
     const bool invalidating_missing_bucket = invalidated_bucket_id.has_value();
     const auto access_allowed = [&] {
         return invalidating_missing_bucket ? DfsReadAllowed()
@@ -8455,15 +8462,14 @@ bool MasterService::RunBucketDfsEvictionInternal(
     const int max_low_utilization_evictions =
         low_utilization_eviction_limit >= 0
             ? low_utilization_eviction_limit
-            : dfs_bucket_low_utilization_evictions_per_tick_;
+            : l4_ext_->GetDfsBucketLowUtilizationEvictionsPerTick();
 
     const TenantId tenant_id = TenantId::Default();
     // Buckets already inspected in this cycle. Bounds the scan when every
     // remaining bucket keeps getting rejected.
     std::set<int64_t> attempted;
-    const size_t retried = allocator->RetryFailedEvictions();
-    bool evicted = !invalidating_missing_bucket && retried > 0;
-    if (force_one && evicted) return true;
+    // Retry + force-one fast path moved to Runner.
+    bool evicted = init.evicted;
     int low_utilization_evictions = 0;
     int low_utilization_attempts = 0;
     int low_utilization_rejections = 0;
@@ -8484,7 +8490,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
     const int max_low_utilization_attempts =
         low_utilization_attempt_limit >= 0
             ? low_utilization_attempt_limit
-            : dfs_bucket_low_utilization_attempts_per_tick_;
+            : l4_ext_->GetDfsBucketLowUtilizationAttemptsPerTick();
 
     constexpr size_t kMinParallelDfsEvictionCandidates = 256;
     struct alignas(64) DfsEvictionWorkerResult {
@@ -8627,7 +8633,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
         {
             // Coordinate allocator replacement without blocking unrelated keys.
             std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
-            accepted = allocator == bucket_allocator_.get() && access_allowed();
+            accepted = allocator == l4_ext_->GetBucketAllocator() && access_allowed();
             auto* ns = namespaces_.Lookup(tenant_id);
             const bool use_parallel =
                 pool_workers > 1 &&
@@ -8871,8 +8877,8 @@ bool MasterService::RunBucketDfsEvictionInternal(
 }
 
 void MasterService::RunDfsEviction() {
-    if (!DfsWriteAllowed() || !dfs_allocator_) return;
-    if (bucket_allocator_ != nullptr) {
+    if (!DfsWriteAllowed() || !l4_ext_->HasDfsAllocator()) return;
+    if (l4_ext_->HasBucketAllocator()) {
         RunBucketDfsEviction();
         return;
     }
@@ -8880,19 +8886,19 @@ void MasterService::RunDfsEviction() {
 }
 
 void MasterService::RefreshKvcsDfsUsage() {
-    if (!dfs_kvcs_capacity_provider_) return;
+    if (!l4_ext_->HasDfsKvcsCapacityProvider()) return;
 
-    auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
+    auto capacity = l4_ext_->GetDfsKvcsCapacityProvider()->GetCapacity();
     if (capacity) {
         {
-            std::lock_guard lock(dfs_kvcs_usage_mutex_);
-            dfs_kvcs_usage_ = *capacity;
+            std::lock_guard lock(l4_ext_->DfsKvcsUsageMutexRef());
+            l4_ext_->SetDfsKvcsUsage(*capacity);
         }
         RunKvcsDfsEviction(*capacity);
     } else {
         // Do not let a stale success drive a later watermark decision.
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        dfs_kvcs_usage_ = {};
+        std::lock_guard lock(l4_ext_->DfsKvcsUsageMutexRef());
+        l4_ext_->SetDfsKvcsUsage({});
         VLOG(1) << "KVCS DFS capacity is unknown: "
                 << toString(capacity.error());
     }
@@ -8906,8 +8912,8 @@ void MasterService::InitKvcsDfsEviction() {
 }
 
 void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
-    if (!dfs_kvcs_capacity_provider_ || !kvcs_dfs_eviction_ ||
-        !dfs_kvcs_eviction_enabled_ || !usage.enabled ||
+    if (!l4_ext_->HasDfsKvcsCapacityProvider() || !kvcs_dfs_eviction_ ||
+        !l4_ext_->IsDfsKvcsEvictionEnabled() || !usage.enabled ||
         usage.capacity_bytes == 0) {
         return;
     }
@@ -8918,12 +8924,12 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
 
     const long double high_bytes =
         static_cast<long double>(usage.capacity_bytes) *
-        dfs_kvcs_eviction_high_watermark_;
+        l4_ext_->GetDfsKvcsEvictionHighWatermark();
     if (static_cast<long double>(usage.used_bytes) <= high_bytes) return;
 
     const uint64_t low_bytes =
         static_cast<uint64_t>(static_cast<long double>(usage.capacity_bytes) *
-                              dfs_kvcs_eviction_low_watermark_);
+                              l4_ext_->GetDfsKvcsEvictionLowWatermark());
     const uint64_t target_bytes = usage.used_bytes - low_bytes;
     eviction::Report report;
     {
@@ -9117,14 +9123,8 @@ auto MasterService::Ping(const UUID& client_id)
     if (!state_lock.owns_lock() || !DfsReadAllowed()) {
         return response;
     }
-    std::unique_lock root_lock(dfs_root_guard_mutex_, std::try_to_lock);
-    if (root_lock.owns_lock() && dfs_root_guard_ready_ &&
-        !dfs_root_recovery_needed_ && !dfs_root_identity_repair_pending_) {
-        const auto epoch = GetDfsMasterEpoch();
-        if (epoch != UUID{} && !dfs_root_guard_identity_.empty()) {
-            response.dfs_root_binding =
-                DfsRootBinding{dfs_root_guard_identity_, epoch};
-        }
+    if (auto binding = l4_ext_->MaybeBuildDfsRootBinding()) {
+        response.dfs_root_binding = std::move(*binding);
     }
     return response;
 }
@@ -9148,9 +9148,10 @@ MasterService::GetStorageConfig() const {
     std::string dfs_root_identity;
     {
         std::lock_guard lock(dfs_root_guard_mutex_);
-        if (dfs_root_guard_ready_ && dfs_root_guard_path_ == dfs_config.fsdir) {
-            dfs_fsdir = dfs_root_guard_path_;
-            dfs_root_identity = dfs_root_guard_identity_;
+        if (l4_ext_->IsDfsRootGuardReady() &&
+            l4_ext_->GetDfsRootGuardPath() == dfs_config.fsdir) {
+            dfs_fsdir = l4_ext_->GetDfsRootGuardPath();
+            dfs_root_identity = l4_ext_->GetDfsRootGuardIdentity();
         }
     }
     const DfsConfig dfs_config_snapshot{
@@ -10675,11 +10676,11 @@ void MasterService::EvictionThreadFunc() {
         }
 #endif
 
-        if (dfs_kvcs_capacity_provider_ &&
+        if (l4_ext_->HasDfsKvcsCapacityProvider() &&
             std::chrono::steady_clock::now() >= next_kvcs_refresh_time) {
             kvcs_capacity_refresh_worker_.Schedule();
             next_kvcs_refresh_time = std::chrono::steady_clock::now() +
-                                     dfs_kvcs_capacity_check_interval_;
+                                     l4_ext_->GetDfsKvcsCapacityCheckInterval();
         }
 
         if (!promotion_candidates_.Empty()) {
@@ -12704,7 +12705,7 @@ std::string MasterService::ResolveDfsFilePath(int shard_idx) const {
     if (use_kvcs_ || shard_idx < 0) {
         return {};
     }
-    const auto* allocator = dfs_allocator_.get();
+    const auto* allocator = l4_ext_->GetDfsAllocator();
     return allocator ? allocator->ResolveFilePath(shard_idx) : std::string{};
 }
 
@@ -13005,13 +13006,14 @@ void MasterService::DfsEvictionThreadFunc() {
         const auto guard_now = std::chrono::steady_clock::now();
         if (guard_now >= next_dfs_root_guard_time) {
             ReconcileDfsRootFiles();
-            next_dfs_root_guard_time = guard_now + dfs_root_guard_interval_;
+            next_dfs_root_guard_time =
+                guard_now + l4_ext_->GetDfsRootGuardInterval();
         }
 
-        auto* allocator = dfs_allocator_.get();
-        auto* bucket = bucket_allocator_.get();
+        auto* allocator = l4_ext_->GetDfsAllocator();
+        auto* bucket = l4_ext_->GetBucketAllocator();
         if (allocator && allocator->IsInitialized() &&
-            !dfs_root_recovery_in_progress_.load(std::memory_order_acquire) &&
+            !l4_ext_->IsDfsRootRecoveryInProgress() &&
             (allocator->IsEvictionEnabled() || bucket != nullptr)) {
             if (DfsReadAllowed()) ProcessInvalidatedDfsBuckets();
             if (bucket) bucket->MaintainKeyIndex();
@@ -13038,6 +13040,7 @@ void MasterService::DfsEvictionThreadFunc() {
             }
         }
 
+
         std::this_thread::sleep_for(
             std::chrono::milliseconds(kEvictionThreadSleepMs));
     }
@@ -13046,14 +13049,13 @@ void MasterService::DfsEvictionThreadFunc() {
 }
 
 void MasterService::FlushDfsMetadata() {
-    auto* bucket = bucket_allocator_.get();
+    auto* bucket = l4_ext_->GetBucketAllocator();
     if (!bucket) return;
     const auto can_flush = [this, bucket] {
         return eviction_running_.load() && AdmitsBusinessWorkers() &&
-               bucket == bucket_allocator_.get() && bucket->IsInitialized() &&
-               !dfs_root_recovery_in_progress_.load(
-                   std::memory_order_acquire) &&
-               !dfs_root_recovery_needed_.load(std::memory_order_acquire);
+               bucket == l4_ext_->GetBucketAllocator() && bucket->IsInitialized() &&
+               !l4_ext_->IsDfsRootRecoveryInProgress() &&
+               !l4_ext_->IsDfsRootRecoveryNeeded();
     };
     try {
         bucket->FlushRuntimeMetadata(can_flush);
@@ -13166,10 +13168,10 @@ auto MasterService::BackfillExistingObject(
         delta_config.dfs_replica_num > 0 &&
         (skip_dfs_replica ||
          !dfs_allocation_allowed_snapshot.value_or(
-             (dfs_filter_mode_.load(std::memory_order_acquire) & 1) == 0 &&
+             (l4_ext_->GetDfsFilterMode() & 1) == 0 &&
              DfsWriteAllowed()));
     if (delta_config.dfs_replica_num > 0 && preallocated_dfs &&
-        preallocated_dfs->source_allocator != dfs_allocator_.get()) {
+        preallocated_dfs->source_allocator != l4_ext_->GetDfsAllocator()) {
         skip = true;
         dfs_fallback_reason = ErrorCode::DFS_SERVICE_UNAVAILABLE;
     }
@@ -13254,15 +13256,15 @@ auto MasterService::PutStartInternal(
     const bool weight_group_blocks_fallback =
         weight_group_operation_lock.has_value();
     const bool allow_dfs_only_fallback =
-        !use_kvcs_ && bucket_allocator_ != nullptr &&
+        !use_kvcs_ && l4_ext_->HasBucketAllocator() &&
         config.supports_dfs_only_fallback.value_or(false) &&
         !hard_pin_blocks_fallback && !weight_group_blocks_fallback;
 
     if (config.dfs_replica_num > 0 && !use_kvcs_) {
-        if (!DfsWriteAllowed() || !dfs_allocator_ ||
-            !dfs_allocator_->IsInitialized() ||
+        if (!DfsWriteAllowed() || !l4_ext_->HasDfsAllocator() ||
+            !l4_ext_->GetDfsAllocator()->IsInitialized() ||
             (preallocated_dfs &&
-             preallocated_dfs->source_allocator != dfs_allocator_.get())) {
+             preallocated_dfs->source_allocator != l4_ext_->GetDfsAllocator())) {
             skip_dfs_replica = true;
             dfs_fallback_reason = ErrorCode::DFS_SERVICE_UNAVAILABLE;
         }
@@ -13352,9 +13354,9 @@ auto MasterService::PutStartInternal(
             config.dfs_replica_num > 0 &&
             (skip_dfs_replica ||
              !dfs_allocation_allowed_snapshot.value_or(
-                 (dfs_filter_mode_.load(std::memory_order_acquire) & 1) == 0 &&
+                 (l4_ext_->GetDfsFilterMode() & 1) == 0 &&
                  DfsWriteAllowed()));
-        if (preallocated_dfs && preallocated_dfs->source_allocator != dfs_allocator_.get()) {
+        if (preallocated_dfs && preallocated_dfs->source_allocator != l4_ext_->GetDfsAllocator()) {
             skip = true;
             dfs_fallback_reason = ErrorCode::DFS_SERVICE_UNAVAILABLE;
         }
@@ -13406,13 +13408,13 @@ MasterService::BatchPutStart(const UUID& client_id,
     }
 
     const uint8_t dfs_filter_mode =
-        dfs_filter_mode_.load(std::memory_order_acquire);
+        l4_ext_->GetDfsFilterMode();
     const bool dfs_allocation_allowed_snapshot =
         (dfs_filter_mode & 1) == 0 && DfsWriteAllowed();
     // Batch preallocation is a BUCKET-only optimization. SHARD allocation and
     // requests without DFS replicas retain the original per-key allocation,
     // failure, and rollback behavior of PutStart.
-    if (bucket_allocator_ == nullptr || config.dfs_replica_num == 0 ||
+    if (!l4_ext_->HasBucketAllocator() || config.dfs_replica_num == 0 ||
         !dfs_allocation_allowed_snapshot) {
         for (size_t i = 0; i < keys.size(); ++i) {
             results.emplace_back(PutStartInternal(
@@ -13428,8 +13430,9 @@ MasterService::BatchPutStart(const UUID& client_id,
     // them; everything else follows the ordinary single-key path.
     std::vector<bool> needs_dfs(keys.size(), false);
     bool any_dfs = false;
-    if (config.dfs_replica_num > 0 && DfsWriteAllowed() && dfs_allocator_ &&
-        dfs_allocator_->IsInitialized()) {
+    if (config.dfs_replica_num > 0 && DfsWriteAllowed() &&
+        l4_ext_->HasDfsAllocator() &&
+        l4_ext_->GetDfsAllocator()->IsInitialized()) {
         for (size_t i = 0; i < keys.size(); ++i) {
             needs_dfs[i] = !keys[i].empty() && slice_lengths[i] > 0;
             any_dfs = any_dfs || needs_dfs[i];
@@ -13465,7 +13468,7 @@ MasterService::BatchPutStart(const UUID& client_id,
                                                   slice_lengths[i],
                                                   key_config));
                 } else if (error_it != reservation_errors.end() &&
-                           IsDfsReplicaFallbackError(error)) {
+                           l4::IsDfsReplicaFallbackError(error)) {
                     results.emplace_back(PutStartInternal(
                         client_id, keys[i], tenant_id, slice_lengths[i],
                         key_config, std::nullopt, /*skip_dfs_replica=*/true,

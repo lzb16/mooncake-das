@@ -1,5 +1,10 @@
 set(WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
+# DTK hipify compiles a converted copy of each source file under the build
+# tree, so quoted includes of sibling headers must resolve back to the source
+# directory (the copies are compiled from a directory without those headers).
+include_directories("${WORKSPACE}")
+
 add_executable(hip_oam_topology_test ${WORKSPACE}/hip_oam_topology_test.cpp)
 target_include_directories(hip_oam_topology_test
                            PRIVATE ${WORKSPACE}/../include)
