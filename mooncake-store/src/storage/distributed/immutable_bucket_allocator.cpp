@@ -575,13 +575,18 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
         if (initial_ready_target > 0) {
             std::unique_lock<std::mutex> lock(pool_mutex_);
             bucket_pool_cv_.notify_all();
+            // Cleanup can claim capacity after startup sampled the target.
+            // Drain reserved creations, but never wait for slots that only
+            // post-initialization cleanup can release.
             while (!stop_bucket_workers_ &&
-                   ready_bucket_ids_.size() < initial_ready_target &&
-                   (initialization_creations_remaining_ > 0 ||
-                    bucket_creations_in_flight_ > 0) &&
-                   !cancelled.load(std::memory_order_acquire)) {
+                   !cancelled.load(std::memory_order_acquire) &&
+                   (bucket_creations_in_flight_ > 0 ||
+                    (initialization_creations_remaining_ > 0 &&
+                     ready_bucket_ids_.size() < EffectiveReadyTargetLocked()))) {
                 bucket_pool_cv_.wait_for(lock, std::chrono::milliseconds(100));
             }
+            // A zero target due to residual files is not a creation failure.
+            initial_ready_target = EffectiveReadyTargetLocked();
             initialization_creations_remaining_ = 0;
             if (ready_bucket_ids_.size() < initial_ready_target) {
                 initial_creation_error = last_bucket_creation_error_;
