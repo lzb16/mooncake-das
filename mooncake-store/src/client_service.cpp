@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "l4/client/client_l4_extension.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_root_identity.h"
 
@@ -787,6 +788,8 @@ Client::Client(const std::string& local_hostname,
     if (!options.Validate(false)) {
         throw std::invalid_argument("Invalid Client DFS execution options");
     }
+    // L4 companion object created unconditionally (D2: no feature flag).
+    l4_ext_ = std::make_unique<l4::ClientL4Extension>(this);
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -817,6 +820,10 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    // L4 shutdown hook: stop L4-owned background threads before teardown.
+    if (l4_ext_) {
+        l4_ext_->OnClientStop();
+    }
     StopDfsWritesAndBufferLogging();
 
     // The I/O observer holds the metric by value, not `this`, so a late
@@ -2034,6 +2041,12 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
+    return GetInternal(object_key, query_result, slices);
+}
+
+tl::expected<void, ErrorCode> Client::GetInternal(
+    const std::string& object_key, const QueryResult& query_result,
+    std::vector<Slice>& slices) {
     auto result = GetImpl(object_key, query_result, slices);
     if (result || result.error() != ErrorCode::DFS_STALE_HANDLE) return result;
     auto refreshed = Query(object_key);
@@ -2385,6 +2398,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<std::vector<Slice>>& batched_slices,
     bool prefer_alloc_in_same_node,
     const std::vector<std::shared_ptr<void>>* dfs_buffer_owners, bool group_by_target) {
+    return BatchGetInternal(object_keys, query_results, batched_slices,
+                            prefer_alloc_in_same_node, dfs_buffer_owners,
+                            group_by_target);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchGetInternal(
+    const std::vector<std::string>& object_keys,
+    const std::vector<QueryResult>& query_results,
+    std::vector<std::vector<Slice>>& batched_slices,
+    bool prefer_alloc_in_same_node,
+    const std::vector<std::shared_ptr<void>>* dfs_buffer_owners, bool group_by_target) {
     auto results =
         BatchGetImpl(object_keys, query_results, batched_slices,
                      prefer_alloc_in_same_node, dfs_buffer_owners, group_by_target);
@@ -2730,42 +2754,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
                 }
                 results[index] = {};
             }
-            if (!missing_bucket_reports.empty()) {
-                std::sort(
-                    missing_bucket_reports.begin(), missing_bucket_reports.end(),
-                    [](const auto& lhs, const auto& rhs) {
-                        return lhs.bucket_id < rhs.bucket_id;
-                    });
-                missing_bucket_reports.erase(
-                    std::unique(missing_bucket_reports.begin(),
-                                missing_bucket_reports.end(),
-                                [](const auto& lhs, const auto& rhs) {
-                                    return lhs.bucket_id == rhs.bucket_id;
-                                }),
-                    missing_bucket_reports.end());
-                const auto invalidation_results =
-                    master_client_.BatchInvalidateDfsBuckets(
-                        missing_bucket_reports);
-                if (invalidation_results.size() !=
-                    missing_bucket_reports.size()) {
-                    LOG(WARNING)
-                        << "DFS bucket invalidation response size mismatch: "
-                        << "expected " << missing_bucket_reports.size()
-                        << ", got "
-                        << invalidation_results.size();
-                }
-                const size_t result_count = std::min(
-                    invalidation_results.size(), missing_bucket_reports.size());
-                for (size_t i = 0; i < result_count; ++i) {
-                    if (!invalidation_results[i]) {
-                        LOG(WARNING)
-                            << "Failed to invalidate missing DFS bucket: "
-                            << missing_bucket_reports[i].bucket_id
-                            << ", error: "
-                            << toString(invalidation_results[i].error());
-                    }
-                }
-            }
+            ReportDfsMissingBuckets(std::move(missing_bucket_reports));
         }
         if (dfs_metric && dfs_success_keys > 0) {
             dfs_metric->ObserveRead(dfs_success_keys,
@@ -3047,9 +3036,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary,
                                   /*allow_missing_dfs=*/true,
                                   /*allow_memory_only_fallback=*/
-                                      dfs_storage_backend_ &&
-                                      dfs_storage_backend_->GetAllocatorType() ==
-                                          DfsAllocatorType::BUCKET,
+                                      l4_ext_ &&
+                                      l4_ext_->AllowMemoryOnlyDfsFallback(),
                                   /*allow_missing_memory=*/true);
 
     if (finalize_decision.success && finalize_decision.revoke_type ==
@@ -4276,7 +4264,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
 void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
                              bool allow_async) {
     const auto dfs_started = std::chrono::steady_clock::now();
-    auto backend = dfs_storage_backend_;
+    // Bucket DFS writes take the L4 asynchronous path; see ClientL4Extension.
     uint64_t total_dfs_payload_bytes = 0;
     for (const auto& op : ops) {
         if (op.IsResolved() ||
@@ -4296,8 +4284,7 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
             ? std::chrono::steady_clock::time_point::max()
             : DfsIoDeadlineFromNow(timeout_ms);
     const bool async_write =
-        allow_async && backend &&
-        backend->GetAllocatorType() == DfsAllocatorType::BUCKET;
+        allow_async && l4_ext_ && l4_ext_->ShouldHandleDfsWrites();
     if (!async_write) {
         std::vector<size_t> all_indices(ops.size());
         std::iota(all_indices.begin(), all_indices.end(), 0);
@@ -4996,11 +4983,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchWriteWhenPreferSameNode(
     if (is_upsert) {
         FinalizeBatchUpsert(ops);
     } else {
-        const bool allow_memory_only_fallback =
-            dfs_storage_backend_ &&
-            dfs_storage_backend_->GetAllocatorType() ==
-                DfsAllocatorType::BUCKET;
-        FinalizeBatchPut(ops, allow_memory_only_fallback);
+        FinalizeBatchPut(ops, l4_ext_ && l4_ext_->AllowMemoryOnlyDfsFallback());
     }
     return CollectResults(ops);
 }
@@ -5017,6 +5000,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    return BatchPutInternal(keys, batched_slices, config, stager,
+                             group_by_target);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutInternal(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -5028,11 +5020,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
     std::vector<PutOperation> ops =
         CreatePutOperations(keys, batched_slices, client_cfg);
-    const bool reuse_dfs_staging =
-        object_checksum_enabled_ && !client_cfg.prefer_alloc_in_same_node &&
-        client_cfg.dfs_replica_num > 0 && dfs_storage_backend_ &&
-        dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
-    if (!reuse_dfs_staging) {
+    // Bucket writes compute the checksum from the DFS staging copy instead of
+    // the caller's slices (see ClientL4Extension::ShouldDeferBatchChecksum).
+    const bool defer_checksum =
+        l4_ext_ && l4_ext_->ShouldDeferBatchChecksum(client_cfg);
+    if (!defer_checksum) {
         ComputeBatchObjectChecksums(ops);
     } else {
         // Keep checksum's input validation ahead of memory transfers.
@@ -5064,7 +5056,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     SubmitDfsWrites(ops);
     // Covers missing DFS allocations, staging/enqueue failures and skipped
     // DFS writes. Already computed checksums (including zero) are preserved.
-    if (reuse_dfs_staging) ComputeBatchObjectChecksums(ops);
+    if (defer_checksum) ComputeBatchObjectChecksums(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -5073,10 +5065,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     RecordBatchServiceDualWriteMetrics(ops);
-    const bool allow_memory_only_fallback =
-        dfs_storage_backend_ &&
-        dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
-    FinalizeBatchPut(ops, allow_memory_only_fallback);
+    FinalizeBatchPut(ops, l4_ext_ && l4_ext_->AllowMemoryOnlyDfsFallback());
     return CollectResults(ops);
 }
 
@@ -5155,10 +5144,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
                 .count());
     }
     RecordBatchServiceDualWriteMetrics(ops);
-    const bool allow_memory_only_fallback =
-        dfs_storage_backend_ &&
-        dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
-    FinalizeBatchPut(ops, allow_memory_only_fallback);
+    FinalizeBatchPut(ops, l4_ext_ && l4_ext_->AllowMemoryOnlyDfsFallback());
     return CollectResults(ops);
 }
 
@@ -5176,6 +5162,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    return BatchUpsertInternal(keys, batched_slices, config, stager,
+                               group_by_target);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsertInternal(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -5185,7 +5180,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
-    std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices, client_cfg);
+    std::vector<PutOperation> ops =
+        CreatePutOperations(keys, batched_slices, client_cfg);
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
@@ -6836,6 +6832,11 @@ void Client::ReconcileMissingKvcsReplica(
     }
 }
 
+std::shared_ptr<DistributedStorageBackend> Client::GetDfsStorageBackend()
+    const {
+    return dfs_storage_backend_;
+}
+
 std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
     const std::vector<std::string>& keys,
     const std::vector<Replica::Descriptor>& replicas,
@@ -7584,9 +7585,7 @@ void Client::SubmitDfsWriteChunk(
     std::vector<size_t> op_indices;
     auto* dfs_metric = GetDfsMetricPtr();
     int64_t skipped_writes = 0;
-    const bool bucket_mode =
-        dfs_storage_backend_ != nullptr &&
-        dfs_storage_backend_->GetAllocatorType() == DfsAllocatorType::BUCKET;
+    const bool bucket_mode = l4_ext_ && l4_ext_->ShouldHandleDfsWrites();
 
     for (size_t i : chunk_indices) {
         auto& op = ops[i];
@@ -7661,8 +7660,7 @@ void Client::SubmitDfsWriteChunk(
     // asynchronous, while SHARD writes remain synchronous. The configured
     // deadline limits publication of an asynchronous DFS replica; it does not
     // turn every allocator into a detached write path.
-    const bool async_write =
-        allow_async && backend->GetAllocatorType() == DfsAllocatorType::BUCKET;
+    const bool async_write = allow_async && bucket_mode;
     if (!async_write) {
         // The staging wait must fit inside the BatchPut deadline, otherwise
         // a short MOONCAKE_DFS_BATCH_PUT_TIMEOUT_MS would be ignored and the
