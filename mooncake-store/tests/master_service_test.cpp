@@ -11145,6 +11145,50 @@ TEST_F(MasterServiceTest, BatchExistKeyWithReadPolicyFiltersAndGrantsLease) {
     std::filesystem::remove_all(dfs_root, ec);
 }
 
+TEST_F(MasterServiceTest, HaIgnoresRecoveryFlagAndDeletesHealthyBucket) {
+    const auto root = MakeDfsTestRoot("ha_healthy_bucket");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+    const auto config = DistributedStorageConfig::FromEnvironment();
+    std::filesystem::path data;
+    {
+        ImmutableBucketAllocator seed;
+        ASSERT_TRUE(seed.Init(config));
+        auto replica = seed.Allocate("ha_history", 4096);
+        ASSERT_TRUE(replica);
+        ASSERT_TRUE(seed.MarkCommitted("ha_history", *replica));
+        data = BucketPath(root, *replica);
+        auto rollover = seed.Allocate("rollover", 1048576);
+        ASSERT_TRUE(rollover);
+        seed.Free("rollover", *rollover);
+    }
+    // Prove the files are recoverable, not merely orphaned or corrupt.
+    {
+        ImmutableBucketAllocator check;
+        ASSERT_TRUE(check.Init(config));
+        const auto replicas = check.TakeRecoveredReplicas();
+        ASSERT_EQ(replicas.size(), 1u);
+        ASSERT_EQ(replicas.front().key, "ha_history");
+    }
+    auto meta = data;
+    meta.replace_extension(".meta");
+    ASSERT_TRUE(std::filesystem::is_regular_file(meta));
+    ASSERT_TRUE(std::filesystem::is_regular_file(data));
+    {
+        MasterServiceConfig ha;
+        ha.enable_ha = true;
+        ha.enable_oplog = false;
+        MasterService service(ha);
+        ASSERT_TRUE(service.UsesDfsBucketAllocator());
+        WaitUntil([&] {
+            return !std::filesystem::exists(meta) &&
+                   !std::filesystem::exists(data);
+        });
+    }
+    std::filesystem::remove_all(root);
+}
+
 TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplicas) {
     enum class RecoveryMode { kDisabled, kHealthy, kIsolated };
     for (const auto mode : {RecoveryMode::kDisabled, RecoveryMode::kHealthy,
