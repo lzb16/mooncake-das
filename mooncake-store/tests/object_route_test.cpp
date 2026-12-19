@@ -127,6 +127,31 @@ TEST(ObjectRouteTest, WriteKeyHoldsAnExistingObject) {
     EXPECT_EQ(route.Read("k1")->generation(), generation);
 }
 
+TEST(ObjectRouteTest, TryWriteKeyOwnsTheKeyAndSkipsABusySlot) {
+    ObjectRoute route;
+    const std::string key(64, 'k');
+    std::string candidate = key;
+    auto guard = route.TryWriteKey(candidate);
+    ASSERT_TRUE(guard);
+    EXPECT_FALSE(guard->has_object());
+    candidate.front() = 'x';
+    EXPECT_EQ(guard->key(), key);
+
+    auto contender = std::async(
+        std::launch::async, [&] { return route.TryWriteKey(key).has_value(); });
+    EXPECT_EQ(contender.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    const auto generation = test::PublishEnvelope(*guard);
+    guard.reset();
+    EXPECT_FALSE(contender.get());
+
+    auto existing = route.TryWriteKey(key);
+    ASSERT_TRUE(existing);
+    ASSERT_TRUE(existing->has_object());
+    EXPECT_EQ(existing->generation(), generation);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 1u);
+}
+
 TEST(ObjectRouteTest, GenerationsAreNeverReused) {
     ObjectRoute route;
     const Generation first = PublishObject(route, "k1");
@@ -563,6 +588,47 @@ TEST(ObjectRouteTest, AStripeGivesItsBucketsBackAsItsSlotsGo) {
     EXPECT_LT(ObjectRouteTestPeer::StripeBucketCount(route, stripe),
               high_water / 2);
     EXPECT_TRUE(route.Contains(keys.front()));
+}
+
+TEST(ObjectRouteTest, RecoveryReserveKeepsExistingSlotsAndObjects) {
+    ObjectRoute route;
+    const std::string key = "published";
+    const auto generation = PublishObject(route, key);
+    const auto stripe = ObjectRouteTestPeer::StripeIndex(key);
+    const auto original_slot = ObjectRouteTestPeer::SlotRef(route, key);
+    constexpr size_t kAdditionalObjects = ObjectRoute::kStripeCount * 64;
+    const auto keep_going = [] { return true; };
+
+    EXPECT_GT(route.ReserveForRecovery(kAdditionalObjects, keep_going), 0u);
+    EXPECT_GE(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 65u);
+    EXPECT_EQ(route.ReserveForRecovery(kAdditionalObjects, keep_going), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotRef(route, key).get(),
+              original_slot.get());
+    const auto read = route.Read(key);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(read->generation(), generation);
+    EXPECT_EQ(route.ObjectCount(), 1u);
+}
+
+TEST(ObjectRouteTest, RecoveryReserveSkipsBusyStripesAndCanStop) {
+    ObjectRoute route;
+    constexpr size_t kAdditionalObjects = ObjectRoute::kStripeCount * 64;
+    const std::string key = "busy";
+    const auto stripe = ObjectRouteTestPeer::StripeIndex(key);
+    const auto before = ObjectRouteTestPeer::StripeBucketCount(route, stripe);
+    auto lock = ObjectRouteTestPeer::LockStripe(route, key);
+    auto reserve = std::async(std::launch::async, [&] {
+        return route.ReserveForRecovery(kAdditionalObjects,
+                                        [] { return true; });
+    });
+    EXPECT_EQ(reserve.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    lock.unlock();
+    EXPECT_GT(reserve.get(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), before);
+    EXPECT_EQ(
+        route.ReserveForRecovery(kAdditionalObjects, [] { return false; }), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), before);
 }
 
 // --- Cursors -----------------------------------------------------------------

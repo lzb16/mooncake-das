@@ -25,6 +25,22 @@ class MasterServiceTestPeer {
         return *service.bucket_allocator_;
     }
 
+    static void StartRecovery(MasterService& service,
+                              std::shared_ptr<ImmutableBucketAllocator> allocator,
+                              const DistributedStorageConfig& config) {
+        service.StartDfsBucketRecovery(std::move(allocator), true, config);
+    }
+
+    static void RecordRecoveryWrite(MasterService& service,
+                                    const std::string& key) {
+        service.RecordDfsRecoveryWrite(
+            service.MakeObjectIdentityForRequest(key, TenantId::Default()));
+    }
+
+    static bool CancelRecovery(MasterService& service) {
+        return service.StopDfsBucketRecovery();
+    }
+
     static bool RecoverDfsRoot(MasterService& service, const std::string& root,
                                const std::string& identity) {
         return service.RecoverDfsRootAfterReplacement(root, identity);
@@ -66,6 +82,11 @@ class MasterServiceTestPeer {
         service.ReconcileDfsRootFiles();
     }
 
+    static void RetryDfsNow(MasterService& service) {
+        service.dfs_recovery_retry_at_ = {};
+        service.ReconcileDfsRootFiles();
+    }
+
     static void ChangeExpectedDfsDevice(MasterService& service) {
         std::lock_guard lock(service.dfs_root_guard_mutex_);
         ++service.dfs_root_guard_device_;
@@ -89,6 +110,59 @@ class MasterServiceTestPeer {
 
     static bool IsDfsEnabled(const MasterService& service) {
         return service.enable_dfs_.load(std::memory_order_acquire);
+    }
+
+    static bool IsDfsBucketRecoveryUnavailable(const MasterService& service) {
+        return service.dfs_recovery_phase_.load(std::memory_order_acquire) ==
+               MasterService::DfsRecoveryPhase::kUnavailable;
+    }
+
+    static bool IsDfsWriteAllowed(const MasterService& service) {
+        return service.DfsWriteAllowed();
+    }
+
+    static void SetDfsRegistrationGroupHook(
+        MasterService& service,
+        std::function<void(std::chrono::steady_clock::time_point,
+                           std::string_view)>
+            hook) {
+        std::lock_guard lock(service.dfs_recovery_publish_mutex_);
+        service.dfs_registration_group_hook_for_testing_ = std::move(hook);
+    }
+
+    static std::shared_lock<std::shared_mutex> LockMasterStateForRead(
+        MasterService& service) {
+        return std::shared_lock(service.master_state_mutex_);
+    }
+
+    static bool IsMasterStateWriterWaiting(const MasterService& service) {
+        return service.master_state_waiting_writers_.load() != 0;
+    }
+
+    static auto MarkMasterStateWriterWaiting(MasterService& service) {
+        return MasterService::MasterStateWriterWait(
+            service.master_state_waiting_writers_);
+    }
+
+    static size_t GetDfsRecoveryFailureCount(const MasterService& service) {
+        return service.dfs_recovery_consecutive_failures_.load();
+    }
+
+    static size_t GetRetiredDfsAllocatorCount(MasterService& service) {
+        std::shared_lock lock(service.master_state_mutex_);
+        return service.retired_dfs_allocators_.size();
+    }
+
+    static size_t DfsRecoveryWriteFilterBytes(const MasterService& service) {
+        std::shared_lock lock(service.dfs_recovery_writes_mutex_);
+        return service.dfs_recovery_write_filter_
+                   ? MasterService::kDfsRecoveryWriteFilterBytes
+                   : 0;
+    }
+
+    static void SetDfsRegistering(MasterService& service) {
+        service.dfs_recovery_phase_.store(
+            MasterService::DfsRecoveryPhase::kRegistering);
     }
 
     static bool IsDfsRootRecoveryNeeded(MasterService& service) {
@@ -200,6 +274,7 @@ class MasterServiceTestPeer {
             service.eviction_thread_.join();
         if (service.dfs_eviction_thread_.joinable())
             service.dfs_eviction_thread_.join();
+        service.dfs_metadata_flush_worker_->Stop();
     }
 
     static bool RunBucketDfsEviction(MasterService& service, bool force_one) {
@@ -235,6 +310,12 @@ class MasterServiceTestPeer {
         std::lock_guard<std::mutex> lock(
             service.invalidated_dfs_buckets_mutex_);
         return service.invalidated_dfs_buckets_.contains(bucket_id);
+    }
+
+    static void ExpireDfsInvalidationRetry(MasterService& service,
+                                           int64_t bucket_id) {
+        std::lock_guard lock(service.invalidated_dfs_buckets_mutex_);
+        service.invalidated_dfs_buckets_.at(bucket_id).retry_at = {};
     }
 
     explicit MasterServiceTestPeer(MasterService& service)

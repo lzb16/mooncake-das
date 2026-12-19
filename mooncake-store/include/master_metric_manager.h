@@ -156,6 +156,14 @@ class MasterMetricManager {
     void inc_dfs_replica_skipped_total(const std::string& reason);
     void add_dfs_bucket_pending_deletion(int64_t count, int64_t bytes);
     void inc_dfs_bucket_delete_failures();
+    void inc_dfs_bucket_invalidation_retries();
+    void set_dfs_bucket_recovery_phase(uint8_t phase);
+    void set_dfs_bucket_recovery_outcome(size_t failures, ErrorCode error,
+                                         size_t skipped_at_deadline);
+    void set_dfs_bucket_recovery_progress(size_t processed, size_t candidates);
+    void add_dfs_bucket_recovery_processed(size_t count);
+    void add_dfs_bucket_recovery_isolated(size_t count);
+    void set_dfs_bucket_recovery_cleanup_pending(size_t count);
     void inc_memory_replica_skipped_total(const std::string& reason);
     void set_dfs_bucket_pool_state(uint64_t ready_count,
                                    uint64_t create_inflight,
@@ -165,6 +173,10 @@ class MasterMetricManager {
     void inc_dfs_bucket_pool_exhausted_total();
     void observe_dfs_bucket_pool_wait_latency_us(int64_t latency_us);
     void observe_dfs_bucket_rollover_latency_us(int64_t latency_us);
+    void set_dfs_metadata_flush_inflight(int64_t bucket_id,
+                                         int64_t started_at_seconds);
+    void observe_dfs_metadata_flush_io_us(int64_t latency_us);
+    void observe_dfs_metadata_flush_lock_wait_us(int64_t latency_us);
 
     // DFS Allocator Metrics (projected from the DFS allocator snapshot). These
     // reflect the shard/bucket DFS allocator, distinct from the 3fs/nfs file
@@ -680,6 +692,15 @@ class MasterMetricManager {
     ylt::metric::gauge_t dfs_bucket_pending_delete_count_;
     ylt::metric::gauge_t dfs_bucket_pending_delete_bytes_;
     ylt::metric::counter_t dfs_bucket_delete_failures_;
+    ylt::metric::counter_t dfs_bucket_invalidation_retries_;
+    ylt::metric::gauge_t dfs_bucket_recovery_phase_;
+    ylt::metric::gauge_t dfs_bucket_recovery_consecutive_failures_;
+    ylt::metric::gauge_t dfs_bucket_recovery_last_error_;
+    ylt::metric::gauge_t dfs_bucket_recovery_skipped_at_deadline_;
+    ylt::metric::gauge_t dfs_bucket_recovery_processed_;
+    ylt::metric::gauge_t dfs_bucket_recovery_candidates_;
+    ylt::metric::counter_t dfs_bucket_recovery_isolated_;
+    ylt::metric::gauge_t dfs_bucket_recovery_cleanup_pending_;
     ylt::metric::dynamic_counter_1t memory_replica_skipped_total_;
     ylt::metric::gauge_t dfs_bucket_ready_count_;
     ylt::metric::gauge_t dfs_bucket_create_inflight_;
@@ -689,6 +710,10 @@ class MasterMetricManager {
     ylt::metric::histogram_t dfs_bucket_pool_wait_latency_us_;
     ylt::metric::gauge_t dfs_bucket_ready_reserved_bytes_;
     ylt::metric::histogram_t dfs_bucket_rollover_latency_us_;
+    ylt::metric::gauge_t dfs_metadata_flush_bucket_id_;
+    ylt::metric::gauge_t dfs_metadata_flush_started_at_seconds_;
+    ylt::metric::histogram_t dfs_metadata_flush_io_us_;
+    ylt::metric::histogram_t dfs_metadata_flush_lock_wait_us_;
     std::atomic<bool> dfs_capacity_unlimited_{false};
 
     // DFS Allocator Metrics

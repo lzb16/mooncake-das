@@ -3352,7 +3352,7 @@ tl::expected<bool, ErrorCode> RealClient::isExist_internal(
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (client_->DfsReadAllowed()) return client_->IsExist(key);
+    if (client_->DfsReadAllowedByPolicy()) return client_->IsExist(key);
     auto results = batchIsExist_internal({key});
     if (results.size() != 1) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -7441,7 +7441,8 @@ RealClient::batchIsExistWithPolicy_internal(const std::vector<std::string> &keys
             return std::vector<tl::expected<bool, ErrorCode>>(keys.size(),
                                                               false);
         }
-        if (source_policy == ReadSourcePolicy::DEFAULT) {
+        if (source_policy == ReadSourcePolicy::DEFAULT &&
+            !client_->DfsReadAllowedByPolicy()) {
             return client_->BatchIsExist(keys, ReadSourcePolicy::MEMORY_ONLY);
         }
     }
