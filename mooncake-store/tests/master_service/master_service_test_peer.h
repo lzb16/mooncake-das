@@ -31,6 +31,12 @@ class MasterServiceTestPeer {
         service.StartDfsBucketRecovery(std::move(allocator), true, config);
     }
 
+    static void RecordRecoveryWrite(MasterService& service,
+                                    const std::string& key) {
+        service.RecordDfsRecoveryWrite(
+            service.MakeObjectIdentityForRequest(key, TenantId::Default()));
+    }
+
     static bool CancelRecovery(MasterService& service) {
         return service.StopDfsBucketRecovery();
     }

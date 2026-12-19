@@ -808,6 +808,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
         DistributedStorageEnvironmentVariables::
             MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED,
         false);
+    if (config.enable_ha && enable_dfs_bucket_recovery_) {
+        LOG(WARNING) << "DFS bucket metadata recovery is disabled in HA mode, "
+                        "ignoring  MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED=true";
+        enable_dfs_bucket_recovery_ = false;
+    }
     SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kInactive);
     RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
     MasterMetricManager::instance().set_dfs_bucket_recovery_progress(0, 0);
@@ -955,7 +960,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     const MasterServiceConfig& config) {
     dfs_restore_from_bucket_metadata_ =
         !config.enable_ha;
-    const auto dfs_config = DistributedStorageConfig::FromEnvironment();
+    auto dfs_config = DistributedStorageConfig::FromEnvironment();
+    dfs_config.bucket_recovery_enabled = enable_dfs_bucket_recovery_;
     const bool dfs_enabled = DfsEnablementConfig::FromEnvironment().enabled ||
                              dfs_config.UsesKvcs();
     dfs_recovery_rebuild_metadata_.store(

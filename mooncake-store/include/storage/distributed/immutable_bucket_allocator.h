@@ -208,7 +208,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         const DistributedStorageConfig& config);
     bool HasRecoveryData() const { return recovery_files_.has_value(); }
     tl::expected<void, ErrorCode> PrepareRecovery(
-        const std::atomic<bool>& cancelled);
+        const std::atomic<bool>& cancelled, bool apply_watermarks = false);
 
     // Stop this allocator after the configured DFS root was replaced and
     // return a fresh, uninitialized allocator whose bucket ids and entry
@@ -540,6 +540,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      */
     size_t FlushDirtyMetadata();
     void RequestMetadataFlush();
+    // Called after registration drains, before opening DFS writes.
+    void ScheduleEmptyRecoveryBuckets();
+    bool FlushRecoveryOnShutdown();
     void FlushRuntimeMetadata(const std::function<bool()>& can_flush);
 
     // True when this allocator can refresh sealed bucket mtimes. Flushing is
@@ -703,7 +706,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         const BucketEntry& entry) const;
     using BucketMap = std::unordered_map<int64_t, BucketPtr>;
     tl::expected<void, ErrorCode> BuildRecoveredReplicas(
-        BucketMap& buckets, ThreadPool& workers,
+        std::span<const BucketPtr> buckets, ThreadPool& workers,
         const std::atomic<bool>& cancelled);
 
     struct BucketCreationReservation {
@@ -862,7 +865,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     tl::expected<RecoveryFiles, ErrorCode> ScanRecoveryFiles();
     void BackOffRecoveryFlush(BucketState& bucket);
     tl::expected<void, ErrorCode> RecoverFromDisk(
-        RecoveryFiles files, bool recover_metadata,
+        RecoveryFiles files, bool recover_metadata, bool apply_watermarks,
         const std::atomic<bool>& cancelled,
         std::chrono::steady_clock::duration& winner_table_release_time);
     void DiscardUnpublishedRecovery();
@@ -920,6 +923,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Level 2: Pool and lifecycle mutex.
     mutable std::mutex pool_mutex_;
     std::vector<int64_t> sealed_bucket_ids_to_flush_;
+    // Protected by pool_mutex_. Only sealed, recovered buckets are eligible.
+    std::vector<int64_t> empty_recovery_buckets_;
     std::deque<int64_t> ready_bucket_ids_;
     std::deque<EvictedBucket> delete_queue_;
     size_t bucket_creations_in_flight_ = 0;

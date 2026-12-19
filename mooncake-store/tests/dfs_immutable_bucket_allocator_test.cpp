@@ -2916,6 +2916,42 @@ TEST(ImmutableBucketAllocatorTest, TransientShortReadRecoversBeforeRetirement) {
     EXPECT_FALSE(allocator.IsRecoveryIsolatedBucket(0));
 }
 
+TEST(ImmutableBucketAllocatorTest, RecoveryBudgetPrefersHigherBucketIds) {
+    for (int count : {3, 4, 6}) {
+        TempDir tmp("bucket_recovery_budget");
+        for (int id = 0; id < count; ++id) {
+            ASSERT_TRUE(CreateBucketDataFile(tmp, id, kBucketCapacity));
+            ASSERT_TRUE(WriteBucketMetadata(
+                tmp, MakeMetadataSnapshot(id, std::to_string(id), 0, 1)));
+        }
+        auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 5);
+        config.eviction_high_watermark = 0.8;
+        config.eviction_low_watermark = 0.5;
+        config.eviction_enabled = false;
+        auto worker = std::make_shared<BackgroundWorker>([] {});
+        ImmutableBucketAllocator allocator(worker);
+        ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+        const std::atomic<bool> cancelled{false};
+        ASSERT_TRUE(allocator.PrepareRecovery(cancelled, true));
+        auto candidates = allocator.TakeRecoveredReplicas();
+        const int keep = count < 4 ? count : 2;
+        ASSERT_EQ(candidates.size(), static_cast<size_t>(keep));
+        for (int i = 0; i < keep; ++i) {
+            EXPECT_EQ(candidates[i].key, std::to_string(count - 1 - i));
+        }
+        // Simulate timeout before the last retained bucket was registered.
+        allocator.DiscardUnregisteredRecoveredReplicas(
+            std::span(candidates).last(1));
+        allocator.ScheduleEmptyRecoveryBuckets();
+        allocator.FlushRuntimeMetadata([] { return true; });
+        for (int id = 0; id < count; ++id) {
+            const bool retained = id > count - keep;
+            EXPECT_EQ(std::filesystem::exists(BucketMetaFile(tmp, id)), retained);
+            EXPECT_EQ(std::filesystem::exists(BucketDataFile(tmp, id)), retained);
+        }
+    }
+}
+
 TEST(ImmutableBucketAllocatorTest, ResidualFilesAccountCapacityUntilCleanup) {
     TempDir tmp("bucket_recovery_retired_cleanup");
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));

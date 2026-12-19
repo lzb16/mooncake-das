@@ -2061,6 +2061,9 @@ TEST_F(MasterServiceTest,
 
     {
         MasterService service;
+        // The first background watermark check can run immediately, even
+        // with a 60s interval. Isolate eviction triggered by allocation failure.
+        MasterServiceTestPeer::StopEviction(service);
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
         config.replica_num = 1;
@@ -7457,6 +7460,71 @@ TEST_F(MasterServiceTest, DfsRootGuardDoesNotOverwriteMismatchedIdentity) {
         const std::string actual((std::istreambuf_iterator<char>(identity_file)),
                                  std::istreambuf_iterator<char>());
         EXPECT_EQ(actual, invalid_identity);
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, ShutdownInvalidatesOnlyConflictsDuringPreparation) {
+    class PausedRead : public PosixFsAdapter {
+       public:
+        std::promise<void> entered;
+        std::shared_future<void> resume;
+        std::atomic<bool> paused{false};
+        tl::expected<size_t, ErrorCode> ReadFile(const std::string& path,
+                                                 void* buf, size_t len) override {
+            if (path.ends_with(".meta") && !paused.exchange(true)) {
+                entered.set_value();
+                resume.wait_for(std::chrono::seconds(10));
+            }
+            return PosixFsAdapter::ReadFile(path, buf, len);
+        }
+    };
+    const auto root = MakeDfsTestRoot("shutdown_recovery_conflict");
+    ScopedBucketDfsEnv env(root, "1048576", "8");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "true");
+    ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+    const auto config = DistributedStorageConfig::FromEnvironment();
+    {
+        auto service = std::make_unique<MasterService>();
+        MasterServiceTestPeer::StopEviction(*service);
+        {
+            ImmutableBucketAllocator seed;
+            ASSERT_TRUE(seed.Init(config));
+            for (const auto* key : {"replaced", "untouched"}) {
+                auto replica = seed.Allocate(key, 4096);
+                ASSERT_TRUE(replica);
+                ASSERT_TRUE(seed.MarkCommitted(key, *replica));
+            }
+            auto rollover = seed.Allocate("rollover", 1048576);
+            ASSERT_TRUE(rollover);
+            seed.Free("rollover", *rollover);
+        }
+        auto allocator = std::make_shared<ImmutableBucketAllocator>();
+        ASSERT_TRUE(allocator->InitWithDeferredRecovery(config));
+        auto io = std::make_unique<PausedRead>();
+        ASSERT_TRUE(io->Init(root));
+        auto entered = io->entered.get_future();
+        std::promise<void> resume;
+        io->resume = resume.get_future().share();
+        ImmutableBucketAllocatorTestPeer::SetAdapter(*allocator, std::move(io));
+        MasterServiceTestPeer::StartRecovery(*service, allocator, config);
+        ASSERT_EQ(entered.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        MasterServiceTestPeer::RecordRecoveryWrite(*service, "replaced");
+        auto stopped = std::async(std::launch::async, [&] { service.reset(); });
+        EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(100)),
+                  std::future_status::timeout);
+        resume.set_value();
+        stopped.get();
+        ASSERT_TRUE(allocator->IsInitialized());
+        EXPECT_FALSE(allocator->HasPendingRecoveryDiscards());
+    }
+    {
+        ImmutableBucketAllocator restarted;
+        ASSERT_TRUE(restarted.Init(config));
+        auto replicas = restarted.TakeRecoveredReplicas();
+        ASSERT_EQ(replicas.size(), 1u);
+        EXPECT_EQ(replicas.front().key, "untouched");
     }
     std::filesystem::remove_all(root);
 }

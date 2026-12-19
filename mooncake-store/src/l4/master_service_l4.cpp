@@ -661,6 +661,7 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         // Read and validate the static configuration before retiring the old
         // allocator. Retire itself does not take the runtime tuning mutex.
         auto config = DistributedStorageConfig::FromEnvironment();
+        config.bucket_recovery_enabled = enable_dfs_bucket_recovery_;
         if (config.allocator_type != DfsAllocatorType::BUCKET ||
             config.fsdir != root) {
             LOG(ERROR) << "DFS configuration changed during root recovery, "
@@ -1423,6 +1424,7 @@ void MasterService::ProcessInvalidatedDfsBuckets() {
 }
 
 struct MasterService::DfsBucketRecovery {
+    static constexpr size_t kBatchSize = 512;
     DfsBucketRecovery(std::shared_ptr<ImmutableBucketAllocator> owner,
                       std::chrono::steady_clock::time_point started_at,
                       std::chrono::steady_clock::time_point deadline,
@@ -1619,9 +1621,10 @@ void MasterService::RetryDfsBucketRecovery() {
         dfs_allocator_owner_);
     if (!allocator || allocator.get() != bucket_allocator_.get()) return;
     // A failed first attempt to create the recovery context has no snapshot.
-    const auto config = previous && previous->allocator == allocator
-                            ? previous->config
-                            : DistributedStorageConfig::FromEnvironment();
+    auto config = previous && previous->allocator == allocator
+                      ? previous->config
+                      : DistributedStorageConfig::FromEnvironment();
+    config.bucket_recovery_enabled = enable_dfs_bucket_recovery_;
     static DfsLogLimiter retry_log_limiter;
     if (auto suppressed = retry_log_limiter.ShouldLog()) {
         LOG(INFO) << "Retrying DFS bucket recovery on the same root, root="
@@ -1689,9 +1692,14 @@ bool MasterService::StopDfsBucketRecovery(bool drain_preparation) {
     std::lock_guard lifecycle_lock(dfs_recovery_lifecycle_mutex_);
     auto recovery = dfs_bucket_recovery_;
     if (!recovery) return true;
+    // RPCs have drained on shutdown. Stop registration immediately, but let
+    // preparation discover historical keys that conflict with completed Puts.
+    const bool finish_writes =
+        drain_preparation && dfs_recovery_rebuild_metadata_.load() &&
+        dfs_recovery_has_writes_.load() && !recovery->cancelled.load();
     {
         std::lock_guard lock(dfs_recovery_publish_mutex_);
-        recovery->cancelled.store(true, std::memory_order_release);
+        if (!finish_writes) recovery->cancelled.store(true);
         const auto phase = dfs_recovery_phase_.load(std::memory_order_acquire);
         dfs_bucket_recovery_thread_.request_stop();
         if (phase == DfsRecoveryPhase::kPreparing ||
@@ -1712,6 +1720,43 @@ bool MasterService::StopDfsBucketRecovery(bool drain_preparation) {
         // destruction returns, a new instance may reuse this exact directory.
         dfs_bucket_prepare_thread_.join();
     }
+    if (!drain_preparation || !dfs_recovery_rebuild_metadata_.load()) return true;
+    auto& allocator = *recovery->allocator;
+    if (!finish_writes && !allocator.HasPendingRecoveryDiscards()) return true;
+    {
+        std::lock_guard lock(dfs_root_guard_mutex_);
+        if (!dfs_root_guard_ready_ || dfs_root_recovery_needed_ ||
+            dfs_root_identity_repair_pending_) return true;
+    }
+    // Drain any in-flight snapshot before collecting dirty buckets again.
+    dfs_metadata_flush_worker_->Stop();
+    try {
+        if (finish_writes && allocator.IsInitialized()) {
+            auto& candidates = recovery->candidates;
+            if (candidates.empty()) candidates = allocator.TakeRecoveredReplicas();
+            // Registration swaps completed entries to each batch's prefix.
+            // Leave unrelated unfinished entries recoverable on restart.
+            constexpr auto size = DfsBucketRecovery::kBatchSize;
+            for (size_t start = 0; start < candidates.size(); start += size) {
+                const auto batch = start / size;
+                const auto done = batch < recovery->completed_in_batch.size()
+                                      ? recovery->completed_in_batch[batch]
+                                      : 0;
+                const auto end = std::min(start + size, candidates.size());
+                for (size_t i = start + done; i < end; ++i) {
+                    if (MayHaveBeenWrittenDuringDfsRecovery(candidates[i].key)) {
+                        allocator.DiscardUnregisteredRecoveredReplicas(
+                            std::span(candidates).subspan(i, 1));
+                    }
+                }
+            }
+        }
+        if (!allocator.FlushRecoveryOnShutdown()) {
+            LOG(ERROR) << "DFS recovery invalidation incomplete at shutdown";
+        }
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "DFS recovery shutdown flush failed: " << e.what();
+    }
     return true;
 }
 
@@ -1724,10 +1769,10 @@ void MasterService::RunDfsBucketRecovery(
     ErrorCode failure = ErrorCode::INTERNAL_ERROR;
     try {
         bool prepared = recovery->allocator->IsInitialized();
-        if (!prepared && !stop.stop_requested()) {
+        if (!prepared && !recovery->cancelled.load()) {
             // Keep ownership even if cancellation wakes the coordinator before
             // an in-flight filesystem operation returns.
-            dfs_bucket_prepare_thread_ = std::jthread([recovery] {
+            dfs_bucket_prepare_thread_ = std::jthread([recovery, rebuild_metadata] {
                 bool prepared = false;
                 ErrorCode error = ErrorCode::INTERNAL_ERROR;
                 try {
@@ -1740,7 +1785,7 @@ void MasterService::RunDfsBucketRecovery(
                     if (result &&
                         !recovery->cancelled.load(std::memory_order_acquire)) {
                         result = recovery->allocator->PrepareRecovery(
-                            recovery->cancelled);
+                            recovery->cancelled, rebuild_metadata);
                     }
                     prepared = result && recovery->allocator->IsInitialized();
                     error =
@@ -1812,6 +1857,9 @@ void MasterService::RunDfsBucketRecovery(
             }
             const auto skipped = RegisterRecoveredDfsReplicas(
                 *recovery, stop, rebuild_metadata);
+            if (skipped && rebuild_metadata && !stop.stop_requested()) {
+                recovery->allocator->ScheduleEmptyRecoveryBuckets();
+            }
             registered = skipped.has_value();
             skipped_at_deadline = skipped.value_or(0);
         }
@@ -1959,7 +2007,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
         group_hook = dfs_registration_group_hook_for_testing_;
     }
 
-    constexpr size_t kBatchSize = 512;
+    constexpr size_t kBatchSize = DfsBucketRecovery::kBatchSize;
     constexpr size_t kSampleInterval = 1024;
     const size_t batches = (candidates.size() - 1) / kBatchSize + 1;
     const size_t workers = std::min<size_t>(
