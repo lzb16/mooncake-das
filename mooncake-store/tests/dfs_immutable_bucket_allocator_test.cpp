@@ -5111,11 +5111,14 @@ TEST(ImmutableBucketAllocatorTest,
                     const size_t slot_idx =
                         (batch_id * 3 + i + static_cast<uint64_t>(w) * 17) %
                         kSlots;
-                    // Commit most entries; leave a few to be freed while PENDING.
-                    if ((batch_id + i) % 7 != 0) {
-                        (void)alloc.MarkCommitted(results[i].key,
-                                                  results[i].descriptor);
+                    // Exercise rollback without pinning every sealed bucket:
+                    // slot replacement itself requires a successful allocation.
+                    if ((batch_id + i) % 7 == 0) {
+                        alloc.Free(results[i].key, results[i].descriptor);
+                        continue;
                     }
+                    (void)alloc.MarkCommitted(results[i].key,
+                                              results[i].descriptor);
                     std::optional<std::pair<std::string, DistributedFSDescriptor>>
                         replaced;
                     {
@@ -5175,7 +5178,8 @@ TEST(ImmutableBucketAllocatorTest,
                 (++round % 5 == 0)
                     ? alloc.PrepareEvictionForLowUtilization(0.5)
                     : alloc.PrepareEviction();
-            if (!pending.Empty()) {
+            // A valid bucket with no remaining live keys can also be evicted.
+            if (pending.bucket_id() >= 0) {
                 if (round % 4 == 0) {
                     alloc.AbortEviction(std::move(pending));
                 } else {

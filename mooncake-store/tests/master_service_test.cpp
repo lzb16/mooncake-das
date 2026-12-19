@@ -11156,7 +11156,6 @@ TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplica
             {
                 ScopedBucketDfsEnv env(root, "1048576", "16");
                 const bool enabled = mode != RecoveryMode::kDisabled;
-                const bool keep_dfs = mode == RecoveryMode::kHealthy;
                 ScopedEnvVar recovery_env(
                     "MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED",
                     enabled ? "1" : "0");
@@ -11229,18 +11228,18 @@ TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplica
                 }
                 for (const auto& key : {"mixed", "local", "dfs_only"}) {
                     auto hold = MasterServiceTestPeer::ReadObject(target, {TenantId::Default(), key});
-                    if (std::string(key) == "dfs_only" && !keep_dfs) {
+                    // HA disables bucket recovery regardless of the env flag.
+                    if (std::string(key) == "dfs_only") {
                         EXPECT_FALSE(hold);
                         continue;
                     }
                     ASSERT_TRUE(hold);
-                    EXPECT_EQ(hold->metadata().CountReplicas(),
-                              std::string(key) == "dfs_only"
-                                  ? 1u
-                                  : (keep_dfs ? 2u : 1u));
-                    EXPECT_EQ(
-                        hold->metadata().HasReplica(&Replica::is_dfs_replica),
-                        keep_dfs);
+                    EXPECT_EQ(hold->metadata().CountReplicas(), 1u);
+                    EXPECT_FALSE(hold->metadata().HasReplica(
+                        &Replica::is_dfs_replica));
+                    EXPECT_TRUE(hold->metadata().HasReplica(
+                        std::string(key) == "mixed" ? &Replica::is_memory_replica
+                                                    : &Replica::is_local_disk_replica));
                 }
                 auto healthy_object = MasterServiceTestPeer::ReadObject(
                     target, {TenantId::Default(), "healthy"});
@@ -11249,8 +11248,10 @@ TEST_F(MasterServiceTest, StandbyDfsRecoveryFilterPreservesMemoryAndLocalReplica
                     &Replica::is_memory_replica));
                 if (mode == RecoveryMode::kIsolated) {
                     EXPECT_TRUE(target.UsesDfsBucketAllocator());
-                    EXPECT_FALSE(std::filesystem::is_symlink(isolated_meta));
-                    EXPECT_FALSE(std::filesystem::exists(isolated_data));
+                    WaitUntil([&] {
+                        return !std::filesystem::is_symlink(isolated_meta) &&
+                               !std::filesystem::exists(isolated_data);
+                    });
                 }
                 EXPECT_EQ(MasterMetricManager::instance().get_active_clients(), baseline);
             }
