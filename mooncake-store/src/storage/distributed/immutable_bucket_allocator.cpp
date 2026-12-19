@@ -4565,26 +4565,21 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
     };
 
     std::deque<std::future<ReplicaBatch>> pending;
-    const auto enqueue_batch = [&](BucketPtr bucket, EntryIterator first,
-                                   bool continuation) {
+    const auto enqueue_batch = [&](BucketPtr bucket, EntryIterator first) {
         auto task = std::make_shared<std::packaged_task<ReplicaBatch()>>(
             [build_batch, bucket = std::move(bucket), first]() mutable {
                 return build_batch(std::move(bucket), first);
             });
-        // Consume all chunks of the newer bucket before the next ID, even
-        // if the latter finished first. Keep only one chunk per bucket live.
-        if (continuation) {
-            pending.push_front(task->get_future());
-        } else {
-            pending.push_back(task->get_future());
-        }
+        // Admit buckets in descending ID order, but rotate their batches so
+        // one large bucket cannot stall progress on the other active buckets.
+        pending.push_back(task->get_future());
         workers.enqueue([task] { (*task)(); });
     };
     auto next_bucket = buckets.begin();
     const auto enqueue_next_bucket = [&] {
         if (next_bucket == buckets.end()) return;
         const auto& bucket = *next_bucket++;
-        enqueue_batch(bucket, bucket->entries.begin(), false);
+        enqueue_batch(bucket, bucket->entries.begin());
     };
     const size_t batch_limit =
         std::min(workers.size(), kMaxRecoveryReplicaBatches);
@@ -4610,7 +4605,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
             }
         }
         if (next != bucket->entries.end()) {
-            enqueue_batch(std::move(bucket), next, true);
+            enqueue_batch(std::move(bucket), next);
         } else {
             enqueue_next_bucket();
         }
