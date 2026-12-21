@@ -65,8 +65,6 @@
 
 namespace mooncake {
 
-class Environ;
-
 // Atomically publishes a borrowed allocator pointer. Active and retired
 // owners keep the pointer valid through the lifetime of MasterService.
 template <typename T>
@@ -1435,7 +1433,9 @@ class MasterService {
     // the namespaces so that it outlives them.
     NamespacePolicy* policy_ = nullptr;
 
-    static size_t ResolveMetadataStripeCount(const Environ& env);
+    // The test peer uses a small route for tests that need many colliding keys.
+    MasterService(const MasterServiceConfig& config,
+                  size_t metadata_stripe_count);
     const size_t metadata_stripe_count_;
     // Test injection before the namespace is allocated.
     std::function<void()> before_namespace_create_hook_;
