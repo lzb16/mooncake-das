@@ -15,4 +15,13 @@ inline bool DfsIoTraceEnabled() {
     return enabled;
 }
 
+// Permit one extra read after an eligible direct-read EFAULT in this process.
+inline bool DfsDioCompareEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MC_STORE_DFS_DIO_COMPARE");
+        return value != nullptr && TryParseBool(value).value_or(false);
+    }();
+    return enabled;
+}
+
 }  // namespace mooncake

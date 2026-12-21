@@ -9,10 +9,13 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -86,7 +89,8 @@ void TracePosixIo(DfsLogLimiter& limiter, const char* syscall, const char* path,
         }
     }
     LOG(INFO) << "DFS_IO_TRACE event=syscall syscall=" << syscall
-              << " path=" << path << " fd=" << fd << " fd_flags=" << flags
+              << " path=" << path << " pid=" << ::getpid()
+              << " fd=" << fd << " fd_flags=" << flags
               << " fd_flags_errno=" << flags_errno << " o_direct=" << direct_flag
               << " offset=" << offset << " bytes=" << bytes
               << " iovcnt=" << iovcnt << " ret=" << result
@@ -94,6 +98,82 @@ void TracePosixIo(DfsLogLimiter& limiter, const char* syscall, const char* path,
               << " iov_base/len:" << buffers.str();
     errno = saved_errno;
 }
+
+#ifdef O_DIRECT
+std::string BufferVmFlags(const void* address) {
+    const auto target = reinterpret_cast<uintptr_t>(address);
+    std::ifstream maps("/proc/self/smaps");
+    bool found = false;
+    for (std::string line; std::getline(maps, line);) {
+        unsigned long long start, end;
+        if (std::sscanf(line.c_str(), "%llx-%llx", &start, &end) == 2) {
+            if (found) break;
+            found = start <= target && target < end;
+        } else if (found && line.compare(0, 8, "VmFlags:") == 0) {
+            return line.substr(8);
+        }
+    }
+    return "unavailable";
+}
+
+void CompareDirectReadBuffer(int fd, const iovec* iov, int iovcnt,
+                             int64_t offset) {
+    constexpr size_t kMaxCompareBytes = 4 * 1024 * 1024;
+    // Keep the syscall shape identical. A vector with several segments would
+    // require separate allocations of the same shape to isolate memory type.
+    if (iovcnt != 1 || iov[0].iov_len == 0 ||
+        iov[0].iov_len > kMaxCompareBytes) {
+        LOG_FIRST_N(INFO, 1)
+            << "DFS_IO_TRACE event=dio_compare_skipped reason=unsupported_shape"
+            << " pid=" << ::getpid() << " fd=" << fd << " offset=" << offset
+            << " iovcnt=" << iovcnt;
+        return;
+    }
+    static std::atomic<bool> attempted{false};
+    if (attempted.load(std::memory_order_relaxed) ||
+        attempted.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_DIRECT) == 0) {
+        const int flags_errno = flags < 0 ? errno : 0;
+        LOG(INFO) << "DFS_IO_TRACE event=dio_compare_skipped reason=no_direct_fd"
+                  << " pid=" << ::getpid() << " fd=" << fd
+                  << " offset=" << offset << " fd_flags=" << flags
+                  << " errno=" << flags_errno;
+        return;
+    }
+    void* raw = nullptr;
+    const int alloc_error =
+        ::posix_memalign(&raw, kDirectIoAlignment, iov[0].iov_len);
+    if (alloc_error != 0) {
+        LOG(INFO) << "DFS_IO_TRACE event=dio_compare_skipped reason=allocation"
+                  << " pid=" << ::getpid() << " fd=" << fd
+                  << " offset=" << offset << " errno=" << alloc_error;
+        return;
+    }
+    std::unique_ptr<void, decltype(&::free)> plain(raw, &::free);
+    const iovec plain_iov{plain.get(), iov[0].iov_len};
+    ssize_t result;
+    do {
+        result = ::preadv(fd, &plain_iov, 1, static_cast<off_t>(offset));
+    } while (result < 0 && errno == EINTR);
+    const int plain_errno = result < 0 ? errno : 0;
+    LOG(INFO) << "DFS_IO_TRACE event=dio_compare pid=" << ::getpid()
+              << " fd=" << fd << " fd_flags=" << flags << " o_direct=1"
+              << " offset=" << offset << " bytes=" << iov[0].iov_len
+              << " iovcnt=1 original_base=" << iov[0].iov_base
+              << " original_ret=-1 original_errno=" << EFAULT
+              << " original_vm_flags=\"" << BufferVmFlags(iov[0].iov_base) << '"'
+              << " plain_base=" << plain.get() << " plain_ret=" << result
+              << " plain_errno=" << plain_errno
+              << " plain_full_read="
+              << (result >= 0 && static_cast<size_t>(result) == iov[0].iov_len)
+              << " plain_vm_flags=\""
+              << BufferVmFlags(plain.get()) << '"';
+}
+#endif
 
 }  // namespace
 
@@ -672,6 +752,12 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
     if (ret < 0) {
         const int saved_errno = errno;
         if (saved_errno == EFAULT) {
+#ifdef O_DIRECT
+            if (DfsDioCompareEnabled()) {
+                CompareDirectReadBuffer(fd, iov, iovcnt, offset);
+                errno = saved_errno;
+            }
+#endif
             return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
         }
         return tl::make_unexpected(saved_errno == ENOENT
