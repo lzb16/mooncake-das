@@ -195,6 +195,11 @@ struct RpcNameTraits<&WrappedMasterService::RemoveAll> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::RemoveAllV2> {
+    static constexpr const char* value = "RemoveAllV2";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::BatchRemove> {
     static constexpr const char* value = "BatchRemove";
 };
@@ -444,7 +449,7 @@ DEFINE_WEIGHT_RPC_NAME(DeleteWeightRevision);
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
-    Args&&... args) {
+    bool* missing_handler, Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok() || !client_pool) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -469,6 +474,12 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
+                if (missing_handler &&
+                    result.error().code ==
+                        coro_rpc::errc::function_not_registered) {
+                    *missing_handler = true;
+                    co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                }
                 if (result.error().code == coro_rpc::errc::timed_out) {
                     LOG(ERROR) << "RPC call timed out: " << result.error().msg;
                     co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
@@ -492,7 +503,7 @@ template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_pool(
     RpcClientPool& client_accessor, Args&&... args) {
     return invoke_rpc_with_client_pool<ServiceMethod, ReturnType>(
-        client_accessor.GetClientPool(), std::forward<Args>(args)...);
+        client_accessor.GetClientPool(), nullptr, std::forward<Args>(args)...);
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
@@ -630,7 +641,7 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
             : client_accessor_->PoolForAddress(master_addr);
     auto result =
         invoke_rpc_with_client_pool<&WrappedMasterService::ServiceReady,
-                                    std::string>(probe);
+                                    std::string>(probe, nullptr);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
         return result.error();
@@ -1168,8 +1179,21 @@ tl::expected<long, ErrorCode> MasterClient::RemoveAll(bool force) {
     ScopedVLogTimer timer(1, "MasterClient::RemoveAll");
     timer.LogRequest("action=remove_all_objects, force=", force);
 
-    auto result = invoke_rpc<&WrappedMasterService::RemoveAll, long>(
-        force, tenant_id_.value());
+    const auto pool = client_accessor_->GetClientPool();
+    bool missing_handler = false;
+    auto result =
+        invoke_rpc_with_client_pool<&WrappedMasterService::RemoveAllV2, long>(
+            pool, &missing_handler, force, tenant_id_.value());
+    if (missing_handler) {
+        // An older Master did not execute the unregistered RPC.
+        result =
+            invoke_rpc_with_client_pool<&WrappedMasterService::RemoveAll, long>(
+                pool, nullptr, force, tenant_id_.value());
+        if (result && *result < 0) {
+            result =
+                tl::make_unexpected(fromInt(static_cast<int32_t>(*result)));
+        }
+    }
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1307,7 +1331,7 @@ tl::expected<PingResponse, ErrorCode> MasterClient::Ping() {
     }
     auto result =
         invoke_rpc_with_client_pool<&WrappedMasterService::Ping, PingResponse>(
-            ping_pool, client_id_);
+            ping_pool, nullptr, client_id_);
     timer.LogResponseExpected(result);
     return result;
 }

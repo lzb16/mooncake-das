@@ -1402,30 +1402,41 @@ tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
 }
 
 long WrappedMasterService::RemoveAll(bool force, const std::string& tenant_id) {
-    ScopedVLogTimer timer(1, "RemoveAll");
+    auto result = RemoveAllV2(force, tenant_id);
+    if (!result) {
+        LOG_EVERY_N(WARNING, 100)
+            << "Legacy RemoveAll rejected, tenant_id=" << tenant_id
+            << ", error=" << result.error();
+        // The legacy RPC has only a scalar result. Return the negative error
+        // code so clients can distinguish rejection from a successful no-op;
+        // MasterClient decodes negative legacy results for old masters too.
+        return static_cast<long>(static_cast<int32_t>(result.error()));
+    }
+    return *result;
+}
+
+tl::expected<long, ErrorCode> WrappedMasterService::RemoveAllV2(
+    bool force, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "RemoveAllV2");
     timer.LogRequest("action=remove_all_objects, force=", force,
                      ", tenant_id=", tenant_id);
-    MasterMetricManager::instance().inc_remove_all_requests();
+    auto& metrics = MasterMetricManager::instance();
+    metrics.inc_remove_all_requests();
     // Empty tenant_id => clear ALL tenants (broadcast SSD signal to every
     // client, overlapping with metadata deletion). A specific tenant_id =>
     // scoped clear (only signal clients owning that tenant's disk replicas).
-    if (tenant_id.empty()) {
-        long result = master_service_.RemoveAll(force);
-        timer.LogResponse("items_removed=", result);
-        return result;
-    }
-    auto resolved_tenant_id = ResolveRequestTenantId(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue);
-    if (!resolved_tenant_id) {
-        // Keep the legacy scalar wire result; unlike the other tenant-bearing
-        // RPCs, RemoveAll cannot propagate an ErrorCode without a wire change.
-        LOG(WARNING) << "RemoveAll rejected an invalid tenant id";
-        timer.LogResponse("error=", toString(resolved_tenant_id.error()));
-        return 0;
-    }
-    long result = master_service_.RemoveAll(*resolved_tenant_id, force);
-    timer.LogResponse("items_removed=", result);
+    auto result =
+        tenant_id.empty()
+            ? master_service_.RemoveAllWithStatus(force)
+            : WithRequestTenant(master_service_.IsTenantQuotaEnabled()
+                                    ? std::string_view(tenant_id)
+                                    : TenantId::kDefaultValue,
+                                [&](const TenantId& resolved_tenant) {
+                                    return master_service_.RemoveAllWithStatus(
+                                        resolved_tenant, force);
+                                });
+    if (!result) metrics.inc_remove_all_failures();
+    timer.LogResponseExpected(result);
     return result;
 }
 
@@ -2606,7 +2617,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::BatchUpsertEnd,
         &WrappedMasterService::BatchUpsertRevoke, &WrappedMasterService::Remove,
         &WrappedMasterService::RemoveByRegex, &WrappedMasterService::RemoveAll,
-        &WrappedMasterService::BatchRemove, &WrappedMasterService::MountSegment,
+        &WrappedMasterService::RemoveAllV2, &WrappedMasterService::BatchRemove,
+        &WrappedMasterService::MountSegment,
         &WrappedMasterService::MountNoFSegment,
         &WrappedMasterService::ReMountSegment,
         &WrappedMasterService::ReMountNoFSegment,

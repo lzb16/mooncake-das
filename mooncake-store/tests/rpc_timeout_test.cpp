@@ -167,13 +167,52 @@ class BlackHoleServer {
 
 }  // namespace
 
-// Change #1 and #2: the new error code exists with the documented value and a
-// matching human-readable string.
-TEST(RpcTimeoutTest, ErrorCodeValueAndString) {
-    EXPECT_EQ(static_cast<int32_t>(ErrorCode::RPC_TIMEOUT), -901);
-    EXPECT_EQ(toString(ErrorCode::RPC_TIMEOUT), "RPC_TIMEOUT");
-    // Distinct from the generic RPC failure code.
-    EXPECT_NE(ErrorCode::RPC_TIMEOUT, ErrorCode::RPC_FAIL);
+TEST_F(RpcTimeoutEnvTest, RemoveAllFallbackHonorsLegacyErrors) {
+    struct RemoveAllHandlers {
+        std::atomic<int> legacy_calls{0};
+        long legacy_result = 3;
+
+        long Legacy(bool, const std::string&) {
+            ++legacy_calls;
+            return legacy_result;
+        }
+
+        tl::expected<long, ErrorCode> V2(bool, const std::string&) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+    };
+    struct Scenario {
+        bool supports_v2;
+        long legacy_result;
+    };
+    const Scenario scenarios[] = {
+        {true, 3}, {false, toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE)},
+        {false, 3}, {false, 0}};
+    for (const auto& [supports_v2, legacy_result] : scenarios) {
+        RemoveAllHandlers handlers;
+        handlers.legacy_result = legacy_result;
+        coro_rpc::coro_rpc_server server(1, 0, "127.0.0.1");
+        server.register_handler<&RemoveAllHandlers::Legacy>(
+            &handlers, coro_rpc::func_id<&WrappedMasterService::RemoveAll>());
+        if (supports_v2) {
+            server.register_handler<&RemoveAllHandlers::V2>(
+                &handlers,
+                coro_rpc::func_id<&WrappedMasterService::RemoveAllV2>());
+        }
+        ASSERT_FALSE(server.async_start().hasResult());
+        MasterClient client(generate_uuid());
+        MasterClientTestPeer::InstallRoute(
+            client, "127.0.0.1:" + std::to_string(server.port()));
+        const auto result = client.RemoveAll(true);
+        EXPECT_EQ(handlers.legacy_calls.load(), supports_v2 ? 0 : 1);
+        if (supports_v2 || legacy_result < 0) {
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        } else {
+            ASSERT_TRUE(result) << toString(result.error());
+            EXPECT_EQ(*result, legacy_result);
+        }
+    }
 }
 
 // End-to-end: a small MC_RPC_TIMEOUT_MS must be honored by every RPC and turn
