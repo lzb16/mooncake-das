@@ -5,6 +5,9 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#if defined(__linux__)
+#include <sys/utsname.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -99,19 +102,59 @@ void TracePosixIo(DfsLogLimiter& limiter, const char* syscall, const char* path,
     errno = saved_errno;
 }
 
-#ifdef O_DIRECT
-std::string BufferVmFlags(const void* address) {
-    const auto target = reinterpret_cast<uintptr_t>(address);
+#if defined(__linux__) && defined(O_DIRECT)
+struct BufferMapping {
+    std::string permissions = "unavailable";
+    std::string vm_flags = "unavailable";
+    bool covers_buffer = false;
+};
+
+BufferMapping ReadBufferMapping(const iovec& buffer) {
+    const auto target = reinterpret_cast<uintptr_t>(buffer.iov_base);
     std::ifstream maps("/proc/self/smaps");
+    BufferMapping mapping;
     bool found = false;
     for (std::string line; std::getline(maps, line);) {
         unsigned long long start, end;
-        if (std::sscanf(line.c_str(), "%llx-%llx", &start, &end) == 2) {
+        char permissions[5];
+        if (std::sscanf(line.c_str(), "%llx-%llx %4s", &start, &end,
+                        permissions) == 3) {
             if (found) break;
             found = start <= target && target < end;
+            if (found) {
+                mapping.permissions = permissions;
+                mapping.covers_buffer = buffer.iov_len <= end - target;
+            }
         } else if (found && line.compare(0, 8, "VmFlags:") == 0) {
-            return line.substr(8);
+            mapping.vm_flags = line.substr(8);
+            break;
         }
+    }
+    return mapping;
+}
+
+std::string ReadMountType(int fd) {
+    std::ifstream fd_info("/proc/self/fdinfo/" + std::to_string(fd));
+    std::string mount_id;
+    for (std::string line; std::getline(fd_info, line);) {
+        if (line.compare(0, 7, "mnt_id:") == 0) {
+            std::istringstream fields(line.substr(7));
+            fields >> mount_id;
+            break;
+        }
+    }
+    if (mount_id.empty()) return "unavailable";
+
+    const auto prefix = mount_id + ' ';
+    std::ifstream mounts("/proc/self/mountinfo");
+    for (std::string line; std::getline(mounts, line);) {
+        if (line.compare(0, prefix.size(), prefix) != 0) continue;
+        const auto separator = line.find(" - ");
+        if (separator == std::string::npos) break;
+        std::istringstream fields(line.substr(separator + 3));
+        std::string type;
+        if (fields >> type) return type;
+        break;
     }
     return "unavailable";
 }
@@ -130,20 +173,18 @@ void CompareDirectReadBuffer(int fd, const iovec* iov, int iovcnt,
         return;
     }
     static std::atomic<bool> attempted{false};
-    if (attempted.load(std::memory_order_relaxed) ||
-        attempted.exchange(true, std::memory_order_relaxed)) {
-        return;
-    }
+    if (attempted.load(std::memory_order_relaxed)) return;
 
     const int flags = ::fcntl(fd, F_GETFL);
     if (flags < 0 || (flags & O_DIRECT) == 0) {
         const int flags_errno = flags < 0 ? errno : 0;
-        LOG(INFO) << "DFS_IO_TRACE event=dio_compare_skipped reason=no_direct_fd"
-                  << " pid=" << ::getpid() << " fd=" << fd
-                  << " offset=" << offset << " fd_flags=" << flags
-                  << " errno=" << flags_errno;
+        LOG_FIRST_N(INFO, 1)
+            << "DFS_IO_TRACE event=dio_compare_skipped reason=no_direct_fd"
+            << " pid=" << ::getpid() << " fd=" << fd << " offset=" << offset
+            << " fd_flags=" << flags << " errno=" << flags_errno;
         return;
     }
+    if (attempted.exchange(true, std::memory_order_relaxed)) return;
     void* raw = nullptr;
     const int alloc_error =
         ::posix_memalign(&raw, kDirectIoAlignment, iov[0].iov_len);
@@ -155,23 +196,58 @@ void CompareDirectReadBuffer(int fd, const iovec* iov, int iovcnt,
     }
     std::unique_ptr<void, decltype(&::free)> plain(raw, &::free);
     const iovec plain_iov{plain.get(), iov[0].iov_len};
+    LOG(INFO) << "DFS_IO_TRACE event=dio_compare_begin pid=" << ::getpid()
+              << " fd=" << fd << " offset=" << offset
+              << " bytes=" << iov[0].iov_len
+              << " original_base=" << iov[0].iov_base;
+    // Compare against the exact same file range without touching the caller's
+    // buffer or using this diagnostic result to complete the request.
     ssize_t result;
     do {
         result = ::preadv(fd, &plain_iov, 1, static_cast<off_t>(offset));
     } while (result < 0 && errno == EINTR);
     const int plain_errno = result < 0 ? errno : 0;
+    struct stat file_info{};
+    const int stat_error = ::fstat(fd, &file_info) == 0 ? 0 : errno;
+    const auto original_mapping = ReadBufferMapping(iov[0]);
+    const auto plain_mapping = ReadBufferMapping(plain_iov);
+    struct utsname system_info{};
+    const bool have_kernel_release = ::uname(&system_info) == 0;
     LOG(INFO) << "DFS_IO_TRACE event=dio_compare pid=" << ::getpid()
               << " fd=" << fd << " fd_flags=" << flags << " o_direct=1"
-              << " offset=" << offset << " bytes=" << iov[0].iov_len
+              << " file_dev=" << file_info.st_dev
+              << " file_ino=" << file_info.st_ino
+              << " fstat_errno=" << stat_error << " offset=" << offset
+              << " bytes=" << iov[0].iov_len
               << " iovcnt=1 original_base=" << iov[0].iov_base
               << " original_ret=-1 original_errno=" << EFAULT
-              << " original_vm_flags=\"" << BufferVmFlags(iov[0].iov_base) << '"'
+              << " original_permissions=" << original_mapping.permissions
+              << " original_vma_covers_buffer="
+              << original_mapping.covers_buffer << " original_vm_flags=\""
+              << original_mapping.vm_flags << '"'
               << " plain_base=" << plain.get() << " plain_ret=" << result
-              << " plain_errno=" << plain_errno
-              << " plain_full_read="
+              << " plain_errno=" << plain_errno << " plain_full_read="
               << (result >= 0 && static_cast<size_t>(result) == iov[0].iov_len)
-              << " plain_vm_flags=\""
-              << BufferVmFlags(plain.get()) << '"';
+              << " plain_permissions=" << plain_mapping.permissions
+              << " plain_vma_covers_buffer=" << plain_mapping.covers_buffer
+              << " plain_vm_flags=\"" << plain_mapping.vm_flags << '"'
+              << " mount_type=" << ReadMountType(fd) << " kernel_release="
+              << (have_kernel_release ? system_info.release : "unavailable");
+
+    // Recheck the initial failure after the control read. The caller still
+    // owns the destination and will take its normal EFAULT path regardless of
+    // the replay result, so this cannot falsely complete the request.
+    ssize_t replay;
+    do {
+        replay = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
+    } while (replay < 0 && errno == EINTR);
+    const int replay_errno = replay < 0 ? errno : 0;
+    LOG(INFO) << "DFS_IO_TRACE event=dio_compare_replay pid=" << ::getpid()
+              << " fd=" << fd << " offset=" << offset
+              << " original_base=" << iov[0].iov_base
+              << " replay_ret=" << replay << " replay_errno=" << replay_errno
+              << " replay_full_read="
+              << (replay >= 0 && static_cast<size_t>(replay) == iov[0].iov_len);
 }
 #endif
 
@@ -752,9 +828,16 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
     if (ret < 0) {
         const int saved_errno = errno;
         if (saved_errno == EFAULT) {
-#ifdef O_DIRECT
+#if defined(__linux__) && defined(O_DIRECT)
             if (DfsDioCompareEnabled()) {
-                CompareDirectReadBuffer(fd, iov, iovcnt, offset);
+                try {
+                    CompareDirectReadBuffer(fd, iov, iovcnt, offset);
+                } catch (...) {
+                    LOG_FIRST_N(WARNING, 1)
+                        << "DFS_IO_TRACE event=dio_compare_skipped "
+                           "reason=diagnostic_exception pid="
+                        << ::getpid() << " fd=" << fd << " offset=" << offset;
+                }
                 errno = saved_errno;
             }
 #endif

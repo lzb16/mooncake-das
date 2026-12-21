@@ -250,9 +250,11 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                       << admission_limits.prefetch_limit_bytes;
             if (DfsIoTraceEnabled()) {
                 LOG(INFO) << "DFS_IO_TRACE event=unified_arena host_base="
-                          << static_cast<const void*>(pinned_restore_arena_->data)
+                          << static_cast<const void*>(
+                                 pinned_restore_arena_->data)
                           << " bytes=" << pinned_restore_arena_->capacity
-                          << " mapped=" << pinned_restore_arena_->mapped;
+                          << " mapped=" << pinned_restore_arena_->mapped
+                          << " dio_compare_enabled=" << DfsDioCompareEnabled();
             }
             const auto validate_chunk =
                 [this, read_min_protection_bytes, dfs_alignment](

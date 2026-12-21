@@ -20,6 +20,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <unistd.h>
 
 #include "environ.h"
 #include "ext/dfe_loader.h"
@@ -226,14 +227,16 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
                     if (DfsIoTraceEnabled()) {
                         static DfsLogLimiter limiter;
                         if (auto suppressed = limiter.ShouldLog()) {
-                            LOG(INFO) << "DFS_IO_TRACE event=dfe_read_efault fd="
-                                      << io_fd << " run_offset=" << offset
-                                      << " run_bytes=" << total_size
-                                      << " run_iovcnt=" << iovec_count
-                                      << " syscall_offset=" << io_offset
-                                      << " syscall_iovcnt=" << io_iovcnt
-                                      << " run_bytes_done=" << *bytes_done
-                                      << " suppressed=" << *suppressed;
+                            LOG(INFO)
+                                << "DFS_IO_TRACE event=dfe_read_efault fd="
+                                << io_fd << " run_offset=" << offset
+                                << " pid=" << ::getpid()
+                                << " run_bytes=" << total_size
+                                << " run_iovcnt=" << iovec_count
+                                << " syscall_offset=" << io_offset
+                                << " syscall_iovcnt=" << io_iovcnt
+                                << " run_bytes_done=" << *bytes_done
+                                << " suppressed=" << *suppressed;
                         }
                     }
                     *error_code = EFAULT;
@@ -1469,7 +1472,7 @@ DistributedStorageBackend::PrepareReadTasks(
                     (task.direct_read ? direct_log : buffered_log).ShouldLog()) {
                 LOG(INFO) << "DFS_IO_TRACE event=read_route bucket="
                           << request.descriptor.shard_idx
-                          << " fd=" << task.target.fd
+                          << " pid=" << ::getpid() << " fd=" << task.target.fd
                           << " offset=" << task.io_offset
                           << " bytes=" << task.total_size
                           << " direct_read_enabled="
@@ -1775,14 +1778,16 @@ void DistributedStorageBackend::ExecuteReadTasks(
             static DfsLogLimiter success_log, failure_log;
             if (auto suppressed = (result ? success_log : failure_log).ShouldLog()) {
                 LOG(INFO) << "DFS_IO_TRACE event=buffered_retry source=dfe"
+                          << " pid=" << ::getpid()
                           << " bucket=" << requests[index].descriptor.shard_idx
                           << " direct_fd=" << direct_fd
                           << " buffered_fd=" << (target ? task.target.fd : -1)
                           << " offset=" << task.io_offset
-                          << " bytes=" << task.total_size
-                          << " input_iovcnt=" << io_requests[io_index].iovec_count
-                          << " bytes_before_retry=" << io_results[io_index].bytes_done
-                          << " error=" << (result ? ErrorCode::OK : result.error())
+                          << " bytes=" << task.total_size << " input_iovcnt="
+                          << io_requests[io_index].iovec_count
+                          << " bytes_before_retry="
+                          << io_results[io_index].bytes_done << " error="
+                          << (result ? ErrorCode::OK : result.error())
                           << " suppressed=" << *suppressed;
             }
         }

@@ -1582,13 +1582,14 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             if (auto suppressed =
                     (prefetch_only ? prefetch_log : on_demand_log).ShouldLog()) {
                 const auto& descriptor = view.entry->replica.get_dfs_descriptor();
-                LOG(INFO) << "DFS_IO_TRACE event=read_buffer trace_id=" << trace_id
+                LOG(INFO) << "DFS_IO_TRACE event=read_buffer trace_id="
+                          << trace_id << " pid=" << ::getpid()
                           << " prefetch=" << prefetch_only
                           << " bucket=" << descriptor.shard_idx
                           << " offset=" << descriptor.offset
                           << " arena_base=" << arena->ptr()
-                          << " arena_bytes=" << arena->size()
-                          << " host_base=" << static_cast<const void*>(view_ptr)
+                          << " arena_bytes=" << arena->size() << " host_base="
+                          << static_cast<const void *>(view_ptr)
                           << " bytes=" << view.size
                           << " device_alias=" << (view_device_ptr != nullptr)
                           << " slices=" << disk_slices.size()
