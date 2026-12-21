@@ -1,5 +1,6 @@
 #include "l4/distributed_storage_internal.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/dfs_io_trace.h"
 #include "storage/distributed/dfs_log_limiter.h"
 
 #include <algorithm>
@@ -222,6 +223,19 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
                 }
                 if (op == MOONCAKE_EXT_IO_READ && direct_io &&
                     result.error() == ErrorCode::FILE_INVALID_BUFFER) {
+                    if (DfsIoTraceEnabled()) {
+                        static DfsLogLimiter limiter;
+                        if (auto suppressed = limiter.ShouldLog()) {
+                            LOG(INFO) << "DFS_IO_TRACE event=dfe_read_efault fd="
+                                      << io_fd << " run_offset=" << offset
+                                      << " run_bytes=" << total_size
+                                      << " run_iovcnt=" << iovec_count
+                                      << " syscall_offset=" << io_offset
+                                      << " syscall_iovcnt=" << io_iovcnt
+                                      << " run_bytes_done=" << *bytes_done
+                                      << " suppressed=" << *suppressed;
+                        }
+                    }
                     *error_code = EFAULT;
                     return MOONCAKE_EXT_STATUS_IO_ERROR;
                 }
@@ -1251,6 +1265,17 @@ DistributedStorageBackend::BatchWriteBucket(
             results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
+        if (item.target.direct_write && DfsIoTraceEnabled()) {
+            static DfsLogLimiter limiter;
+            if (auto suppressed = limiter.ShouldLog()) {
+                LOG(INFO) << "DFS_IO_TRACE event=write_buffer buffer=posix_memalign"
+                          << " bucket=" << request.descriptor.shard_idx
+                          << " fd=" << item.target.fd << " offset=" << item.offset
+                          << " host_base=" << static_cast<const void*>(item.data())
+                          << " bytes=" << item.payload_size
+                          << " suppressed=" << *suppressed;
+            }
+        }
         prepared.push_back(std::move(item));
     }
     // Everything above adapted and validated the caller's descriptors and built
@@ -1438,6 +1463,22 @@ DistributedStorageBackend::PrepareReadTasks(
                                                 : request.descriptor.object_size);
         task.direct_read = distributed_config_.direct_read_enabled &&
                            task.target.direct_read;
+        if (DfsIoTraceEnabled()) {
+            static DfsLogLimiter direct_log, buffered_log;
+            if (auto suppressed =
+                    (task.direct_read ? direct_log : buffered_log).ShouldLog()) {
+                LOG(INFO) << "DFS_IO_TRACE event=read_route bucket="
+                          << request.descriptor.shard_idx
+                          << " fd=" << task.target.fd
+                          << " offset=" << task.io_offset
+                          << " bytes=" << task.total_size
+                          << " direct_read_enabled="
+                          << distributed_config_.direct_read_enabled
+                          << " target_direct=" << task.target.direct_read
+                          << " task_direct=" << task.direct_read
+                          << " suppressed=" << *suppressed;
+            }
+        }
         task.entries.push_back({i, task.io_offset});
         tasks.push_back(std::move(task));
     }
@@ -1481,8 +1522,23 @@ tl::expected<size_t, ErrorCode> DistributedStorageBackend::ReadTaskAt(
     // O_DIRECT may reject an otherwise writable accelerator host mapping.
     // Let the kernel validate the same destination on the buffered path.
     auto target = ResolveBufferedReadFallback(request);
-    if (!target) return tl::make_unexpected(target.error());
-    return fs_adapter_->ReadAt(target->fd, iov, iovcnt, offset);
+    auto result = target ? fs_adapter_->ReadAt(target->fd, iov, iovcnt, offset)
+                         : tl::expected<size_t, ErrorCode>(
+                               tl::make_unexpected(target.error()));
+    if (DfsIoTraceEnabled()) {
+        static DfsLogLimiter success_log, failure_log;
+        if (auto suppressed = (result ? success_log : failure_log).ShouldLog()) {
+            LOG(INFO) << "DFS_IO_TRACE event=buffered_retry source=baseline"
+                      << " bucket=" << request.descriptor.shard_idx
+                      << " direct_fd=" << task.target.fd
+                      << " buffered_fd=" << (target ? target->fd : -1)
+                      << " offset=" << offset << " iovcnt=" << iovcnt
+                      << " bytes_read=" << (result ? *result : 0)
+                      << " error=" << (result ? ErrorCode::OK : result.error())
+                      << " suppressed=" << *suppressed;
+        }
+    }
+    return result;
 }
 
 void DistributedStorageBackend::ExecuteSingleReadTask(
@@ -1702,16 +1758,34 @@ void DistributedStorageBackend::ExecuteReadTasks(
         });
     }
     RunParallel(buffered_fallback.size(), kFallbackThreads, [&](size_t k) {
-        auto task = tasks[task_indices[buffered_fallback[k]]];
+        const size_t io_index = buffered_fallback[k];
+        auto task = tasks[task_indices[io_index]];
         const size_t index = task.entries.front().request_index;
+        const int direct_fd = task.target.fd;
         auto target = ResolveBufferedReadFallback(requests[index]);
-        if (!target) {
+        if (target) {
+            task.target = std::move(*target);
+            task.direct_read = false;
+            ExecuteReadTask(task, requests, results);
+        } else {
             results[index] = tl::make_unexpected(target.error());
-            return;
         }
-        task.target = std::move(*target);
-        task.direct_read = false;
-        ExecuteReadTask(task, requests, results);
+        if (DfsIoTraceEnabled()) {
+            const auto& result = results[index];
+            static DfsLogLimiter success_log, failure_log;
+            if (auto suppressed = (result ? success_log : failure_log).ShouldLog()) {
+                LOG(INFO) << "DFS_IO_TRACE event=buffered_retry source=dfe"
+                          << " bucket=" << requests[index].descriptor.shard_idx
+                          << " direct_fd=" << direct_fd
+                          << " buffered_fd=" << (target ? task.target.fd : -1)
+                          << " offset=" << task.io_offset
+                          << " bytes=" << task.total_size
+                          << " input_iovcnt=" << io_requests[io_index].iovec_count
+                          << " bytes_before_retry=" << io_results[io_index].bytes_done
+                          << " error=" << (result ? ErrorCode::OK : result.error())
+                          << " suppressed=" << *suppressed;
+            }
+        }
     });
 }
 

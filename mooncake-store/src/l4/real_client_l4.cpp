@@ -37,6 +37,8 @@
 #include "common.h"
 #include "config.h"
 #include "store_rpc_client_io_context.h"
+#include "storage/distributed/dfs_io_trace.h"
+#include "storage/distributed/dfs_log_limiter.h"
 #include "bool_parser.h"
 #include "environ.h"
 #include "integer_parser.h"
@@ -1574,6 +1576,25 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
 
         std::vector<Slice> disk_slices;
         allocateSlices(disk_slices, view.entry->replica, handle->ptr());
+
+        if (DfsIoTraceEnabled() && view.entry->replica.is_dfs_replica()) {
+            static DfsLogLimiter prefetch_log, on_demand_log;
+            if (auto suppressed =
+                    (prefetch_only ? prefetch_log : on_demand_log).ShouldLog()) {
+                const auto& descriptor = view.entry->replica.get_dfs_descriptor();
+                LOG(INFO) << "DFS_IO_TRACE event=read_buffer trace_id=" << trace_id
+                          << " prefetch=" << prefetch_only
+                          << " bucket=" << descriptor.shard_idx
+                          << " offset=" << descriptor.offset
+                          << " arena_base=" << arena->ptr()
+                          << " arena_bytes=" << arena->size()
+                          << " host_base=" << static_cast<const void*>(view_ptr)
+                          << " bytes=" << view.size
+                          << " device_alias=" << (view_device_ptr != nullptr)
+                          << " slices=" << disk_slices.size()
+                          << " suppressed=" << *suppressed;
+            }
+        }
 
         disk_batch_keys.push_back(view.entry->key);
         disk_batch_qrs.push_back(

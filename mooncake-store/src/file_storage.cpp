@@ -16,6 +16,7 @@
 #include "device/accelerator_registry.h"
 #include "environ.h"
 #include "ext/ahe_loader.h"
+#include "storage/distributed/dfs_io_trace.h"
 #ifdef USE_URING
 #include "file_interface.h"
 #endif
@@ -247,6 +248,12 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                       << admission_limits.write_min_protection_bytes
                       << ", prefetch_limit_bytes="
                       << admission_limits.prefetch_limit_bytes;
+            if (DfsIoTraceEnabled()) {
+                LOG(INFO) << "DFS_IO_TRACE event=unified_arena host_base="
+                          << static_cast<const void*>(pinned_restore_arena_->data)
+                          << " bytes=" << pinned_restore_arena_->capacity
+                          << " mapped=" << pinned_restore_arena_->mapped;
+            }
             const auto validate_chunk =
                 [this, read_min_protection_bytes, dfs_alignment](
                     int64_t chunk_size, const char* name, bool is_write_chunk) {

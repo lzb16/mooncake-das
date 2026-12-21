@@ -16,10 +16,13 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 
 #include <glog/logging.h>
 
 #include "ext/dfe_loader.h"
+#include "storage/distributed/dfs_io_trace.h"
+#include "storage/distributed/dfs_log_limiter.h"
 
 namespace mooncake {
 
@@ -54,6 +57,42 @@ tl::expected<void, ErrorCode> ValidateIov(const iovec* iov, int iovcnt) {
 ErrorCode ReadOpenError() {
     return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND
                            : ErrorCode::FILE_OPEN_FAIL;
+}
+
+void TracePosixIo(DfsLogLimiter& limiter, const char* syscall, const char* path,
+                  int fd, const iovec* iov, int iovcnt, int64_t offset,
+                  ssize_t result, int io_errno) {
+    const int saved_errno = errno;
+    const auto suppressed = limiter.ShouldLog();
+    if (!suppressed) {
+        errno = saved_errno;
+        return;
+    }
+
+    const int flags = ::fcntl(fd, F_GETFL);
+    const int flags_errno = flags < 0 ? errno : 0;
+    int direct_flag = -1;
+#ifdef O_DIRECT
+    if (flags >= 0) direct_flag = (flags & O_DIRECT) != 0;
+#endif
+    constexpr int kSampleIovs = 8;
+    uint64_t bytes = 0;
+    std::ostringstream buffers;
+    for (int i = 0; i < iovcnt; ++i) {
+        bytes += iov[i].iov_len;
+        if (i < kSampleIovs || i == iovcnt - 1) {
+            buffers << " [" << i << "]=" << iov[i].iov_base << '/'
+                    << iov[i].iov_len;
+        }
+    }
+    LOG(INFO) << "DFS_IO_TRACE event=syscall syscall=" << syscall
+              << " path=" << path << " fd=" << fd << " fd_flags=" << flags
+              << " fd_flags_errno=" << flags_errno << " o_direct=" << direct_flag
+              << " offset=" << offset << " bytes=" << bytes
+              << " iovcnt=" << iovcnt << " ret=" << result
+              << " errno=" << io_errno << " suppressed=" << *suppressed
+              << " iov_base/len:" << buffers.str();
+    errno = saved_errno;
 }
 
 }  // namespace
@@ -305,6 +344,12 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::WriteAt(int fd,
     do {
         ret = ::pwritev(fd, iov, iovcnt, static_cast<off_t>(offset));
     } while (ret < 0 && errno == EINTR);
+    if (DfsIoTraceEnabled()) {
+        static DfsLogLimiter success_log, failure_log;
+        TracePosixIo(ret < 0 ? failure_log : success_log, "pwritev",
+                     "buffered", fd, iov, iovcnt, offset, ret,
+                     ret < 0 ? errno : 0);
+    }
     if (ret < 0) {
         scope.MarkSuccess(false);
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -340,6 +385,17 @@ PosixFsAdapter::OpenFileDirectReadWriteExisting(const std::string& path) {
     do {
         fd = ::open(path.c_str(), O_RDWR | O_DIRECT | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
+    if (DfsIoTraceEnabled()) {
+        const int saved_errno = errno;
+        static DfsLogLimiter success_log, failure_log;
+        if (auto suppressed = (fd < 0 ? failure_log : success_log).ShouldLog()) {
+            LOG(INFO) << "DFS_IO_TRACE event=open op=write path=" << path
+                      << " requested_o_direct=1 fd=" << fd
+                      << " errno=" << (fd < 0 ? saved_errno : 0)
+                      << " suppressed=" << *suppressed;
+        }
+        errno = saved_errno;
+    }
     if (fd >= 0) return fd;
     if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
@@ -385,6 +441,11 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectWriteAt(
     do {
         ret = ::pwritev(fd, iov, iovcnt, static_cast<off_t>(offset));
     } while (ret < 0 && errno == EINTR);
+    if (DfsIoTraceEnabled()) {
+        static DfsLogLimiter success_log, failure_log;
+        TracePosixIo(ret < 0 ? failure_log : success_log, "pwritev", "direct",
+                     fd, iov, iovcnt, offset, ret, ret < 0 ? errno : 0);
+    }
     if (ret < 0) {
         const int saved_errno = errno;
         scope.MarkSuccess(false);
@@ -414,6 +475,11 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::ReadAt(int fd, iovec* iov,
     do {
         ret = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
     } while (ret < 0 && errno == EINTR);
+    if (DfsIoTraceEnabled()) {
+        static DfsLogLimiter success_log, failure_log;
+        TracePosixIo(ret < 0 ? failure_log : success_log, "preadv", "buffered",
+                     fd, iov, iovcnt, offset, ret, ret < 0 ? errno : 0);
+    }
     if (ret < 0) {
         const int saved_errno = errno;
         scope.MarkSuccess(false);
@@ -429,12 +495,28 @@ tl::expected<int, ErrorCode> PosixFsAdapter::OpenFileDirect(
     const std::string& path) {
 #ifdef O_DIRECT
     int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (fd < 0 &&
-        (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+    const int direct_errno = fd < 0 ? errno : 0;
+    const bool retried = direct_errno == EINVAL || direct_errno == EOPNOTSUPP ||
+                         direct_errno == ENOTSUP;
+    if (retried) {
         // The filesystem does not support O_DIRECT; fall back to a buffered
         // read-only handle. DirectReadAt stays correct, it just goes through
         // the page cache.
         fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    if (DfsIoTraceEnabled()) {
+        const int saved_errno = errno;
+        static DfsLogLimiter direct_log, retry_log, failure_log;
+        auto& limiter = fd < 0 ? failure_log : (retried ? retry_log : direct_log);
+        if (auto suppressed = limiter.ShouldLog()) {
+            LOG(INFO) << "DFS_IO_TRACE event=open op=read path=" << path
+                      << " requested_o_direct=1 direct_open_errno="
+                      << direct_errno
+                      << " retried_buffered=" << retried << " fd=" << fd
+                      << " errno=" << (fd < 0 ? saved_errno : 0)
+                      << " suppressed=" << *suppressed;
+        }
+        errno = saved_errno;
     }
 #else
     // Platforms without O_DIRECT (e.g. macOS) get a buffered read-only
@@ -579,6 +661,14 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
     do {
         ret = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
     } while (ret < 0 && errno == EINTR);
+    if (DfsIoTraceEnabled()) {
+        static DfsLogLimiter success_log, efault_log, failure_log;
+        const int io_errno = ret < 0 ? errno : 0;
+        auto& limiter =
+            ret >= 0 ? success_log : (io_errno == EFAULT ? efault_log : failure_log);
+        TracePosixIo(limiter, "preadv", "direct", fd, iov, iovcnt, offset, ret,
+                     io_errno);
+    }
     if (ret < 0) {
         const int saved_errno = errno;
         if (saved_errno == EFAULT) {
@@ -661,6 +751,14 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtStaged(
             ret = ::pread(fd, window + done, static_cast<size_t>(left),
                           static_cast<off_t>(window_start + done));
         } while (ret < 0 && errno == EINTR);
+        if (DfsIoTraceEnabled()) {
+            static DfsLogLimiter success_log, failure_log;
+            const iovec staging_iov{window + done, static_cast<size_t>(left)};
+            TracePosixIo(ret < 0 ? failure_log : success_log, "pread", "staged",
+                         fd, &staging_iov, 1,
+                         static_cast<int64_t>(window_start + done), ret,
+                         ret < 0 ? errno : 0);
+        }
         if (ret < 0) {
             const int saved_errno = errno;
             error = saved_errno == ENOENT ? ErrorCode::FILE_NOT_FOUND
