@@ -133,6 +133,64 @@ BufferMapping ReadBufferMapping(const iovec& buffer) {
     return mapping;
 }
 
+std::string ReadMountType(int fd);
+
+// Probe reads use a strict fd with O_NOFOLLOW. Give them separate samples so
+// they cannot consume the budget for business reads into the mapped arena.
+void TraceDirectReadMapping(int fd, const iovec* iov, int iovcnt,
+                            int64_t offset, ssize_t result, int io_errno) {
+    const int flags = ::fcntl(fd, F_GETFL);
+    const int flags_errno = flags < 0 ? errno : 0;
+    const bool strict_open = flags >= 0 && (flags & O_NOFOLLOW) != 0;
+    static DfsLogLimiter strict_success, strict_failure;
+    static DfsLogLimiter read_success, read_failure;
+    auto& limiter = strict_open ? (result >= 0 ? strict_success : strict_failure)
+                                : (result >= 0 ? read_success : read_failure);
+    const auto suppressed = limiter.ShouldLog();
+    if (!suppressed) return;
+
+    constexpr int kMaxSampledIovs = 8;
+    uint64_t bytes = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        bytes += iov[i].iov_len;
+    }
+    struct stat file_info{};
+    const int stat_error = ::fstat(fd, &file_info) == 0 ? 0 : errno;
+    std::error_code path_error;
+    const auto file_path = std::filesystem::read_symlink(
+        "/proc/self/fd/" + std::to_string(fd), path_error);
+    const auto mount_type = ReadMountType(fd);
+    struct utsname system_info{};
+    const bool have_kernel_release = ::uname(&system_info) == 0;
+    const int sampled_iovs = std::min(iovcnt, kMaxSampledIovs);
+    for (int i = 0; i < sampled_iovs; ++i) {
+        const auto mapping = ReadBufferMapping(iov[i]);
+        LOG(INFO) << "DFS_IO_TRACE event=dio_read_mapping pid=" << ::getpid()
+                  << " fd=" << fd << " fd_flags=" << flags
+                  << " fd_flags_errno=" << flags_errno
+                  << " o_direct=" << (flags < 0 ? -1 : (flags & O_DIRECT) != 0)
+                  << " strict_open=" << strict_open << " offset=" << offset
+                  << " file_dev=" << file_info.st_dev
+                  << " file_ino=" << file_info.st_ino
+                  << " fstat_errno=" << stat_error
+                  << " file_path=\""
+                  << (path_error ? "unavailable" : file_path.string()) << '"'
+                  << " mount_type=" << mount_type
+                  << " bytes=" << bytes << " iovcnt=" << iovcnt
+                  << " sampled_iovs=" << sampled_iovs << " iov_index=" << i
+                  << " iov_base=" << iov[i].iov_base
+                  << " iov_len=" << iov[i].iov_len << " ret=" << result
+                  << " full_read="
+                  << (result >= 0 && static_cast<uint64_t>(result) == bytes)
+                  << " errno=" << io_errno << " suppressed=" << *suppressed
+                  << " permissions=" << mapping.permissions
+                  << " vma_covers_buffer=" << mapping.covers_buffer
+                  << " vm_flags=\"" << mapping.vm_flags << '"'
+                  << " kernel_release="
+                  << (have_kernel_release ? system_info.release : "unavailable");
+    }
+}
+
 std::string ReadMountType(int fd) {
     std::ifstream fd_info("/proc/self/fdinfo/" + std::to_string(fd));
     std::string mount_id;
@@ -824,6 +882,18 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
             ret >= 0 ? success_log : (io_errno == EFAULT ? efault_log : failure_log);
         TracePosixIo(limiter, "preadv", "direct", fd, iov, iovcnt, offset, ret,
                      io_errno);
+#if defined(__linux__) && defined(O_DIRECT)
+        const int saved_errno = errno;
+        try {
+            TraceDirectReadMapping(fd, iov, iovcnt, offset, ret, io_errno);
+        } catch (...) {
+            LOG_FIRST_N(WARNING, 1)
+                << "DFS_IO_TRACE event=dio_read_mapping_skipped "
+                   "reason=diagnostic_exception pid="
+                << ::getpid() << " fd=" << fd << " offset=" << offset;
+        }
+        errno = saved_errno;
+#endif
     }
     if (ret < 0) {
         const int saved_errno = errno;
