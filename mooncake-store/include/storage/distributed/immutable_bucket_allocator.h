@@ -155,6 +155,7 @@ enum class BucketEntryState : int32_t {
  * `BucketPtr` to a local variable and resetting it after unlocking.
  */
 class ImmutableBucketAllocator final : public DfsAllocatorInterface {
+    struct BucketEntry;
     struct BucketState;
     using BucketPtr = std::shared_ptr<BucketState>;
 
@@ -341,18 +342,54 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     bool MarkCommitted(const std::string& key,
                        const DistributedFSDescriptor& descriptor);
 
-    /**
-     * @brief All committed entries recovered from disk at Init() time.
-     *
-     * The master re-registers these as COMPLETE DFS replicas so recovered
-     * objects are queryable and readable, then clears the list.
-     */
+    // Owning form for callers that need a snapshot independent of the buckets.
     struct RecoveredReplica {
         std::string key;
         DistributedFSDescriptor descriptor;
+
+        const std::string& Key() const { return key; }
+        int64_t BucketId() const { return descriptor.shard_idx; }
+        const DistributedFSDescriptor& Descriptor() const { return descriptor; }
     };
+
+    // Borrow only immutable fields of sealed recovery nodes. Tombstoning
+    // changes state, not the node or its allocation identity. Never erase or
+    // reuse these nodes while a RecoveryCandidates owner exists.
+    class RecoveredReplicaRef {
+       public:
+        const std::string& Key() const;
+        int64_t BucketId() const { return bucket_id_; }
+        DistributedFSDescriptor Descriptor() const;
+
+       private:
+        friend class ImmutableBucketAllocator;
+        using Node = std::pair<const std::string, BucketEntry>;
+        RecoveredReplicaRef(const Node* node, int64_t id)
+            : node_(node), bucket_id_(id) {}
+        const Node* node_;
+        int64_t bucket_id_;
+    };
+    static_assert(sizeof(RecoveredReplicaRef) == 16);
+
+    // Transfer the pins together with the batch progress on recovery retry.
+    // Views are valid only for the lifetime of this collection.
+    class RecoveryCandidates {
+       public:
+        RecoveryCandidates() = default;
+        RecoveryCandidates(RecoveryCandidates&&) noexcept = default;
+        RecoveryCandidates& operator=(RecoveryCandidates&&) noexcept = default;
+        std::span<RecoveredReplicaRef> Entries() & { return entries_; }
+
+       private:
+        friend class ImmutableBucketAllocator;
+        std::vector<BucketPtr> buckets_;
+        std::vector<RecoveredReplicaRef> entries_;
+    };
+
     // When available, return the version at which all candidates matched
     // committed entries in the published index.
+    RecoveryCandidates TakeRecoveryCandidates(
+        std::optional<uint64_t>* state_version = nullptr);
     std::vector<RecoveredReplica> TakeRecoveredReplicas(
         std::optional<uint64_t>* state_version = nullptr);
     std::optional<std::chrono::steady_clock::time_point> RecoveryMergedAt()
@@ -360,10 +397,16 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     enum class RecoveredReplicaState { kMissing, kFrozen, kCommitted };
     RecoveredReplicaState GetRecoveredReplicaState(
         const RecoveredReplica& replica);
+    RecoveredReplicaState GetRecoveredReplicaState(
+        const RecoveredReplicaRef& replica);
     // Fill one state per replica and return the version before the checks.
     // A caller sampling the checks can record acquisition of the first lock.
     uint64_t GetRecoveredReplicaStates(
         std::span<const RecoveredReplica> replicas,
+        std::span<RecoveredReplicaState> states,
+        std::chrono::steady_clock::time_point* lock_acquired_at = nullptr);
+    uint64_t GetRecoveredReplicaStates(
+        std::span<const RecoveredReplicaRef> replicas,
         std::span<RecoveredReplicaState> states,
         std::chrono::steady_clock::time_point* lock_acquired_at = nullptr);
     bool IsRecoveredReplicaStateVersionCurrent(uint64_t version) const {
@@ -376,6 +419,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     }
     void DiscardUnregisteredRecoveredReplicas(
         std::span<const RecoveredReplica> replicas);
+    void DiscardUnregisteredRecoveredReplicas(
+        std::span<const RecoveredReplicaRef> replicas);
     bool HasPendingRecoveryDiscards() const {
         return pending_recovery_discards_.load(std::memory_order_acquire) != 0;
     }
@@ -701,9 +746,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                                 BucketEntry& entry, RecoveryDiscardState state);
     std::vector<BucketPtr> ReleaseRecoveryDuplicateWinners(
         const std::function<bool()>& can_flush);
-    std::optional<RecoveredReplica> MakeRecoveredReplica(
-        const std::string& key, int64_t bucket_id,
-        const BucketEntry& entry) const;
     using BucketMap = std::unordered_map<int64_t, BucketPtr>;
     tl::expected<void, ErrorCode> BuildRecoveredReplicas(
         std::span<const BucketPtr> buckets, ThreadPool& workers,
@@ -844,8 +886,16 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         BucketState& bucket, const std::string& key,
         const DistributedFSDescriptor& desc, bool verify_key_index = true,
         bool log_mismatch = true);
+    template <typename Candidate>
+    uint64_t CheckRecoveryStates(
+        std::span<const Candidate> replicas,
+        std::span<RecoveredReplicaState> states,
+        std::chrono::steady_clock::time_point* lock_acquired_at);
+    template <typename Candidate>
+    void DiscardRecoveryEntries(std::span<const Candidate> replicas);
     RecoveredReplicaState GetRecoveredReplicaStateForBucket(
-        const RecoveredReplica& replica, const BucketPtr& bucket);
+        const std::string& key, const DistributedFSDescriptor& descriptor,
+        const BucketPtr& bucket);
     void InvalidateRecoveredReplicaStates();
 
     struct RecoveryFiles {
@@ -1178,7 +1228,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         low_utilization_index_;
 
     std::optional<RecoveryFiles> recovery_files_;
-    std::vector<RecoveredReplica> recovered_replicas_;
+    RecoveryCandidates recovery_candidates_;
     std::optional<uint64_t> recovered_replicas_state_version_;
     std::optional<std::chrono::steady_clock::time_point> recovery_merged_at_;
     // In-memory only. Recheck the directory on restart; never assume a

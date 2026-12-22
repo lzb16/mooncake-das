@@ -472,7 +472,7 @@ void ImmutableBucketAllocator::DiscardUnpublishedRecovery() {
     StopBucketWorkers();
     BucketMap discarded_buckets;
     ShardedKeyIndex::ShardMaps unused_index;
-    std::vector<RecoveredReplica> discarded_replicas;
+    RecoveryCandidates discarded_replicas;
     std::unique_lock root_lock(metadata_io_root_mutex_);
     if (fs_adapter_) {
         fs_adapter_->Shutdown();
@@ -482,7 +482,7 @@ void ImmutableBucketAllocator::DiscardUnpublishedRecovery() {
     std::unique_lock buckets_lock(buckets_mutex_);
     InvalidateRecoveredReplicaStates();
     FinishRecoveredReplicaRegistration();
-    recovered_replicas_.swap(discarded_replicas);
+    std::swap(recovery_candidates_, discarded_replicas);
     recovered_replicas_state_version_.reset();
     recovery_merged_at_.reset();
     recovery_isolated_bucket_ids_.clear();
@@ -709,7 +709,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::FinishInitialization(
               << ", bucket_delete_concurrency=" << bucket_delete_concurrency_
               << ", recovered_buckets=" << recovered_bucket_count
               << ", ready_buckets=" << ready_bucket_count
-              << ", recovered_replicas=" << recovered_replicas_.size()
+              << ", recovered_replicas=" << recovery_candidates_.entries_.size()
               << ", rewritten_buckets=" << rewritten
               << ", winner_table_release_ms="
               << duration_ms(winner_table_release_time)
@@ -735,7 +735,7 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
     std::array<ShardedKeyIndex::ShardMap, ShardedKeyIndex::kShards>
         retired_key_shards;
     std::deque<EvictedBucket> retired_delete_queue;
-    std::vector<RecoveredReplica> retired_recovered;
+    RecoveryCandidates retired_recovered;
 
     // No bucket from the old directory is valid in the replacement root. Do
     // not run normal eviction cleanup here: an fd may still name an unlinked
@@ -770,7 +770,7 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         retired_buckets.swap(buckets_);
         SyncBucketCountLocked();
         PublishBucketIdSnapshotLocked();
-        retired_recovered.swap(recovered_replicas_);
+        std::swap(retired_recovered, recovery_candidates_);
         recovered_replicas_state_version_.reset();
         recovery_isolated_bucket_ids_.clear();
         pending_cleanup_ids_.clear();
@@ -832,7 +832,7 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         shard.clear();
     }
     retired_buckets.clear();
-    retired_recovered.clear();
+    retired_recovered = {};
 
     // Keep the adapter alive with the retired allocator. A maintenance path
     // may already be inside an adapter call using a borrowed pointer, and a
@@ -3359,6 +3359,18 @@ std::optional<int64_t> ImmutableBucketAllocator::GetBucketIdForKey(
 std::vector<ImmutableBucketAllocator::RecoveredReplica>
 ImmutableBucketAllocator::TakeRecoveredReplicas(
     std::optional<uint64_t>* state_version) {
+    auto candidates = TakeRecoveryCandidates(state_version);
+    std::vector<RecoveredReplica> result;
+    result.reserve(candidates.Entries().size());
+    for (const auto& entry : candidates.Entries()) {
+        result.push_back({entry.Key(), entry.Descriptor()});
+    }
+    return result;
+}
+
+ImmutableBucketAllocator::RecoveryCandidates
+ImmutableBucketAllocator::TakeRecoveryCandidates(
+    std::optional<uint64_t>* state_version) {
     std::lock_guard lock(pool_mutex_);
     const auto published_version =
         std::exchange(recovered_replicas_state_version_, std::nullopt);
@@ -3367,7 +3379,7 @@ ImmutableBucketAllocator::TakeRecoveredReplicas(
     } else {
         FinishRecoveredReplicaRegistration();
     }
-    return std::move(recovered_replicas_);
+    return std::exchange(recovery_candidates_, RecoveryCandidates{});
 }
 
 std::optional<std::chrono::steady_clock::time_point>
@@ -3381,15 +3393,36 @@ ImmutableBucketAllocator::RecoveryMergedAt() const {
 ImmutableBucketAllocator::RecoveredReplicaState
 ImmutableBucketAllocator::GetRecoveredReplicaState(
     const RecoveredReplica& replica) {
-    auto bucket = FindBucket(replica.descriptor.shard_idx);
-    if (!bucket) return RecoveredReplicaState::kMissing;
-    std::shared_lock lock(bucket->mutex);
-    return GetRecoveredReplicaStateForBucket(replica, bucket);
+    RecoveredReplicaState state;
+    GetRecoveredReplicaStates({&replica, 1}, {&state, 1});
+    return state;
+}
+
+ImmutableBucketAllocator::RecoveredReplicaState
+ImmutableBucketAllocator::GetRecoveredReplicaState(
+    const RecoveredReplicaRef& replica) {
+    RecoveredReplicaState state;
+    GetRecoveredReplicaStates({&replica, 1}, {&state, 1});
+    return state;
 }
 
 uint64_t ImmutableBucketAllocator::GetRecoveredReplicaStates(
     std::span<const RecoveredReplica> replicas,
     std::span<RecoveredReplicaState> states,
+    std::chrono::steady_clock::time_point* lock_acquired_at) {
+    return CheckRecoveryStates(replicas, states, lock_acquired_at);
+}
+
+uint64_t ImmutableBucketAllocator::GetRecoveredReplicaStates(
+    std::span<const RecoveredReplicaRef> replicas,
+    std::span<RecoveredReplicaState> states,
+    std::chrono::steady_clock::time_point* lock_acquired_at) {
+    return CheckRecoveryStates(replicas, states, lock_acquired_at);
+}
+
+template <typename Candidate>
+uint64_t ImmutableBucketAllocator::CheckRecoveryStates(
+    std::span<const Candidate> replicas, std::span<RecoveredReplicaState> states,
     std::chrono::steady_clock::time_point* lock_acquired_at) {
     assert(replicas.size() == states.size());
     // The group may span buckets. Return the initial version so a concurrent
@@ -3400,7 +3433,7 @@ uint64_t ImmutableBucketAllocator::GetRecoveredReplicaStates(
         *lock_acquired_at = std::chrono::steady_clock::now();
     }
     for (size_t i = 0; i < replicas.size();) {
-        const int64_t id = replicas[i].descriptor.shard_idx;
+        const int64_t id = replicas[i].BucketId();
         auto bucket = FindBucket(id);
         std::shared_lock<std::shared_mutex> lock;
         if (bucket) lock = std::shared_lock(bucket->mutex);
@@ -3408,11 +3441,12 @@ uint64_t ImmutableBucketAllocator::GetRecoveredReplicaStates(
             *lock_acquired_at = std::chrono::steady_clock::now();
         }
         do {
-            states[i] =
-                bucket ? GetRecoveredReplicaStateForBucket(replicas[i], bucket)
-                       : RecoveredReplicaState::kMissing;
+            states[i] = bucket ? GetRecoveredReplicaStateForBucket(
+                                     replicas[i].Key(), replicas[i].Descriptor(),
+                                     bucket)
+                               : RecoveredReplicaState::kMissing;
             ++i;
-        } while (i < replicas.size() && replicas[i].descriptor.shard_idx == id);
+        } while (i < replicas.size() && replicas[i].BucketId() == id);
     }
     return version;
 }
@@ -3426,14 +3460,15 @@ void ImmutableBucketAllocator::InvalidateRecoveredReplicaStates() {
 
 ImmutableBucketAllocator::RecoveredReplicaState
 ImmutableBucketAllocator::GetRecoveredReplicaStateForBucket(
-    const RecoveredReplica& replica, const BucketPtr& bucket) {
+    const std::string& key, const DistributedFSDescriptor& descriptor,
+    const BucketPtr& bucket) {
     if (bucket->detached.load(std::memory_order_acquire) ||
         bucket->evicting.load(std::memory_order_acquire) ||
         bucket->missing_replicas_unpublished) {
         return RecoveredReplicaState::kMissing;
     }
     const auto* entry = FindMatchingEntryInBucketLocked(
-        *bucket, replica.key, replica.descriptor, true, false);
+        *bucket, key, descriptor, true, false);
     if (!entry || entry->state.load(std::memory_order_acquire) !=
                       static_cast<int32_t>(BucketEntryState::COMMITTED)) {
         return RecoveredReplicaState::kMissing;
@@ -3454,11 +3489,22 @@ ImmutableBucketAllocator::GetRecoveredReplicaStateForBucket(
 
 void ImmutableBucketAllocator::DiscardUnregisteredRecoveredReplicas(
     std::span<const RecoveredReplica> replicas) {
+    DiscardRecoveryEntries(replicas);
+}
+
+void ImmutableBucketAllocator::DiscardUnregisteredRecoveredReplicas(
+    std::span<const RecoveredReplicaRef> replicas) {
+    DiscardRecoveryEntries(replicas);
+}
+
+template <typename Candidate>
+void ImmutableBucketAllocator::DiscardRecoveryEntries(
+    std::span<const Candidate> replicas) {
     if (!IsInitialized()) return;
     while (!replicas.empty()) {
-        const int64_t id = replicas.front().descriptor.shard_idx;
+        const int64_t id = replicas.front().BucketId();
         size_t n = 1;
-        while (n < replicas.size() && replicas[n].descriptor.shard_idx == id)
+        while (n < replicas.size() && replicas[n].BucketId() == id)
             ++n;
         const auto batch = replicas.first(n);
         replicas = replicas.subspan(n);
@@ -3472,7 +3518,7 @@ void ImmutableBucketAllocator::DiscardUnregisteredRecoveredReplicas(
         InvalidateRecoveredReplicaStates();
         for (const auto& replica : batch) {
             auto* entry = FindMatchingEntryInBucketLocked(
-                *bucket, replica.key, replica.descriptor, true, false);
+                *bucket, replica.Key(), replica.Descriptor(), true, false);
             if (!entry ||
                 entry->state.load(std::memory_order_relaxed) !=
                     static_cast<int32_t>(BucketEntryState::COMMITTED)) {
@@ -4515,16 +4561,18 @@ ImmutableBucketAllocator::ReleaseRecoveryDuplicateWinners(
     return dirty;
 }
 
-std::optional<ImmutableBucketAllocator::RecoveredReplica>
-ImmutableBucketAllocator::MakeRecoveredReplica(const std::string& key,
-                                               int64_t bucket_id,
-                                               const BucketEntry& entry) const {
-    auto layout = RebuildBucketEntryLayout(entry.entry_offset, entry.value_size,
-                                           alignment_);
-    if (!layout) return std::nullopt;
-    // Keep the generation so stale operations cannot address a reused extent.
-    return RecoveredReplica{
-        key, MakeBucketDescriptor(*layout, bucket_id, entry.generation)};
+const std::string& ImmutableBucketAllocator::RecoveredReplicaRef::Key() const {
+    return node_->first;
+}
+
+DistributedFSDescriptor
+ImmutableBucketAllocator::RecoveredReplicaRef::Descriptor() const {
+    // RecoverFromDisk validated offset, alignment and reserved size before
+    // admitting the sealed bucket. Mutable state is checked separately.
+    const auto& entry = node_->second;
+    return MakeBucketDescriptor(
+        {entry.entry_offset, entry.value_size, entry.reserved_size},
+        bucket_id_, entry.generation);
 }
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
@@ -4534,7 +4582,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
     struct ReplicaBatch {
         BucketPtr bucket;
         EntryIterator next;
-        std::vector<RecoveredReplica> replicas;
+        std::vector<RecoveredReplicaRef> replicas;
     };
 
     const auto build_batch = [this, &cancelled](BucketPtr bucket,
@@ -4556,10 +4604,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
                 DiscardRecoveredDuplicate(*batch.bucket, key, entry);
                 continue;
             }
-            if (auto replica =
-                    MakeRecoveredReplica(key, batch.bucket->bucket_id, entry)) {
-                batch.replicas.push_back(std::move(*replica));
-            }
+            batch.replicas.push_back(
+                RecoveredReplicaRef(&*batch.next, batch.bucket->bucket_id));
         }
         return batch;
     };
@@ -4601,7 +4647,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::BuildRecoveredReplicas(
             bucket = std::move(batch.bucket);
             next = batch.next;
             for (auto& replica : batch.replicas) {
-                recovered_replicas_.push_back(std::move(replica));
+                recovery_candidates_.entries_.push_back(std::move(replica));
             }
         }
         if (next != bucket->entries.end()) {
@@ -5423,7 +5469,10 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
     const auto cutoff = ordered.empty() ? int64_t{-1} : ordered.back()->bucket_id;
     size_t reserve = 0;
     for (const auto& bucket : ordered) reserve += bucket->entries.size();
-    recovered_replicas_.reserve(
+    // Pin once per retained bucket, not once per key. Both serial and
+    // parallel builders borrow nodes from these sealed buckets.
+    recovery_candidates_.buckets_ = ordered;
+    recovery_candidates_.entries_.reserve(
         std::min(reserve, fallback ? fallback->size() : indexed_keys));
     const bool parallel = !fallback && worker_count > 1 && ordered.size() > 1;
     auto next_retained = ordered.begin();
@@ -5439,7 +5488,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             ++next_retained;
             if (parallel) continue;
         }
-        for (auto& [key, entry] : bucket.entries) {
+        for (auto& item : bucket.entries) {
+            auto& [key, entry] = item;
             if (entry.state.load(std::memory_order_relaxed) !=
                 static_cast<int32_t>(BucketEntryState::COMMITTED)) continue;
             if (!entry.recovery_winner) {
@@ -5447,8 +5497,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                     persist_before_cleanup.insert(id);
                 DiscardRecoveredDuplicate(bucket, key, entry);
             } else if (keep) {
-                if (auto replica = MakeRecoveredReplica(key, id, entry))
-                    recovered_replicas_.push_back(std::move(*replica));
+                recovery_candidates_.entries_.push_back(
+                    RecoveredReplicaRef(&item, id));
             }
         }
     }
@@ -5589,9 +5639,10 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         total_used_bytes_.store(recovered_used_bytes,
                                 std::memory_order_release);
         SyncBucketCountLocked();
-        tracking_recovered_replica_states_.store(!recovered_replicas_.empty(),
+        const bool has_candidates = !recovery_candidates_.entries_.empty();
+        tracking_recovered_replica_states_.store(has_candidates,
                                                  std::memory_order_release);
-        if (!fallback && !recovered_replicas_.empty()) {
+        if (!fallback && has_candidates) {
             recovered_replicas_state_version_ =
                 recovered_replica_state_version_.load(
                     std::memory_order_relaxed);
@@ -5607,7 +5658,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
               << ", candidate_buckets=" << candidate_buckets
               << ", retained_buckets=" << ordered.size()
               << ", trimmed_buckets=" << candidate_buckets - ordered.size()
-              << ", replicas=" << recovered_replicas_.size()
+              << ", replicas=" << recovery_candidates_.entries_.size()
               << ", discarded_buckets=" << discarded_ids.size()
               << ", read_parse_ms=" << duration_ms(read_parse_time)
               << ", merge_parse_ms="

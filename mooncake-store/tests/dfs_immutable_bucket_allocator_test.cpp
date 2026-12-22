@@ -1309,6 +1309,77 @@ TEST(ImmutableBucketAllocatorTest,
     }
 }
 
+TEST(ImmutableBucketAllocatorTest, RecoveryReferencesMoveWithBucketOwnership) {
+    TempDir tmp("recovery_reference_ownership");
+    const std::string key(64, 'a');
+    for (int id : {0, 1}) {
+        ASSERT_TRUE(CreateBucketDataFile(tmp, id, kBucketCapacity));
+        ASSERT_TRUE(WriteBucketMetadata(
+            tmp, MakeMetadataSnapshot(id, id == 0 ? key : "b", kAlignment,
+                                      10 + id)));
+    }
+    ImmutableBucketAllocator::RecoveryCandidates resumed;
+    std::weak_ptr<void> bucket;
+    {
+        auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+        config.bucket_recovery_read_threads = 2;
+        ImmutableBucketAllocator allocator;
+        ASSERT_TRUE(allocator.InitWithDeferredRecovery(config));
+        ASSERT_TRUE(allocator.PrepareRecovery(std::atomic<bool>{false}));
+        auto owner = ImmutableBucketAllocatorTestPeer::Bucket(allocator, 0);
+        ASSERT_TRUE(owner);
+        bucket = owner;
+        auto candidates = allocator.TakeRecoveryCandidates();
+        auto entries = candidates.Entries();
+        ASSERT_EQ(entries.size(), 2u);
+        if (entries.front().BucketId() != 0) std::swap(entries[0], entries[1]);
+        const auto it = owner->entries.find(key);
+        ASSERT_NE(it, owner->entries.end());
+        EXPECT_EQ(&entries[0].Key(), &it->first);
+        resumed = std::move(candidates);
+    }
+    // The allocator and the original collection no longer own these nodes.
+    ASSERT_FALSE(bucket.expired());
+    ASSERT_EQ(resumed.Entries().size(), 2u);
+    const auto& ref = resumed.Entries().front();
+    EXPECT_EQ(ref.Key(), key);
+    const auto desc = ref.Descriptor();
+    EXPECT_EQ(desc.shard_idx, 0);
+    EXPECT_EQ(desc.offset, kAlignment);
+    EXPECT_EQ(desc.object_size, 100u);
+    EXPECT_EQ(desc.aligned_size, kAlignment);
+    EXPECT_EQ(desc.AllocationGeneration(), 10u);
+    EXPECT_EQ(resumed.Entries().back().Key(), "b");
+    resumed = {};
+    EXPECT_TRUE(bucket.expired());
+}
+
+TEST(ImmutableBucketAllocatorTest, PinnedRecoveryNodeDoesNotKeepReplicaValid) {
+    TempDir tmp("recovery_reference_discard");
+    ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
+    ASSERT_TRUE(WriteBucketMetadata(tmp, MakeMetadataSnapshot(0, "key", 0, 7)));
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    std::optional<uint64_t> version;
+    auto candidates = allocator.TakeRecoveryCandidates(&version);
+    const auto entries = candidates.Entries();
+    ASSERT_EQ(entries.size(), 1u);
+    ASSERT_TRUE(version);
+    using State = ImmutableBucketAllocator::RecoveredReplicaState;
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(entries[0]), State::kCommitted);
+    allocator.DiscardUnregisteredRecoveredReplicas(entries);
+    EXPECT_FALSE(allocator.IsRecoveredReplicaStateVersionCurrent(*version));
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(entries[0]), State::kMissing);
+    allocator.FlushDirtyMetadata();
+    auto token = allocator.CommitEvictionLogical(allocator.PrepareInvalidation(0));
+    ASSERT_TRUE(token);
+    ASSERT_TRUE(allocator.DeleteEvictedBucket(std::move(*token)));
+    EXPECT_EQ(entries[0].Key(), "key");
+    EXPECT_EQ(entries[0].Descriptor().AllocationGeneration(), 7u);
+    EXPECT_EQ(allocator.GetRecoveredReplicaState(entries[0]), State::kMissing);
+    allocator.FinishRecoveredReplicaRegistration();
+}
+
 TEST(ImmutableBucketAllocatorTest, RecoveredReplicaVersionPredatesHandoff) {
     TempDir tmp("bucket_recovery_version");
     ASSERT_TRUE(CreateBucketDataFile(tmp, 0, kBucketCapacity));
