@@ -1186,6 +1186,7 @@ class MasterService {
      * activated on a service whose restore did not succeed.
      */
     void ActivateServing();
+    void StopKeyPressureEviction() { key_pressure_stopped_.store(true); }
 
     /**
      * @brief Query the status of a task
@@ -1824,6 +1825,7 @@ class MasterService {
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
     BackgroundWorker kvcs_capacity_refresh_worker_;
+    BackgroundWorker bucket_flush_worker_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -1903,6 +1905,18 @@ class MasterService {
         route::ObjectRoute::SamplePosition position;
         std::vector<Candidate> candidates;
         size_t failed_deletes = 0;
+        size_t consecutive_failures = 0;
+        size_t first_stripe = 0;
+        size_t ready = 0;
+        std::vector<int64_t> buckets;
+        size_t bucket_index = 0, bin = 0, offset = 0;
+        bool route_done = false;
+        bool rss_only = false;
+        RssEvictionGuard rss_guard;
+        uint64_t rss_before = 0;
+        uint64_t cpu_bytes = 0, dfs_bytes = 0;
+        Clock::time_point started{};
+        bool (*read_rss)(uint64_t&) = nullptr;
         struct Skips {
             size_t pin = 0;
             size_t lease = 0;
@@ -1920,9 +1934,15 @@ class MasterService {
                       const route::ObjectState& state,
                       KeyPressureConfig::Quota& available);
         void Apply(MasterService& service, metadata::Namespace& ns,
-                   const route::ObjectRef& ref);
+                   const route::ObjectRef& ref,
+                   std::shared_lock<std::shared_mutex>& state_lock);
+        void Erase(MasterService& service, metadata::Namespace& ns,
+                   const route::WriteGuard& hold);
+        void Finish();
+        void Sample(MasterService& service, metadata::Namespace& ns);
         bool DeleteKvcs(MasterService& service, metadata::Namespace& ns,
-                        std::vector<route::WriteGuard>& holds);
+                        std::vector<route::WriteGuard>& holds,
+                        std::shared_lock<std::shared_mutex>& state_lock);
 
         // KVCS names objects by logical key. Fence replacement writes until
         // the synchronous provider call has returned, even if metadata goes.
@@ -1930,7 +1950,9 @@ class MasterService {
         std::optional<std::string> pending_key;
     };
     KeyPressureEviction key_pressure_;
-    bool KvcsDeletePending(const std::string& key);
+    bool KvcsDeletePending(const TenantId& tenant, const std::string& key);
+    std::atomic<bool> key_pressure_stopped_{false};
+    std::thread key_pressure_thread_;
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the

@@ -1298,6 +1298,42 @@ TEST(ImmutableBucketAllocatorTest, DestructorFlushesDeferredTombstones) {
     EXPECT_FALSE(recovered.GetBucketIdForKey("gone").has_value());
 }
 
+TEST(ImmutableBucketAllocatorTest, RolloverOnlyPersistsTheNewlySealedBucket) {
+    for (int ready : {0, 1}) {
+        TempDir root("pressure_rollover_" + std::to_string(ready));
+        auto config = MakeBucketConfig(root.path(), kBucketCapacity, 16);
+        config.ready_bucket_target = ready;
+        config.bucket_create_concurrency = 1;
+        {
+            ImmutableBucketAllocator alloc;
+            ASSERT_TRUE(alloc.Init(config));
+            std::vector<DistributedFSDescriptor> old;
+            for (int i = 0; i < 6; ++i) {
+                auto key = std::to_string(i);
+                auto desc = alloc.Allocate(key, kBucketCapacity);
+                ASSERT_TRUE(desc);
+                ASSERT_TRUE(alloc.MarkCommitted(key, *desc));
+                old.push_back(*desc);
+            }
+            auto cold = alloc.ColdBucketIds();
+            ASSERT_EQ(cold.size(), old.size());
+            EXPECT_EQ(cold.front(), old.front().shard_idx);
+            for (int i = 0; i < 5; ++i) alloc.Free(std::to_string(i), old[i]);
+            ASSERT_TRUE(alloc.Allocate("next", kBucketCapacity));
+            EXPECT_TRUE(std::filesystem::exists(
+                BucketMetaFile(root, old.back().shard_idx)));
+            EXPECT_EQ(alloc.FlushDirtyMetadata(2), 2u);
+            EXPECT_EQ(alloc.FlushDirtyMetadata(), 3u);
+        }
+        ImmutableBucketAllocator recovered;
+        ASSERT_TRUE(recovered.Init(config));
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_FALSE(recovered.GetBucketIdForKey(std::to_string(i)));
+        }
+        EXPECT_TRUE(recovered.GetBucketIdForKey("5"));
+    }
+}
+
 TEST(ImmutableBucketAllocatorTest, FlushDirtyMetadataIsIdempotent) {
     TempDir tmp("bucket_flush_idempotent");
     ImmutableBucketAllocator alloc;

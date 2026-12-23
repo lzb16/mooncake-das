@@ -460,6 +460,16 @@ class ObjectRoute {
     [[nodiscard]] std::optional<WriteGuard> Write(std::string_view key) {
         return Acquire<LockMode::kWrite>(*this, key, std::nullopt);
     }
+    // Inspection for background sampling must not register a user read.
+    [[nodiscard]] std::optional<ReadGuard> TryInspect(
+        std::string_view key) const {
+        SlotHandle slot = FindSlot(key);
+        if (!slot) return std::nullopt;
+        ReadGuard guard(this, std::move(slot), std::try_to_lock);
+        if (!guard.lock_.owns_lock() || !guard.has_object())
+            return std::nullopt;
+        return std::optional<ReadGuard>(std::move(guard));
+    }
     // Nonblocking key-lock admission for background range eviction. Finding
     // the slot still takes its stripe lock; no key lock is waited on.
     [[nodiscard]] std::optional<WriteGuard> TryWrite(std::string_view key) {
@@ -526,6 +536,7 @@ class ObjectRoute {
     // a yield. Rehash can skip or revisit a key, so consumers must revalidate.
     struct SamplePosition {
         size_t stripe = 0;
+        size_t start_stripe = 0;
         size_t bucket = 0;
         size_t offset = 0;
     };
@@ -537,7 +548,8 @@ class ObjectRoute {
         AssertNotInCursor();
         size_t work = 0;
         while (pos.stripe < kStripeCount && work < limit) {
-            auto& stripe = stripes_[pos.stripe];
+            auto& stripe =
+                stripes_[(pos.start_stripe + pos.stripe) % kStripeCount];
             std::shared_lock lock(stripe.lock);
             auto& slots = stripe.slots;
             while (pos.bucket < slots.bucket_count() && work < limit) {

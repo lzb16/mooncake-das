@@ -481,7 +481,17 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      *
      * @return the number of buckets whose metadata was made durable.
      */
-    size_t FlushDirtyMetadata();
+    size_t FlushDirtyMetadata(size_t limit = SIZE_MAX);
+
+    // Snapshot only bucket IDs in cold-to-hot order. Copy a bounded number
+    // of committed keys before returning to the Master to take key locks.
+    std::vector<int64_t> ColdBucketIds() const;
+    struct PressureEntry {
+        std::string key;
+        uint64_t generation;
+    };
+    bool SampleBucket(int64_t id, size_t& bin, size_t& offset, size_t limit,
+                      std::vector<PressureEntry>& out) const;
 
     // True when this allocator can refresh sealed bucket mtimes. Flushing is
     // already gated on bucket recovery, so this only encodes whether the
@@ -644,7 +654,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Seals the currently active bucket - it stops accepting allocations - and
     // marks it for persistence. Requires `pool_mutex_`, without `buckets_mutex_`
     // or any `BucketState::mutex`.
-    void SealActiveBucketLocked();
+    BucketPtr SealActiveBucketLocked();
+    size_t FlushMetadata(size_t limit, const BucketPtr& sealed);
+    std::atomic<size_t> flush_position_{0};
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
     // Reserves identity under `pool_mutex_`, preallocates outside it, then
@@ -658,7 +670,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void RollbackBucketPublicationLocked(int64_t bucket_id,
                                          const BucketPtr& bucket);
     size_t EffectiveReadyTargetLocked() const;
-    BucketPtr PromoteReadyBucketLocked();
+    BucketPtr PromoteReadyBucketLocked(BucketPtr& sealed);
     bool ActiveBucketHasSpaceLocked(uint64_t required,
                                     BucketPtr* bucket = nullptr,
                                     uint64_t allocation_alignment = 0) const;

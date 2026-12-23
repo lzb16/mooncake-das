@@ -25,8 +25,13 @@ class MasterServiceTestPeer {
         auto& pressure = service_.key_pressure_;
         pressure.remaining = {0, dfs};
         auto* ns = service_.namespaces_.Lookup(TenantId::Default());
-        pressure.Apply(service_, *ns, ref);
+        std::shared_lock lock(service_.master_state_mutex_);
+        pressure.Apply(service_, *ns, ref, lock);
         pressure.remaining = {};
+    }
+
+    bool PendingDelete(const TenantId& tenant, const std::string& key) {
+        return service_.KvcsDeletePending(tenant, key);
     }
 
     void ExpireKvcsSample() {
@@ -35,13 +40,21 @@ class MasterServiceTestPeer {
             3 * service_.dfs_kvcs_capacity_check_interval_;
     }
 
+    void InjectHighRssAfterBackoff() {
+        service_.key_pressure_.read_rss = [](uint64_t& bytes) {
+            bytes = 1000;
+            return true;
+        };
+        service_.key_pressure_.rss_guard.retry = {};
+    }
+
     // Tests stop and join the eviction worker before driving a round.
     void RunKeyPressureRound(KeyPressureConfig config) {
         auto& pressure = service_.key_pressure_;
         pressure.config = config;
         pressure.next_check = {};
         service_.eviction_running_ = true;
-        for (int i = 0; i < 100; ++i) {
+        for (int i = 0; i < 1000; ++i) {
             pressure.Tick(service_);
             if (pressure.remaining.Empty()) break;
         }
@@ -228,6 +241,8 @@ class MasterServiceTestPeer {
 
     static void StopEviction(MasterService& service) {
         service.eviction_running_ = false;
+        if (service.key_pressure_thread_.joinable())
+            service.key_pressure_thread_.join();
         if (service.eviction_thread_.joinable())
             service.eviction_thread_.join();
         if (service.dfs_eviction_thread_.joinable())

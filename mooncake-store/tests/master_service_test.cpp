@@ -347,6 +347,7 @@ std::optional<int64_t> ReadDfsReplicaGauge(const std::string& serialized,
 struct KvcsWatermarkDriverState {
     std::vector<ObjectKey> deleted_keys;
     bool fail_delete{false};
+    std::function<void()> before_delete;
 };
 
 class KvcsWatermarkDriver final : public KvcsDriver {
@@ -374,6 +375,7 @@ class KvcsWatermarkDriver final : public KvcsDriver {
         KvcsIoResults results;
         results.reserve(keys.size());
         for (const auto& key : keys) {
+            if (state_->before_delete) state_->before_delete();
             state_->deleted_keys.push_back(key);
             if (state_->fail_delete) {
                 results.emplace_back(tl::make_unexpected(ErrorCode::RPC_FAIL));
@@ -436,8 +438,7 @@ TEST_F(MasterServiceTest, KeyPressureRetriesFailedKvcsDeletion) {
     config.allow_evict_soft_pinned_objects = true;
     MasterService service(config);
     MasterServiceTestPeer peer(service);
-    peer.EvictionRunning(service).store(false);
-    peer.EvictionThread(service).join();
+    peer.StopEviction(service);
     auto driver = std::make_shared<KvcsWatermarkDriverState>();
     peer.ConfigureKvcsCapacityForTesting(
         std::make_unique<KvcsCapacityProvider>(
@@ -464,7 +465,26 @@ TEST_F(MasterServiceTest, KeyPressureRetriesFailedKvcsDeletion) {
     EXPECT_TRUE(driver->deleted_keys.empty());
     peer.RefreshKvcsDfsUsageForTesting();
     driver->fail_delete = true;
-    peer.RunKeyPressureRound(pressure);
+    std::promise<void> deleting, release;
+    auto resume = release.get_future().share();
+    driver->before_delete = [&] {
+        deleting.set_value();
+        resume.wait();
+    };
+    auto run = std::async(std::launch::async,
+                          [&] { peer.RunKeyPressureRound(pressure); });
+    const auto entered =
+        deleting.get_future().wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(entered, std::future_status::ready);
+    if (entered == std::future_status::ready) {
+        std::unique_lock lock(peer.MasterStateMutex(service), std::try_to_lock);
+        EXPECT_TRUE(lock.owns_lock());
+        EXPECT_TRUE(peer.PendingDelete(tenant, "retry"));
+        EXPECT_FALSE(peer.PendingDelete(TenantId("other"), "retry"));
+    }
+    release.set_value();
+    run.get();
+    driver->before_delete = {};
     EXPECT_EQ(driver->deleted_keys.size(), 1u);
     auto restored = service.GetReplicaList("retry", tenant);
     ASSERT_TRUE(restored);
@@ -6503,6 +6523,38 @@ TEST_F(MasterServiceTest, DfsReplicaRemovalDecrementsStatusGaugeOnce) {
     EXPECT_EQ(after_destruction.complete, baseline.complete);
 }
 
+TEST(KeyPressureConfigTest, RejectsUnsafeDeploymentBeforeElection) {
+    KeyPressureConfig config;
+    config.keys = 100;
+    EXPECT_THROW(config.ValidateDeployment(true, true, false, true),
+                 std::invalid_argument);
+    EXPECT_THROW(config.ValidateDeployment(true, true, true, false),
+                 std::invalid_argument);
+    EXPECT_FALSE(config.ValidateDeployment(false, true, true, true));
+    EXPECT_TRUE(config.ValidateDeployment(true, false, false, true));
+}
+
+TEST(KeyPressureConfigTest, UnresponsiveRssBacksOffAndSuspends) {
+    RssEvictionGuard guard;
+    auto now = RssEvictionGuard::Clock::now();
+    uint64_t count = 100;
+    KeyPressureConfig config;
+    for (int i = 0; i < 3; ++i) {
+        auto plan = config.Plan(count, 0, 1, guard.Budget(count, now));
+        ASSERT_GT(plan.dfs, 0u);
+        count -= plan.dfs;
+        guard.Observe(1000, 1000, now);
+        EXPECT_EQ(guard.Budget(count, now + std::chrono::seconds(1)), 0u);
+        now += std::chrono::minutes(1);
+    }
+    EXPECT_EQ(count, 72u);
+    EXPECT_EQ(guard.Budget(count, now), 0u);
+    guard = {};
+    config.numerator = config.denominator;
+    EXPECT_EQ(config.Plan(100, 0, 1, guard.Budget(100, now)).dfs, 50u);
+    EXPECT_EQ(guard.Budget(50, now), 0u);
+}
+
 TEST(KeyPressureConfigTest, ThresholdsAndExactQuota) {
     ScopedEnvVar keys("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD");
     ScopedEnvVar rss("MOONCAKE_MASTER_RSS_EVICT_THRESHOLD_BYTES");
@@ -6600,6 +6652,77 @@ TEST_F(MasterServiceTest, KeyPressureRevalidatesPublicationAndGroupQuota) {
         EXPECT_EQ(service.GetKeyCount(), 2u);
         peer.ApplyPressureCandidate(current, 2);
         EXPECT_EQ(service.GetKeyCount(), 0u);
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, KeyPressureKeepsHotterKeysAcrossSampleWindows) {
+    const auto root = MakeDfsTestRoot("pressure_cold");
+    ScopedBucketDfsEnv env(root, "67108864", "2");
+    ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+    {
+        MasterService service;
+        MasterServiceTestPeer peer(service);
+        peer.StopEviction(service);
+        const auto client = generate_uuid();
+        const auto tenant = TenantId::Default();
+        auto& objects = peer.GetOrCreateNamespace(tenant).objects;
+        const auto now = std::chrono::system_clock::now();
+        // Both cohorts have expired, and each exceeds a sample window.
+        for (int i = 0; i < 10000; ++i) {
+            const auto key = std::to_string(i);
+            ASSERT_TRUE(
+                service.PutStart(client, key, tenant, 4096, DfsOnlyConfig()));
+            ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::ALL));
+            auto hold = objects.Write(key);
+            ASSERT_TRUE(hold);
+            hold->metadata().ActiveLease().SetDeadline(
+                now - std::chrono::seconds(i % 2 ? 1 : 100));
+        }
+        service.MarkReadyForServing();
+        service.ActivateServing();
+        KeyPressureConfig pressure;
+        pressure.keys = 1;
+        peer.RunKeyPressureRound(pressure);
+        EXPECT_EQ(service.GetKeyCount(), 9000u);
+        peer.RunKeyPressureRound(pressure);
+        EXPECT_EQ(service.GetKeyCount(), 8100u);
+        for (int i = 1; i < 10000; i += 2) {
+            ASSERT_TRUE(objects.Read(std::to_string(i)));
+        }
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, KeyPressureStopsAfterThreeIneffectiveRssRounds) {
+    const auto root = MakeDfsTestRoot("pressure_stalled_rss");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    {
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        MasterService service(config);
+        MasterServiceTestPeer peer(service);
+        peer.StopEviction(service);
+        const auto client = generate_uuid();
+        const auto tenant = TenantId::Default();
+        for (int i = 0; i < 100; ++i) {
+            const auto key = std::to_string(i);
+            ASSERT_TRUE(
+                service.PutStart(client, key, tenant, 4096, DfsOnlyConfig()));
+            ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::ALL));
+        }
+        service.MarkReadyForServing();
+        service.ActivateServing();
+        KeyPressureConfig pressure;
+        pressure.rss_bytes = 900;
+        for (int i = 0; i < 10; ++i) {
+            peer.InjectHighRssAfterBackoff();
+            peer.RunKeyPressureRound(pressure);
+        }
+        EXPECT_EQ(service.GetKeyCount(), 72u);
+        pressure.keys = 60;
+        peer.RunKeyPressureRound(pressure);
+        EXPECT_EQ(service.GetKeyCount(), 64u);
     }
     std::filesystem::remove_all(root);
 }

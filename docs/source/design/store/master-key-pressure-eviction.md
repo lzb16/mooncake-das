@@ -47,13 +47,17 @@ over_rss  = rss_threshold > 0 && rss_sample_valid && rss_bytes > rss_threshold
 
 if DFS 已显式开启 && DFS 已就绪 && N > 0 && (over_keys || over_rss):
     T   = min(N, ceil(N × eviction_ratio))
+    if over_rss && !over_keys:
+        T = min(T, RSS 本轮可删预算)
     Q_m = floor(T × C_m / (C_m + C_d))
     Q_d = T − Q_m
 ```
 
 乘加和容量比例运算用宽整数，或经检查的等价运算。取整余数归 DFS，保证两个配额之和等于 `T`。例如 `N = 1 亿`、CPU 容量 `200 GiB`、DFS 容量 `800 GiB`，默认目标是 `1000 万`，其中 CPU `200 万`、DFS `800 万`。纯 DFS 时全部 `1000 万` 计入 DFS。
 
-在 Master 的 `EvictionThreadFunc()` 中增加独立的维护入口，由一个状态机持有当前轮次。每秒评估触发条件，同一轮跨多个有上限的工作批次完成，暂停或让出执行后保留配额和游标。任一阈值仍超出时，在本轮结束后重新采样并计算下一轮。无进展时退避，避免租约未到期或后端异常时反复扫描。新旧淘汰并行时只把本策略成功删除的对象计入本轮，下一轮自然会看到旧策略已回收的对象数。
+Master 用独立的压力淘汰线程每秒检查是否需要开新轮次。每批按 4 ms 软预算推进，保留配额和游标。远程调用和一次采样可能超出预算。轮次结束后，有进展时等 1 秒再检查，无进展时等 5 秒。CPU 和 DFS 水位淘汰独立运行。
+
+仅 RSS 越线时，以本次持续越线开始时的 key 数的一半（向下取整）为保留目标，按每轮开始时的剩余空间限制预算。并发删除和其他淘汰策略仍可减少 key 数。轮末 RSS 相比轮初下降不足 1% 或采样失败，且本轮已删除对象时，前两次分别等待 5 秒和 15 秒，连续第三次记录告警并暂停 RSS 触发。采到 RSS 回到阈值以内后重置保护。key 数越线时独立执行，不受 RSS 预算和暂停影响。
 
 ## 候选与双副本分配
 
@@ -67,16 +71,16 @@ if DFS 已显式开启 && DFS 已就绪 && N > 0 && (over_keys || over_rss):
 
 候选选择沿用现有淘汰的冷度口径，优先租约较早到期的对象。先跳过 hard pin、受管权重和有效读租约，再检查 soft pin 策略、副本可读性及引用计数、处理中对象和复制、迁移、offload、promotion 等在途状态。已有 `allow_evict_soft_pinned_objects` 允许时，普通候选用尽后可以用 soft pin 补未达配额。绑定共享 lease 的对象按组重验。要求成组淘汰的对象整组必须符合条件且能装入剩余配额，否则留到下一轮。混有其他介质的对象在首版保护起来，除非对应介质已接入完整删除的生命周期。
 
-现有 `LeaseEvictionIndex` 只收录带已完成 CPU 副本的对象，纯 DFS 无法沿用它的当前候选集合。首版可复用 CPU 索引拿 CPU 侧候选，DFS 侧用 `ObjectRoute::ReadCursor()` 分批采样并按租约到期时间排序，保留有限大小的候选窗口。CPU 索引也需要按介质继续过滤独占和双副本候选。候选只保留有限批的 namespace、key 引用和对象 generation，批次之间不保留 key 锁。压测若显示纯 DFS 扫描占用过高，再扩展现有索引以维护介质分类。
+BUCKET 按 LRU 从冷桶开始，按桶采样已提交条目，释放桶锁后再核对桶 ID 和分配代次。切桶只同步刷刚封存的桶，独立后台线程每次最多检查 1024 个桶并处理 4 个脏桶。CPU 和其他后端按轮次轮换路由扫描起点。每个来源内跨窗口保留较早到期的候选，剩余配额不超过 4096 时先扫描该来源再选取，否则在窗口中优先处理较冷的一部分。批次之间不保留 key 锁。
 
 ## 完整对象删除与并发处理
 
 现有 `BatchEvict(ObjectGoal)` 的成功单位是释放了 CPU 副本的对象，双副本对象降级后 key 仍在。桶式 DFS 的空间淘汰可能整桶处理，也无法精确执行 key 配额。新策略应增加以完整对象为单位的 Master 内部删除入口，复用现有的生命周期和发布事件。
 
 1. **提交前**在 master lifecycle gate 内，使用 namespace 和对象 generation 重新取得 key 写锁，确认仍是本轮选中的发布版本，重算介质分类和全部保护条件。与现有 CPU、DFS worker 同时命中时按实际状态提交或跳过。使用内部 helper 复用 `RemoveObject` 的语义，避免在持有写锁时再次进入公开 `Remove` 并取锁。
-2. **提交与计数**以一次完整删除消费一个配额。无 OpLog 时复用 `EraseMetadata` 的清理路径。有 OpLog 时复用 `REMOVE` 持久化和 finalize，提交时预留配额，直到原发布版本实际从路由表移除才算完成。删除提交失败、对象已变更、其他 worker 已删除时退回预留。轮次 ID 与对象 generation 防止回调重入和同名重建造成重复计数。`已完成 + 已预留` 不超过各自配额，待完成记录也受批次上限约束。
-3. **DFS 清理**按后端适配。桶式或 shard DFS 复用描述符校验和 `FreeDfsReplicas`。不可变桶用单对象 tombstone 和原有刷盘、桶回收流程，物理文件释放可能晚于 key 删除。KVCS 单对象删除复用 provider，并要求后端删除失败可重试。当前 KVCS 水位淘汰在 OpLog 模式下关闭，接入该组合前需要可恢复的删除意图和幂等清理，并防止清理延迟误删同名新对象。缺少完整删除能力的后端组合应显式拒绝启用该策略。
-4. **恢复和退出**沿用 `AdmitsBusinessWorkers()` 与 `master_state_mutex_` 的 restore gate，并校验 leader 服务状态。停止接收新批次时交由现有 HA 路径处理已提交的删除。新 leader 上线后以恢复出的对象数开启新轮次，旧轮次的未提交候选无须恢复。
+2. **提交与计数**以一次完整删除消费一个配额。复用 `EraseMetadata`，只有成功删除才计入本轮。显式启用 DFS 且配置压力淘汰时，启动阶段拒绝与 OpLog 或 HA + KVCS 组合使用。KVCS 仍按逻辑 key 删除，无法隔离跨主节点的在途删除。
+3. **DFS 清理**按后端适配。桶式或 shard DFS 复用描述符校验和 `FreeDfsReplicas`。不可变桶用单对象 tombstone 和原有刷盘、桶回收流程，物理文件释放可能晚于 key 删除。KVCS 删除期间只拦截默认租户对同名 key 的重建。远程调用前释放 key 锁和 Master 状态锁，返回后按原发布版本重验。driver 正忙时立即返回失败，连续失败 3 次中止本轮并退避 30 秒。
+4. **恢复和退出**沿用 `AdmitsBusinessWorkers()` 与 `master_state_mutex_` 的 restore gate，并校验 leader 服务状态。失去领导权时在排空请求前停止压力淘汰。新 leader 上线后以恢复出的对象数开启新轮次，旧轮次的未提交候选无须恢复。
 
 实现入口可落在 `master.cpp` / `master_config.h` 的环境变量解析，`master_service.cpp` / `master_service.h` 的轮次协调与完整删除入口，以及与现有淘汰模块并列的候选和配额逻辑。对象锁只覆盖重验和提交所需的元数据工作，远程 DFS 删除及持久化等待不得增加长时间持锁路径。
 
@@ -85,5 +89,19 @@ if DFS 已显式开启 && DFS 已就绪 && N > 0 && (over_keys || over_rss):
 - 每轮记录触发原因、阈值、起始 `N`、本次 RSS 采样结果、两侧容量和配额，以及 `计划 / 预留 / 实际删除 / 未完成`。按 CPU、DFS 两种配额归属统计成功，另记两个介质释放的字节和 DFS 清理失败。租约、pin、在途操作、配置或容量不可用等跳过原因用固定标签，避免以 key 或轮次 ID 作为指标标签。
 - 单测覆盖默认关闭、仅 key 阈值、仅 RSS 阈值、双阈值同时越线只开一轮，以及等于阈值不触发。覆盖 RSS 采样失败时 key 数阈值仍可触发，以及默认 10%、自定义比例、整数边界、两种容量均非零、纯 DFS、未知容量、配额不足和双副本只计一次。
 - 验证 DFS 未开启时，即使 key 数和 RSS 同时超过各自的阈值，也不会启动淘汰轮次。
-- 场景测试覆盖纯 DFS 的 key 实际减少、混合布局分权、双副本被完整移除、活跃 lease 和 pin 被保护。加入 HA 提交失败和重放、同名重建、与现有淘汰并发、桶 tombstone 刷盘以及后端删除失败的用例。
+- 场景测试覆盖纯 DFS 的 key 实际减少、混合布局分权、双副本被完整移除、活跃 lease 和 pin 被保护。验证不支持的 HA 组合在选主前被拒绝，并覆盖同名重建、与现有淘汰并发、桶 tombstone 刷盘以及后端删除失败的用例。
 - 灌入压测验证阈值前后 `GetKeyCount()`、Master RSS 和两个介质的使用量。记录淘汰后 RSS 的回落情况。确认批次能让出执行、不会复制全量 key、候选不足时不忙循环，并报告线上写入峰值下的触发延迟和单轮耗时。
+
+### Linux 采集方法
+
+在独占测试机上使用同版本 Master 和 Python 客户端，确保 50051、50071、8080、9003 端口空闲。使用部署对应的构建、内存分配器、线程数、桶容量和文件系统配置。输出目录必须是测试文件系统上的新路径，保留九组 DFS 文件，需预留磁盘空间。
+
+```bash
+python mooncake-store/benchmarks/key_pressure_bench.py \
+  --master "$MASTER" --output "$NEW_DIR" --allocator "$MEMORY_ALLOCATOR" \
+  --rpc-threads "$RPC_THREADS" --handler-threads "$HANDLER_THREADS" \
+  --keys "$KEY_LIMIT" --rss "$RSS_BYTES" --segment-bytes "$SEGMENT_BYTES" \
+  --workers "$WRITERS" --seconds 120 --observe 30
+```
+
+脚本分别启用 key、RSS 和双阈值，每组重复三次。每轮使用独立目录，保存配置、Master 日志、轮次事件和逐秒样本。将 `samples.jsonl` 的越线时间与 `key_pressure_start.unix_ms` 比较，按采样间隔报告延迟范围。若轮次发生在两次采样之间且没采到越线，标记为无法估计。用 `duration_ms` 和 `completed` 计算单轮吞吐，与成功写入速率比较。检查错误、写入 P99、心跳计数、RSS 分项和两个介质的使用量。心跳计数只能提示停顿，RPC 延迟需另行跟踪。没有越线或没有完成轮次的试验应保留日志并调整负载后重测。

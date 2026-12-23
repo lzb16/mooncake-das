@@ -46,7 +46,11 @@ tl::expected<DfsUsageSnapshot, ErrorCode> KvcsCapacityProvider::GetCapacity() {
 
 tl::expected<void, ErrorCode> KvcsCapacityProvider::DeleteObject(
     const std::string& logical_key) {
-    std::lock_guard lock(driver_mutex_);
+    // The legacy watermark reclaimer can hold a Master key lock here.
+    // Never queue it behind a slow capacity query or pressure deletion.
+    std::unique_lock lock(driver_mutex_, std::try_to_lock);
+    if (!lock)
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto initialized = driver_->Init();
     if (!initialized) return tl::make_unexpected(initialized.error());
