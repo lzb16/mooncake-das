@@ -22,6 +22,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1893,6 +1894,12 @@ class MasterService {
         struct Candidate {
             route::ObjectRef ref;
             std::chrono::system_clock::time_point deadline;
+
+            bool operator<(const Candidate& other) const {
+                return std::tie(deadline, ref.key, ref.generation) <
+                       std::tie(other.deadline, other.ref.key,
+                                other.ref.generation);
+            }
         };
 
         KeyPressureConfig config;
@@ -1905,12 +1912,18 @@ class MasterService {
         route::ObjectRoute::SamplePosition position;
         std::vector<Candidate> candidates;
         size_t failed_deletes = 0;
+        size_t busy_deletes = 0;
+        bool retry_candidate = false;
         size_t consecutive_failures = 0;
         size_t first_stripe = 0;
         size_t ready = 0;
         std::vector<int64_t> buckets;
         size_t bucket_index = 0, bin = 0, offset = 0;
         bool route_done = false;
+        bool source_done = false;
+        bool truncated = false;
+        std::optional<Candidate> refill_after;
+        std::unordered_set<std::string> rejected_groups;
         bool rss_only = false;
         RssEvictionGuard rss_guard;
         uint64_t rss_before = 0;
@@ -2492,6 +2505,10 @@ class MasterService {
     bool dfs_health_probe_initial_scan_pending_{true};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
+    // Capacity refresh and its watermark pass take priority over pressure
+    // deletes. The refresh worker waits here before taking any Master locks.
+    std::mutex kvcs_maintenance_mutex_;
+    std::atomic<bool> kvcs_maintenance_waiting_{false};
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
     bool dfs_kvcs_eviction_enabled_{false};
     double dfs_kvcs_eviction_high_watermark_{0.9};

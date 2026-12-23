@@ -99,6 +99,13 @@ class StripedGroupIndex {
         return true;
     }
 
+    [[nodiscard]] size_t MemberCount(std::string_view group_id) const {
+        const auto& stripe = StripeFor(group_id);
+        std::shared_lock lock(stripe.mutex);
+        auto it = stripe.groups.find(group_id);
+        return it == stripe.groups.end() ? 0 : it->second.member_keys.size();
+    }
+
     [[nodiscard]] std::vector<std::string> Members(
         std::string_view group_id, size_t limit = SIZE_MAX) const {
         const auto& stripe = StripeFor(group_id);

@@ -532,6 +532,10 @@ class ObjectRoute {
         return groups_.Members(group_id, limit);
     }
 
+    [[nodiscard]] size_t GroupMemberCount(std::string_view group_id) const {
+        return groups_.MemberCount(group_id);
+    }
+
     // A weak scan for background sampling. Only numeric positions survive
     // a yield. Rehash can skip or revisit a key, so consumers must revalidate.
     struct SamplePosition {

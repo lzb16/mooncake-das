@@ -53,14 +53,16 @@ bool MasterService::KeyPressureEviction::Start(MasterService& service) {
     cpu_bytes = dfs_bytes = 0;
     consecutive_failures = ready = 0;
     bucket_index = bin = offset = 0;
-    route_done = false;
+    route_done = source_done = truncated = false;
+    refill_after.reset();
+    rejected_groups.clear();
     buckets.clear();
     if (auto* allocator = service.bucket_allocator_.get()) {
         buckets = allocator->ColdBucketIds();
     }
     remaining = plan;
     pass = Pass::Exclusive;
-    tenant = failed_deletes = 0;
+    tenant = failed_deletes = busy_deletes = 0;
     skipped = {};
     position = {};
     position.start_stripe = first_stripe;
@@ -162,6 +164,13 @@ bool MasterService::KeyPressureEviction::DeleteKvcs(
         ++skipped.group;
         return false;
     }
+    std::unique_lock maintenance(service.kvcs_maintenance_mutex_,
+                                 std::defer_lock);
+    if (service.kvcs_maintenance_waiting_ || !maintenance.try_lock()) {
+        ++busy_deletes;
+        retry_candidate = true;
+        return false;
+    }
     const auto ref = holds.front().ref();
     {
         std::lock_guard lock(pending_mutex);
@@ -255,16 +264,26 @@ void MasterService::KeyPressureEviction::Apply(
     std::vector<route::WriteGuard> holds;
     holds.push_back(std::move(*first));
     const auto group = holds.front().metadata().GroupId();
+    auto reject_group = [&] {
+        if (!group.empty() && rejected_groups.size() < kSampleWork) {
+            rejected_groups.insert(group);
+        }
+    };
     if (!group.empty()) {
+        if (rejected_groups.contains(group)) return;
         auto members = ns.objects.GroupMembers(group, kMaxGroup);
         if (members.empty() || members.size() > remaining.cpu + remaining.dfs) {
             ++skipped.group;
+            reject_group();
             return;
         }
         for (const auto& key : members) {
             if (key == ref.key) continue;
             auto member = ns.objects.TryWrite(key);
-            if (!member || member->metadata().GroupId() != group) return;
+            if (!member || member->metadata().GroupId() != group) {
+                reject_group();
+                return;
+            }
             holds.push_back(std::move(*member));
         }
         if (holds.size() != ns.objects.GroupMembers(group, kMaxGroup).size()) {
@@ -290,13 +309,22 @@ void MasterService::KeyPressureEviction::Apply(
         if (dfs && metadata.HasReplica(&Replica::fn_is_memory_replica)) {
             mixed.push_back(i);
         } else if (!reserve(holds[i])) {
+            reject_group();
             return;
         }
     }
     for (auto index : mixed) {
-        if (!reserve(holds[index])) return;
+        if (!reserve(holds[index])) {
+            reject_group();
+            return;
+        }
     }
     if (service.key_pressure_stopped_) return;
+    if (remote && holds.size() > 1) {
+        ++skipped.group;
+        reject_group();
+        return;
+    }
     if (remote && !DeleteKvcs(service, ns, holds, state_lock)) return;
     for (const auto& hold : holds) {
         Erase(service, ns, hold);
@@ -310,9 +338,32 @@ void MasterService::KeyPressureEviction::Sample(MasterService& service,
     const bool mixed_pass = pass == Pass::Mixed || pass == Pass::SoftMixed;
     const bool soft_pass =
         pass == Pass::SoftExclusive || pass == Pass::SoftMixed;
-    const bool from_bucket = allocator && ns.id().IsDefault() &&
-                             bucket_index < buckets.size() &&
-                             (remaining.dfs || mixed_pass);
+    if (!source_done && bin == 0 && offset == 0 && !refill_after &&
+        !remaining.dfs && !mixed_pass) {
+        bucket_index = buckets.size();
+    }
+    const bool from_bucket =
+        allocator && ns.id().IsDefault() && bucket_index < buckets.size();
+    if (source_done) {
+        // If a shortlist was truncated and did not fill the quota, revisit
+        // the same source and process its warmer tail one window at a time.
+        if (refill_after && truncated) {
+            truncated = source_done = false;
+            bin = offset = 0;
+            position = {};
+            position.start_stripe = first_stripe;
+        } else {
+            source_done = false;
+            refill_after.reset();
+            if (from_bucket) {
+                ++bucket_index;
+                bin = offset = 0;
+            } else {
+                route_done = true;
+            }
+            return;
+        }
+    }
     const auto now = std::chrono::system_clock::now();
     auto consider = [&](const std::string& key, route::Generation generation,
                         const ObjectMetadata& metadata,
@@ -339,7 +390,37 @@ void MasterService::KeyPressureEviction::Sample(MasterService& service,
             ++skipped.quota;
             return;
         }
-        candidates.push_back({{key, generation}, expiry});
+        const auto& group = metadata.GroupId();
+        if (!group.empty()) {
+            if (rejected_groups.contains(group)) return;
+            const auto size = ns.objects.GroupMemberCount(group);
+            const auto limit =
+                service.use_kvcs_ && dfs
+                    ? 1
+                    : std::min<uint64_t>(kMaxGroup,
+                                         remaining.cpu + remaining.dfs);
+            if (!size || size > limit ||
+                service.weight_manager_.IsManagedGroup(group)) {
+                ++skipped.group;
+                if (rejected_groups.size() < kSampleWork)
+                    rejected_groups.insert(group);
+                return;
+            }
+        }
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            if (!replica.is_memory_replica() && !replica.is_dfs_replica()) {
+                ++skipped.other_medium;
+                return;
+            }
+            if (replica.is_busy() || !service.IsReplicaReadable(replica)) {
+                ++skipped.unavailable;
+                return;
+            }
+        }
+        Candidate candidate{{key, generation}, expiry};
+        if (!refill_after || *refill_after < candidate) {
+            candidates.push_back(std::move(candidate));
+        }
     };
 
     bool end_of_source = false;
@@ -364,41 +445,42 @@ void MasterService::KeyPressureEviction::Sample(MasterService& service,
                 consider(entry.key, read->generation(), read->metadata(),
                          read->state());
         }
-        if (end_of_source) {
-            ++bucket_index;
-            bin = offset = 0;
-        }
     } else if (allocator && (mixed_pass || !remaining.cpu)) {
-        route_done = end_of_source = true;
+        route_done = true;
+        return;
     } else {
         ns.objects.Sample(position, kSampleWork, consider);
-        route_done = end_of_source =
-            position.stripe == route::ObjectRoute::kStripeCount;
+        end_of_source = position.stripe == route::ObjectRoute::kStripeCount;
     }
 
     // Small quotas compete across all windows of this source. Larger
     // rounds drain the coldest fraction and carry the rest into the next
     // window. The bounded shortlist never retains any route locks.
-    auto colder = [](const Candidate& a, const Candidate& b) {
-        return a.deadline < b.deadline;
-    };
+    source_done = end_of_source;
+    if (refill_after) {
+        std::sort(candidates.rbegin(), candidates.rend());
+        ready = candidates.size();
+        return;
+    }
+
+    auto colder = [](const Candidate& a, const Candidate& b) { return a < b; };
     const auto left = remaining.cpu + remaining.dfs;
     if (!end_of_source && candidates.size() < 2 * kSampleWork) return;
     if (candidates.size() > kSampleWork && left <= kSampleWork) {
         std::nth_element(candidates.begin(), candidates.begin() + kSampleWork,
                          candidates.end(), colder);
         candidates.resize(kSampleWork);
+        truncated = true;
     }
     if (!end_of_source && left <= kSampleWork) return;
     std::sort(candidates.rbegin(), candidates.rend(), colder);
     ready = candidates.size();
-    if (!end_of_source) {
+    if (end_of_source) {
+        if (truncated && !candidates.empty()) refill_after = candidates.front();
+    } else {
+        // Keep the rest for the next window. Draining at least one quarter
+        // bounds the retained candidates even without truncating the tail.
         ready = std::max<uint64_t>(ready / 4, config.Plan(ready, 0, 1).dfs);
-        // Discard the hottest tail only after retaining a full sample.
-        if (candidates.size() > ready + kSampleWork) {
-            candidates.erase(candidates.begin(),
-                             candidates.end() - ready - kSampleWork);
-        }
     }
 }
 
@@ -445,13 +527,20 @@ void MasterService::KeyPressureEviction::Tick(MasterService& service) {
             ++tenant;
             position = {};
             position.start_stripe = first_stripe;
-            route_done = false;
+            route_done = source_done = truncated = false;
+            refill_after.reset();
+            rejected_groups.clear();
             bucket_index = bin = offset = ready = 0;
             candidates.clear();
             continue;
         }
         if (ready) {
+            retry_candidate = false;
             Apply(service, *ns, candidates.back().ref, lock);
+            if (retry_candidate) {
+                next_check = Clock::now() + std::chrono::milliseconds(25);
+                return;
+            }
             candidates.pop_back();
             --ready;
         } else {
@@ -503,7 +592,8 @@ void MasterService::KeyPressureEviction::Finish() {
               << " other_medium=" << skipped.other_medium
               << " group=" << skipped.group << " changed=" << skipped.changed
               << " quota=" << skipped.quota
-              << " delete_failures=" << failed_deletes;
+              << " delete_failures=" << failed_deletes
+              << " delete_busy=" << busy_deletes;
     first_stripe =
         (first_stripe + position.stripe + 1) % route::ObjectRoute::kStripeCount;
     remaining = {};

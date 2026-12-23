@@ -348,6 +348,7 @@ struct KvcsWatermarkDriverState {
     std::vector<ObjectKey> deleted_keys;
     bool fail_delete{false};
     std::function<void()> before_delete;
+    std::function<void()> before_stats;
 };
 
 class KvcsWatermarkDriver final : public KvcsDriver {
@@ -360,6 +361,7 @@ class KvcsWatermarkDriver final : public KvcsDriver {
     uint64_t MaxValueSize() const override { return 4 * 1024 * 1024; }
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
+        if (state_->before_stats) state_->before_stats();
         return std::vector<KvcsMountpointStat>{{.index = 1,
                                                 .id = "target-mp",
                                                 .total_bytes = 100,
@@ -492,6 +494,87 @@ TEST_F(MasterServiceTest, KeyPressureRetriesFailedKvcsDeletion) {
     driver->fail_delete = false;
     peer.RunKeyPressureRound(pressure);
     EXPECT_EQ(service.GetKeyCount(), 0u);
+}
+
+TEST_F(MasterServiceTest, KvcsWatermarkRunsAfterPressureDelete) {
+    ScopedEnvVar dfs("MOONCAKE_ENABLE_DFS", "0");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER");
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    peer.StopEviction(service);
+    auto state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp", std::make_unique<KvcsWatermarkDriver>(state)),
+        false, 0.9, 0.7);
+    const auto context = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    ReplicateConfig replicate;
+    replicate.replica_num = replicate.dfs_replica_num = 1;
+    for (const std::string key : {"pressure", "watermark"}) {
+        ASSERT_TRUE(
+            service.PutStart(context.client_id, key, tenant, 64, replicate));
+        ASSERT_TRUE(
+            service.PutEnd(context.client_id, key, tenant, ReplicaType::ALL));
+    }
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    peer.RefreshKvcsDfsUsageForTesting();
+    KeyPressureConfig pressure;
+    pressure.keys = 1;
+
+    std::promise<void> querying, release_query;
+    auto query_resume = release_query.get_future();
+    state->before_stats = [&] {
+        querying.set_value();
+        query_resume.wait();
+    };
+    auto query = std::async(std::launch::async,
+                            [&] { peer.RefreshKvcsDfsUsageForTesting(); });
+    const auto query_status =
+        querying.get_future().wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(query_status, std::future_status::ready);
+    if (query_status == std::future_status::ready) {
+        peer.RunKeyPressureRound(pressure);
+        auto [busy, failures] = peer.KvcsPressureDeleteResults();
+        EXPECT_GT(busy, 0u);
+        EXPECT_EQ(failures, 0u);
+        EXPECT_EQ(service.GetKeyCount(), 2u);
+    }
+    release_query.set_value();
+    query.get();
+    state->before_stats = {};
+
+    std::promise<void> deleting, release_delete;
+    auto delete_resume = release_delete.get_future();
+    bool block_first = true;
+    state->before_delete = [&] {
+        if (!std::exchange(block_first, false)) return;
+        deleting.set_value();
+        delete_resume.wait();
+    };
+    auto pressure_run = std::async(std::launch::async,
+                                   [&] { peer.RunKeyPressureRound(pressure); });
+    EXPECT_EQ(deleting.get_future().wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    peer.EnableKvcsWatermarkEviction();
+    auto watermark = std::async(std::launch::async,
+                                [&] { peer.RefreshKvcsDfsUsageForTesting(); });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!peer.KvcsMaintenanceWaiting() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(peer.KvcsMaintenanceWaiting());
+    release_delete.set_value();
+    pressure_run.get();
+    watermark.get();
+    EXPECT_EQ(service.GetKeyCount(), 1u);
+    EXPECT_EQ(state->deleted_keys.size(), 2u);
+    EXPECT_EQ(peer.KvcsPressureDeleteResults().second, 0u);
 }
 
 TEST_F(MasterServiceTest,
@@ -6692,6 +6775,83 @@ TEST_F(MasterServiceTest, KeyPressureKeepsHotterKeysAcrossSampleWindows) {
         }
     }
     std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, KeyPressureSkipsGroupsThatCannotBeDeleted) {
+    for (bool kvcs : {false, true}) {
+        const auto root = MakeDfsTestRoot("pressure_group_candidates");
+        ScopedBucketDfsEnv env(root, "67108864", "2");
+        ScopedEnvVar explicit_dfs("MOONCAKE_ENABLE_DFS", kvcs ? "0" : "1");
+        ScopedEnvVar ready("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+        ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED",
+                              kvcs ? "0" : "1");
+        {
+            MasterService service;
+            MasterServiceTestPeer peer(service);
+            peer.StopEviction(service);
+            if (kvcs) {
+                auto state = std::make_shared<KvcsWatermarkDriverState>();
+                peer.ConfigureKvcsCapacityForTesting(
+                    std::make_unique<KvcsCapacityProvider>(
+                        1, "target-mp",
+                        std::make_unique<KvcsWatermarkDriver>(state)),
+                    false, 0.9, 0.7);
+                peer.RefreshKvcsDfsUsageForTesting();
+            }
+            const auto client = generate_uuid();
+            const auto tenant = TenantId::Default();
+            auto& objects = peer.GetOrCreateNamespace(tenant).objects;
+            const auto now = std::chrono::system_clock::now();
+            const int group_size = kvcs ? 2 : 257;
+            for (int i = 0; i < 5112; ++i) {
+                const auto key = std::to_string(i);
+                auto config = DfsOnlyConfig();
+                if (i < 4112) {
+                    config.group_ids = std::vector<std::string>{
+                        "group-" + std::to_string(i / group_size)};
+                }
+                ASSERT_TRUE(
+                    service.PutStart(client, key, tenant, 4096, config));
+                ASSERT_TRUE(
+                    service.PutEnd(client, key, tenant, ReplicaType::ALL));
+                auto hold = objects.Write(key);
+                ASSERT_TRUE(hold);
+                hold->metadata().ActiveLease().SetDeadline(
+                    now - std::chrono::seconds(i < 4112 ? 100 : 1));
+            }
+            if (kvcs) {
+                peer.RefreshKvcsDfsUsageForTesting();
+            } else {
+                // Force the populated bucket to seal before pressure deletes.
+                auto& allocator = peer.BucketAllocator(service);
+                ASSERT_TRUE(allocator.Allocate("rollover", 67108864));
+            }
+            service.MarkReadyForServing();
+            service.ActivateServing();
+            KeyPressureConfig pressure;
+            pressure.keys = 1;
+            peer.RunKeyPressureRound(pressure);
+            EXPECT_EQ(service.GetKeyCount(), 4600u);
+            for (int i = 0; i < 4112; ++i) {
+                ASSERT_TRUE(objects.Read(std::to_string(i)));
+            }
+            if (!kvcs) {
+                std::atomic<bool> running{true};
+                EXPECT_EQ(
+                    peer.BucketAllocator(service).DrainDirtyMetadata(running),
+                    1u);
+                ImmutableBucketAllocator recovered;
+                ASSERT_TRUE(recovered.Init(
+                    DistributedStorageConfig::FromEnvironment()));
+                for (int i = 0; i < 5112; ++i) {
+                    const auto key = std::to_string(i);
+                    EXPECT_EQ(recovered.GetBucketIdForKey(key).has_value(),
+                              objects.Read(key).has_value());
+                }
+            }
+        }
+        std::filesystem::remove_all(root);
+    }
 }
 
 TEST_F(MasterServiceTest, KeyPressureStopsAfterThreeIneffectiveRssRounds) {

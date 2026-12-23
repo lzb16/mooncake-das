@@ -534,7 +534,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
           if (auto* allocator = bucket_allocator_.get();
               allocator && AdmitsBusinessWorkers() &&
               !dfs_root_recovery_in_progress_.load()) {
-              allocator->FlushDirtyMetadata(4);
+              allocator->DrainDirtyMetadata(eviction_running_);
           }
       }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
@@ -8767,6 +8767,9 @@ void MasterService::RunDfsEviction() {
 void MasterService::RefreshKvcsDfsUsage() {
     if (!dfs_kvcs_capacity_provider_) return;
 
+    kvcs_maintenance_waiting_ = true;
+    std::lock_guard maintenance(kvcs_maintenance_mutex_);
+    kvcs_maintenance_waiting_ = false;
     auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
     if (capacity) {
         {

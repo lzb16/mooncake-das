@@ -23,6 +23,7 @@ class MasterServiceTestPeer {
     // Exercise admission with a saved publication, independently of sampling.
     void ApplyPressureCandidate(const route::ObjectRef& ref, uint64_t dfs) {
         auto& pressure = service_.key_pressure_;
+        pressure.rejected_groups.clear();
         pressure.remaining = {0, dfs};
         auto* ns = service_.namespaces_.Lookup(TenantId::Default());
         std::shared_lock lock(service_.master_state_mutex_);
@@ -32,6 +33,19 @@ class MasterServiceTestPeer {
 
     bool PendingDelete(const TenantId& tenant, const std::string& key) {
         return service_.KvcsDeletePending(tenant, key);
+    }
+
+    void EnableKvcsWatermarkEviction() {
+        service_.dfs_kvcs_eviction_enabled_ = true;
+    }
+
+    bool KvcsMaintenanceWaiting() const {
+        return service_.kvcs_maintenance_waiting_.load();
+    }
+
+    std::pair<size_t, size_t> KvcsPressureDeleteResults() const {
+        return {service_.key_pressure_.busy_deletes,
+                service_.key_pressure_.failed_deletes};
     }
 
     void ExpireKvcsSample() {
