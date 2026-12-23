@@ -808,7 +808,25 @@ MasterService::MasterService(const MasterServiceConfig& config)
         DistributedStorageEnvironmentVariables::
             MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED,
         false);
+    if (config.key_pressure.Enabled()) {
+        config.key_pressure.Validate();
+        if (!DfsEnablementConfig::FromEnvironment().enabled) {
+            LOG(INFO) << "Key pressure eviction disabled: DFS was not "
+                         "explicitly enabled";
+        } else if (enable_oplog_) {
+            throw std::invalid_argument(
+                "DFS key pressure eviction requires recoverable deletion; "
+                "this DFS backend does not support it with OpLog");
+        } else {
+            key_pressure_.config = config.key_pressure;
+        }
+    }
     InitDfsAllocatorFromEnvironment(config);
+    if (key_pressure_.config.Enabled() && use_kvcs_ &&
+        !dfs_kvcs_capacity_provider_) {
+        throw std::invalid_argument(
+            "KVCS key pressure eviction requires the capacity/delete provider");
+    }
     kv_event_publisher_ =
         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
     kv_track_tenant_epochs_ = KvEventsEnabled();
@@ -1221,10 +1239,18 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     TieredStorageUsageSnapshot snapshot{
         .memory = segment_manager_.GetMemoryUsageSnapshot(),
         .nof = nof_segment_manager_.GetUsageSnapshot(),
-        .dfs = {},
+        .dfs = DfsUsage(false),
     };
+    return snapshot;
+}
+
+DfsUsageSnapshot MasterService::DfsUsage(bool capacity_only) const {
     if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
-        snapshot.dfs = {
+        if (capacity_only) {
+            return {.enabled = true,
+                    .capacity_bytes = dfs_allocator_->GetTotalCapacity()};
+        }
+        return {
             .enabled = true,
             .used_bytes = dfs_allocator_->GetUsedBytes(),
             .capacity_bytes = dfs_allocator_->GetTotalCapacity(),
@@ -1232,9 +1258,14 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         };
     } else if (enable_dfs_ && dfs_kvcs_capacity_provider_) {
         std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        snapshot.dfs = dfs_kvcs_usage_;
+        if (capacity_only &&
+            std::chrono::steady_clock::now() - dfs_kvcs_sample_time_ >
+                2 * dfs_kvcs_capacity_check_interval_) {
+            return {};
+        }
+        return dfs_kvcs_usage_;
     }
-    return snapshot;
+    return {};
 }
 
 auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
@@ -5797,6 +5828,9 @@ auto MasterService::PrepareWriteStart(
 auto MasterService::CleanupStaleBeforeWrite(const char* why,
                                             MetadataAccessorRW& accessor)
     -> tl::expected<void, ErrorCode> {
+    if (KvcsDeletePending(accessor.GetKey())) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     if (!accessor.IsPublished()) {
         return {};
     }
@@ -6118,6 +6152,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const ObjectIdentity object_id{normalized_tenant, key};
     MetadataAccessorRW accessor(this, object_id,
                                 MetadataAccessorRW::CreateKey{});
+    if (KvcsDeletePending(key)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     if (!accessor.IsPublished()) {
         accessor.Publish(
             client_id, std::chrono::system_clock::now(),
@@ -8715,6 +8752,7 @@ void MasterService::RefreshKvcsDfsUsage() {
         {
             std::lock_guard lock(dfs_kvcs_usage_mutex_);
             dfs_kvcs_usage_ = *capacity;
+            dfs_kvcs_sample_time_ = std::chrono::steady_clock::now();
         }
         RunKvcsDfsEviction(*capacity);
     } else {
@@ -10502,6 +10540,10 @@ void MasterService::EvictionThreadFunc() {
             kvcs_capacity_refresh_worker_.Schedule();
             next_kvcs_refresh_time = std::chrono::steady_clock::now() +
                                      dfs_kvcs_capacity_check_interval_;
+        }
+
+        if (key_pressure_.config.Enabled()) {
+            key_pressure_.Tick(*this);
         }
 
         if (!promotion_candidates_.Empty()) {

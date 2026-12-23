@@ -19,6 +19,7 @@ KvcsCapacityProvider::KvcsCapacityProvider(uint32_t mountpoint_index,
 KvcsCapacityProvider::~KvcsCapacityProvider() = default;
 
 tl::expected<DfsUsageSnapshot, ErrorCode> KvcsCapacityProvider::GetCapacity() {
+    std::lock_guard lock(driver_mutex_);
     if (!driver_ || mountpoint_index_ == 0 || mountpoint_id_.empty())
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto initialized = driver_->Init();
@@ -45,6 +46,7 @@ tl::expected<DfsUsageSnapshot, ErrorCode> KvcsCapacityProvider::GetCapacity() {
 
 tl::expected<void, ErrorCode> KvcsCapacityProvider::DeleteObject(
     const std::string& logical_key) {
+    std::lock_guard lock(driver_mutex_);
     if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto initialized = driver_->Init();
     if (!initialized) return tl::make_unexpected(initialized.error());

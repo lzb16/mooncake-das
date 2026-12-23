@@ -407,6 +407,73 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(MasterServiceTestPeer::UsesKvcs(service));
 }
 
+TEST_F(MasterServiceTest, KeyPressureRequiresExplicitDfsEvenWithKvcs) {
+    ScopedEnvVar dfs("MOONCAKE_ENABLE_DFS", "0");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    ScopedEnvVar keys("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD", "1");
+    ScopedEnvVar rss("MOONCAKE_MASTER_RSS_EVICT_THRESHOLD_BYTES", "1");
+    MasterService service;
+    ASSERT_TRUE(MasterServiceTestPeer::UsesKvcs(service));
+    EXPECT_FALSE(MasterServiceTestPeer::KeyPressureEnabled(service));
+}
+
+TEST_F(MasterServiceTest, KeyPressureRejectsKvcsWithOpLog) {
+    ScopedEnvVar dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    ScopedEnvVar keys("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD", "1");
+    MasterServiceConfig config;
+    config.enable_ha = true;
+    config.enable_oplog = true;
+    config.ha_backend_type = "etcd";
+    EXPECT_THROW((void)MasterService(config), std::invalid_argument);
+}
+
+TEST_F(MasterServiceTest, KeyPressureRetriesFailedKvcsDeletion) {
+    ScopedEnvVar dfs("MOONCAKE_ENABLE_DFS", "0");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER");
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.allow_evict_soft_pinned_objects = true;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    peer.EvictionRunning(service).store(false);
+    peer.EvictionThread(service).join();
+    auto driver = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp", std::make_unique<KvcsWatermarkDriver>(driver)),
+        false, 0.9, 0.7);
+    const auto context = PrepareSimpleSegment(service);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.dfs_replica_num = 1;
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(
+        service.PutStart(context.client_id, "retry", tenant, 64, replicate));
+    ASSERT_TRUE(
+        service.PutEnd(context.client_id, "retry", tenant, ReplicaType::ALL));
+    KeyPressureConfig pressure;
+    pressure.rss_bytes = 1;
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    peer.RunKeyPressureRound(pressure);
+    EXPECT_TRUE(driver->deleted_keys.empty());
+    peer.RefreshKvcsDfsUsageForTesting();
+    peer.ExpireKvcsSample();
+    peer.RunKeyPressureRound(pressure);
+    EXPECT_TRUE(driver->deleted_keys.empty());
+    peer.RefreshKvcsDfsUsageForTesting();
+    driver->fail_delete = true;
+    peer.RunKeyPressureRound(pressure);
+    EXPECT_EQ(driver->deleted_keys.size(), 1u);
+    auto restored = service.GetReplicaList("retry", tenant);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->replicas.size(), 2u);
+    driver->fail_delete = false;
+    peer.RunKeyPressureRound(pressure);
+    EXPECT_EQ(service.GetKeyCount(), 0u);
+}
+
 TEST_F(MasterServiceTest,
        KvcsCapacityWatermarkEvictsDfsReplicaAndProviderData) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
@@ -6434,6 +6501,128 @@ TEST_F(MasterServiceTest, DfsReplicaRemovalDecrementsStatusGaugeOnce) {
     const auto after_destruction = capture_gauges();
     EXPECT_EQ(after_destruction.processing, baseline.processing);
     EXPECT_EQ(after_destruction.complete, baseline.complete);
+}
+
+TEST(KeyPressureConfigTest, ThresholdsAndExactQuota) {
+    ScopedEnvVar keys("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD");
+    ScopedEnvVar rss("MOONCAKE_MASTER_RSS_EVICT_THRESHOLD_BYTES");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_KEY_EVICT_RATIO");
+    auto defaults = KeyPressureConfig::FromEnvironment();
+    EXPECT_FALSE(defaults.Enabled());
+    EXPECT_FALSE(defaults.OverKeys(1));
+    EXPECT_FALSE(defaults.OverRss(1));
+    EXPECT_EQ(defaults.Plan(11, 0, 100).dfs, 2u);
+    EXPECT_TRUE(defaults.Plan(100, 1, 0).Empty());
+    EXPECT_EQ(defaults.Plan(100000000, 200, 800).cpu, 2000000u);
+    EXPECT_EQ(defaults.Plan(100000000, 200, 800).dfs, 8000000u);
+
+    ScopedEnvVar key_limit("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD", "10");
+    ScopedEnvVar rss_limit("MOONCAKE_MASTER_RSS_EVICT_THRESHOLD_BYTES", "100");
+    ScopedEnvVar fraction("MOONCAKE_MASTER_KEY_EVICT_RATIO", "0.07");
+    auto config = KeyPressureConfig::FromEnvironment();
+    EXPECT_FALSE(config.OverKeys(10));
+    EXPECT_TRUE(config.OverKeys(11));
+    EXPECT_FALSE(config.OverRss(std::nullopt));
+    EXPECT_FALSE(config.OverRss(100));
+    EXPECT_TRUE(config.OverRss(101));
+    auto quota = config.Plan(100, UINT64_MAX, UINT64_MAX);
+    EXPECT_EQ(quota.cpu, 3u);
+    EXPECT_EQ(quota.dfs, 4u);
+    for (auto bad : {"", "-1", "0", "1.01", "0.1x", "nan"}) {
+        ScopedEnvVar invalid("MOONCAKE_MASTER_KEY_EVICT_RATIO", bad);
+        EXPECT_THROW(KeyPressureConfig::FromEnvironment(),
+                     std::invalid_argument);
+    }
+    ScopedEnvVar overflow("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD",
+                          "18446744073709551616");
+    EXPECT_THROW(KeyPressureConfig::FromEnvironment(), std::invalid_argument);
+}
+
+TEST_F(MasterServiceTest, KeyPressureDropsWholeObjectAndProtectsHardPin) {
+    const auto root = MakeDfsTestRoot("pressure");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    ScopedEnvVar keys("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD", "1");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_KEY_EVICT_RATIO", "0.5");
+    {
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        MasterService service(config);
+        const auto context = PrepareSimpleSegment(service);
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        replicate.dfs_replica_num = 1;
+        for (const std::string key : {"pinned", "victim"}) {
+            replicate.with_hard_pin = key == "pinned";
+            ASSERT_TRUE(service.PutStart(context.client_id, key,
+                                         TenantId::Default(), 4096, replicate));
+            ASSERT_TRUE(service.PutEnd(context.client_id, key,
+                                       TenantId::Default(), ReplicaType::ALL));
+        }
+        ASSERT_EQ(service.GetKeyCount(), 2u);
+        service.MarkReadyForServing();
+        service.ActivateServing();
+        for (int i = 0; i < 300 && service.GetKeyCount() == 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(service.GetKeyCount(), 1u);
+        EXPECT_FALSE(service.GetReplicaList("victim", TenantId::Default()));
+        auto pinned = service.GetReplicaList("pinned", TenantId::Default());
+        ASSERT_TRUE(pinned);
+        EXPECT_EQ(pinned->replicas.size(), 2u);
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, KeyPressureRevalidatesPublicationAndGroupQuota) {
+    const auto root = MakeDfsTestRoot("pressure_group");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    {
+        MasterService service;
+        MasterServiceTestPeer peer(service);
+        const auto tenant = TenantId::Default();
+        const auto writer = generate_uuid();
+        auto config = DfsOnlyConfig();
+        config.group_ids = std::vector<std::string>{"pressure-group"};
+        auto put = [&](const std::string& key) {
+            return service.PutStart(writer, key, tenant, 4096, config) &&
+                   service.PutEnd(writer, key, tenant, ReplicaType::ALL);
+        };
+        ASSERT_TRUE(put("first"));
+        auto& objects = peer.GetOrCreateNamespace(tenant).objects;
+        auto previous = objects.Read("first")->ref();
+        ASSERT_TRUE(service.Remove("first", tenant, true));
+        ASSERT_TRUE(put("first"));
+        ASSERT_TRUE(put("second"));
+        peer.ApplyPressureCandidate(previous, 2);
+        EXPECT_EQ(service.GetKeyCount(), 2u);
+        auto current = objects.Read("first")->ref();
+        peer.ApplyPressureCandidate(current, 1);
+        EXPECT_EQ(service.GetKeyCount(), 2u);
+        peer.ApplyPressureCandidate(current, 2);
+        EXPECT_EQ(service.GetKeyCount(), 0u);
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, KeyPressureRssEvictsPureDfs) {
+    const auto root = MakeDfsTestRoot("pressure_rss");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    ScopedEnvVar rss("MOONCAKE_MASTER_RSS_EVICT_THRESHOLD_BYTES", "1");
+    {
+        MasterService service;
+        const auto client = generate_uuid();
+        ASSERT_TRUE(service.PutStart(client, "dfs-only", TenantId::Default(),
+                                     4096, DfsOnlyConfig()));
+        ASSERT_TRUE(service.PutEnd(client, "dfs-only", TenantId::Default(),
+                                   ReplicaType::ALL));
+        service.MarkReadyForServing();
+        service.ActivateServing();
+        for (int i = 0; i < 300 && service.GetKeyCount(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(service.GetKeyCount(), 0u);
+    }
+    std::filesystem::remove_all(root);
 }
 
 TEST_F(MasterServiceTest, DfsBucketModeSupportsPutEndAndQuery) {

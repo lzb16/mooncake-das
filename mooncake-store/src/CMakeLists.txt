@@ -50,6 +50,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     eviction/report_observers.cpp
     metadata/lease_eviction_index.cpp
     master_service.cpp
+    key_pressure_eviction.cpp
     l4/master_service_l4.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
