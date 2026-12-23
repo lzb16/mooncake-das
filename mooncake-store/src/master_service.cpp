@@ -1138,7 +1138,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     } else {
         if (bucket_allocator) {
             // In HA, object metadata is owned by snapshot restore and replay.
-            (void)bucket_allocator->TakeRecoveredReplicas();
+            (void)bucket_allocator->TakeRecoveryCandidates();
             RecordDfsBucketRecoveryOutcome(ErrorCode::OK);
         }
         SetDfsBucketRecoveryPhase(DfsRecoveryPhase::kInactive);

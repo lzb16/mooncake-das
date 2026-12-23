@@ -113,6 +113,7 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_EQ(config.eviction_check_interval, std::chrono::seconds(5));
     EXPECT_TRUE(config.direct_read_enabled);
     EXPECT_TRUE(config.direct_write_enabled);
+    EXPECT_EQ(config.bucket_recovery_register_threads, 4);
     EXPECT_TRUE(config.object_storage_config_path.empty());
     EXPECT_FALSE(config.UsesKvcs());
 }
@@ -207,7 +208,7 @@ TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation)
     EXPECT_EQ(config.bucket_recovery_timeout_ms, 1800000);
     EXPECT_EQ(config.bucket_recovery_read_threads, 8);
     EXPECT_EQ(config.bucket_recovery_merge_threads, 4);
-    EXPECT_EQ(config.bucket_recovery_register_threads, 32);
+    EXPECT_EQ(config.bucket_recovery_register_threads, 4);
     EXPECT_EQ(config.ready_bucket_target, defaults.ready_bucket_target);
     EXPECT_EQ(config.bucket_allocation_timeout_ms,
               defaults.bucket_allocation_timeout_ms);

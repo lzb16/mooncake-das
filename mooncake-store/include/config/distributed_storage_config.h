@@ -59,7 +59,7 @@ struct DistributedStorageConfig {
     // Parallelism for reading, merging, and registering recovered replicas.
     int bucket_recovery_read_threads = 8;
     int bucket_recovery_merge_threads = 4;
-    int bucket_recovery_register_threads = 32;
+    int bucket_recovery_register_threads = 4;
     // BUCKET mode only: upper bound on live buckets. Also the fixed
     // denominator for eviction watermarks, so it must be > 0.
     int64_t max_bucket_count = 256;

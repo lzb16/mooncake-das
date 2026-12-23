@@ -1022,7 +1022,7 @@ struct MasterService::DfsBucketRecovery {
     const std::chrono::steady_clock::time_point deadline;
     const DistributedStorageConfig config;
     const bool reinitialize;
-    std::vector<ImmutableBucketAllocator::RecoveredReplica> candidates;
+    ImmutableBucketAllocator::RecoveryCandidates candidates;
     std::optional<uint64_t> candidate_state_version;
     std::vector<size_t> completed_in_batch;
     size_t processed = 0;
@@ -1314,8 +1314,10 @@ bool MasterService::StopDfsBucketRecovery(bool drain_preparation) {
     dfs_metadata_flush_worker_->Stop();
     try {
         if (finish_writes && allocator.IsInitialized()) {
-            auto& candidates = recovery->candidates;
-            if (candidates.empty()) candidates = allocator.TakeRecoveredReplicas();
+            if (recovery->candidates.Entries().empty()) {
+                recovery->candidates = allocator.TakeRecoveryCandidates();
+            }
+            const auto candidates = recovery->candidates.Entries();
             // Registration swaps completed entries to each batch's prefix.
             // Leave unrelated unfinished entries recoverable on restart.
             constexpr auto size = DfsBucketRecovery::kBatchSize;
@@ -1326,9 +1328,9 @@ bool MasterService::StopDfsBucketRecovery(bool drain_preparation) {
                                       : 0;
                 const auto end = std::min(start + size, candidates.size());
                 for (size_t i = start + done; i < end; ++i) {
-                    if (MayHaveBeenWrittenDuringDfsRecovery(candidates[i].key)) {
+                    if (MayHaveBeenWrittenDuringDfsRecovery(candidates[i].Key())) {
                         allocator.DiscardUnregisteredRecoveredReplicas(
-                            std::span(candidates).subspan(i, 1));
+                            candidates.subspan(i, 1));
                     }
                 }
             }
@@ -1491,11 +1493,11 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     auto& allocator = *recovery.allocator;
-    auto& candidates = recovery.candidates;
-    if (candidates.empty()) {
-        candidates =
-            allocator.TakeRecoveredReplicas(&recovery.candidate_state_version);
+    if (recovery.candidates.Entries().empty()) {
+        recovery.candidates =
+            allocator.TakeRecoveryCandidates(&recovery.candidate_state_version);
     }
+    auto candidates = recovery.candidates.Entries();
     constexpr size_t kKeysPerSharedLock = 32;
     const auto discard = [&](auto pending) {
         while (!pending.empty()) {
@@ -1511,9 +1513,9 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
     if (!rebuild_metadata) {
         // A replacement root cannot supply authoritative objects. Invalidate
         // its candidates without reporting them as deadline skips.
-        if (!discard(std::span(candidates))) return std::nullopt;
+        if (!discard(candidates)) return std::nullopt;
         allocator.FinishRecoveredReplicaRegistration();
-        std::vector<ImmutableBucketAllocator::RecoveredReplica>{}.swap(candidates);
+        recovery.candidates = {};
         return size_t{0};
     }
     const auto candidate_state_version = recovery.candidate_state_version;
@@ -1581,6 +1583,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
     if (candidates.empty()) {
         allocator.FinishRecoveredReplicaRegistration();
         log_summary(0, 0);
+        recovery.candidates = {};
         return size_t{0};
     }
     decltype(dfs_registration_group_hook_for_testing_) group_hook;
@@ -1646,9 +1649,9 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
     enum class RegistrationResult { kRetry, kExisting, kDiscarded, kRestored };
     using ReplicaState = ImmutableBucketAllocator::RecoveredReplicaState;
     const auto register_entry =
-        [&](const ImmutableBucketAllocator::RecoveredReplica& entry,
+        [&](const ImmutableBucketAllocator::RecoveredReplicaRef& entry,
             ReplicaState state, uint64_t state_version) {
-            MetadataAccessorRW key(this, tenant, entry.key,
+            MetadataAccessorRW key(this, tenant, entry.Key(),
                                    MetadataAccessorRW::TryCreateKey{});
             if (!key.HoldsKey()) return RegistrationResult::kRetry;
 
@@ -1657,7 +1660,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                 state = allocator.GetRecoveredReplicaState(entry);
             }
             if (state == ReplicaState::kFrozen) {
-                if (allocator.HasPendingRecoveryDiscard(entry.key)) {
+                if (allocator.HasPendingRecoveryDiscard(entry.Key())) {
                     // A duplicate winner stays fenced until older copies are
                     // durable, but must not hold up unrelated registration.
                     allocator.DiscardUnregisteredRecoveredReplicas(
@@ -1668,9 +1671,9 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
             }
             if (state == ReplicaState::kMissing)
                 return RegistrationResult::kDiscarded;
+            const auto descriptor = entry.Descriptor();
             if (key.IsPublished()) {
                 const auto& metadata = key.Get();
-                const auto& descriptor = entry.descriptor;
                 const bool already_registered =
                     metadata.HasReplica([&descriptor](const Replica& replica) {
                         if (!replica.is_dfs_replica()) return false;
@@ -1682,7 +1685,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                     });
                 if (already_registered) return RegistrationResult::kExisting;
             }
-            if (MayHaveBeenWrittenDuringDfsRecovery(entry.key)) {
+            if (MayHaveBeenWrittenDuringDfsRecovery(entry.Key())) {
                 allocator.DiscardUnregisteredRecoveredReplicas(
                     std::span(&entry, 1));
                 return RegistrationResult::kDiscarded;
@@ -1705,9 +1708,9 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                 return RegistrationResult::kDiscarded;
             }
             std::vector<Replica> replicas;
-            replicas.emplace_back(entry.descriptor, ReplicaStatus::COMPLETE);
+            replicas.emplace_back(descriptor, ReplicaStatus::COMPLETE);
             key.Publish(UUID{}, std::chrono::system_clock::now(),
-                        entry.descriptor.object_size, std::move(replicas),
+                        descriptor.object_size, std::move(replicas),
                         std::nullopt, false, ObjectDataType::UNKNOWN,
                         std::string());
             return RegistrationResult::kRestored;
@@ -1770,9 +1773,8 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                                     state_version = *candidate_state_version;
                                     ++stats.cached_state_groups;
                                 } else {
-                                    const auto group =
-                                        std::span(candidates)
-                                            .subspan(group_start, group_size);
+                                    const auto group = candidates.subspan(
+                                        group_start, group_size);
                                     const auto states = std::span(group_states)
                                                             .first(group_size);
                                     Clock::time_point lock_acquired_at;
@@ -1796,7 +1798,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
                                 }
                                 if (group_hook) {
                                     group_hook(recovery.deadline,
-                                               candidates[i].key);
+                                               candidates[i].Key());
                                 }
                                 const auto master_write_started =
                                     sample ? Clock::now() : Clock::time_point{};
@@ -1892,16 +1894,13 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
     if (skipped != 0) {
         // Fence unfinished keys before opening writes. The DFS metadata
         // thread durably removes them and releases each key fence.
-        const auto pending =
-            std::span<const ImmutableBucketAllocator::RecoveredReplica>(
-                candidates);
         for (size_t batch = 0; batch < batches; ++batch) {
             if (!can_register()) return std::nullopt;
             const size_t start = batch * kBatchSize;
             const size_t count =
                 std::min(kBatchSize, candidates.size() - start);
             const size_t done = recovery.completed_in_batch[batch];
-            if (!discard(pending.subspan(start + done, count - done))) {
+            if (!discard(candidates.subspan(start + done, count - done))) {
                 return std::nullopt;
             }
         }
@@ -1911,8 +1910,7 @@ std::optional<size_t> MasterService::RegisterRecoveredDfsReplicas(
         << skipped << ", candidates=" << candidates.size();
     allocator.FinishRecoveredReplicaRegistration();
     log_summary(workers, skipped);
-    recovery.candidates =
-        std::vector<ImmutableBucketAllocator::RecoveredReplica>{};
+    recovery.candidates = {};
     recovery.candidate_state_version.reset();
     recovery.completed_in_batch = std::vector<size_t>{};
     return skipped;
