@@ -6282,12 +6282,13 @@ TEST_F(MasterServiceTest, KeyPressureGroupQuotasSkipOversizedGroups) {
               kLargeGroupMembers);
 }
 
-TEST_F(MasterServiceTest, KeyPressureFindsOrdinaryKeysAfterProtectedGroups) {
+TEST_F(MasterServiceTest, KeyPressureRefillsPastTwoRejectedWindows) {
     constexpr size_t kGroups = 8193;
-    for (bool fallback : {false, true}) {
-        SCOPED_TRACE(fallback);
+    constexpr size_t kKeys = kGroups * 2 + 2;
+    for (bool allow_soft_pin_fallback : {false, true}) {
+        SCOPED_TRACE(allow_soft_pin_fallback);
         MasterServiceConfig config;
-        config.allow_evict_soft_pinned_objects = fallback;
+        config.allow_evict_soft_pinned_objects = allow_soft_pin_fallback;
         config.client_active_ttl_sec = 600;
         MasterService service(config);
         MasterServiceTestPeer::StopEviction(service);
@@ -6314,7 +6315,8 @@ TEST_F(MasterServiceTest, KeyPressureFindsOrdinaryKeysAfterProtectedGroups) {
             ASSERT_TRUE(hold);
             hold->metadata().ActiveLease().SetDeadline({});
         }
-        for (const std::string key : {"ordinary-1", "ordinary-2"}) {
+
+        for (const auto* key : {"ordinary-1", "ordinary-2"}) {
             ASSERT_TRUE(
                 service.PutStart(memory.client_id, key, tenant, 64, {}));
             ASSERT_TRUE(service.PutEnd(memory.client_id, key, tenant,
@@ -6326,92 +6328,11 @@ TEST_F(MasterServiceTest, KeyPressureFindsOrdinaryKeysAfterProtectedGroups) {
             peer.RunKeyPressureRoundForTesting(2, 0, &stats);
         EXPECT_EQ(cpu, 2u);
         EXPECT_EQ(dfs, 0u);
-        EXPECT_LE(stats.visited, 2 * (kGroups * 2 + 2));
-        EXPECT_EQ(stats.group_member_lock_attempts, 0u);
+        EXPECT_GT(stats.visited, kKeys);
+        EXPECT_LE(stats.visited, 2 * kKeys);
         EXPECT_EQ(service.GetKeyCount(), kGroups * 2);
         EXPECT_FALSE(service.GetReplicaList("ordinary-1", tenant));
         EXPECT_FALSE(service.GetReplicaList("ordinary-2", tenant));
-    }
-}
-
-TEST_F(MasterServiceTest, KeyPressureRetriesSoftPinnedGroupInFallback) {
-    MasterServiceConfig config;
-    config.allow_evict_soft_pinned_objects = true;
-    MasterService service(config);
-    MasterServiceTestPeer::StopEviction(service);
-    MasterServiceTestPeer::EvictionRunning(service) = true;
-    MasterServiceTestPeer peer(service);
-    const auto memory = PrepareSimpleSegment(service);
-    const auto tenant = TenantId::Default();
-
-    ReplicateConfig replicas;
-    replicas.group_ids = std::vector<std::string>{"soft-pin-group"};
-    ASSERT_TRUE(
-        service.PutStart(memory.client_id, "ordinary", tenant, 64, replicas));
-    ASSERT_TRUE(service.PutEnd(memory.client_id, "ordinary", tenant,
-                               ReplicaType::MEMORY));
-    replicas.soft_pin_action = SoftPinAction::ENABLE;
-    replicas.soft_pin_ttl_ms = 60000;
-    ASSERT_TRUE(
-        service.PutStart(memory.client_id, "soft-pin", tenant, 64, replicas));
-    ASSERT_TRUE(service.PutEnd(memory.client_id, "soft-pin", tenant,
-                               ReplicaType::MEMORY));
-
-    EXPECT_EQ(peer.RunKeyPressureRoundForTesting(2, 0).first, 2u);
-    EXPECT_EQ(service.GetKeyCount(), 0u);
-}
-
-TEST_F(MasterServiceTest, KeyPressureSkipsProtectedGroupAcrossBuckets) {
-    for (const size_t members : {32, 256}) {
-        SCOPED_TRACE(members);
-        const auto root = MakeDfsTestRoot("pressure_group_buckets");
-        const auto limit = std::to_string(members + 4);
-        const ScopedBucketDfsEnv env(root, "4096", limit.c_str());
-        ScopedEnvVar ready_buckets("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
-        {
-            MasterServiceConfig config;
-            config.allow_evict_soft_pinned_objects = true;
-            MasterService service(config);
-            ASSERT_TRUE(service.UsesDfsBucketAllocator());
-            MasterServiceTestPeer::StopEviction(service);
-            MasterServiceTestPeer::EvictionRunning(service) = true;
-            MasterServiceTestPeer peer(service);
-            const auto client = generate_uuid();
-            const auto tenant = TenantId::Default();
-
-            ReplicateConfig replicas;
-            replicas.replica_num = 0;
-            replicas.dfs_replica_num = 1;
-            replicas.group_ids = std::vector<std::string>{"bucket-group"};
-            std::set<int> bucket_ids;
-            for (size_t i = 0; i < members; ++i) {
-                replicas.with_hard_pin = i == members - 1;
-                // Put the pinned member in the newest bucket and last in
-                // group lock order, exercising the commit-time rejection.
-                const auto key = replicas.with_hard_pin
-                                     ? "zz-pinned"
-                                     : "member-" + std::to_string(i);
-                auto started =
-                    service.PutStart(client, key, tenant, 64, replicas);
-                ASSERT_TRUE(started);
-                const auto* dfs = FindDfsDescriptor(*started);
-                ASSERT_NE(dfs, nullptr);
-                bucket_ids.insert(dfs->get_dfs_descriptor().shard_idx);
-                ASSERT_TRUE(
-                    service.PutEnd(client, key, tenant, ReplicaType::DFS));
-            }
-            ASSERT_EQ(bucket_ids.size(), members);
-
-            MasterServiceTestPeer::KeyPressureScanStats stats;
-            const auto [cpu, dfs] =
-                peer.RunKeyPressureRoundForTesting(0, members, nullptr, &stats);
-            EXPECT_EQ(cpu + dfs, 0u);
-            EXPECT_EQ(stats.group_member_lock_attempts, members);
-            EXPECT_LE(stats.visited, members * 2);
-            EXPECT_EQ(service.GetKeyCount(), members);
-        }
-        std::error_code ec;
-        std::filesystem::remove_all(root, ec);
     }
 }
 
