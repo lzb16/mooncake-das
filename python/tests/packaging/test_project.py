@@ -15,11 +15,14 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 CLI_MODULES = (
     "cli.py",
+    "cli_main.py",
+    "config_reference.py",
     "cli_client.py",
     "cli_bench.py",
     "transfer_engine_topology_dump.py",
 )
 CLI_ENTRY_POINTS = {
+    "mooncake": "mooncake.cli_main:main",
     "mooncake_master": "mooncake.cli:main",
     "mooncake_client": "mooncake.cli_client:main",
     "transfer_engine_bench": "mooncake.cli_bench:main",
@@ -361,12 +364,7 @@ def test_cli_build_inputs_use_the_canonical_sources() -> None:
     integration_cmake = (
         REPOSITORY_ROOT / "mooncake-integration" / "CMakeLists.txt"
     ).read_text()
-    for module in (
-        "cli.py",
-        "cli_client.py",
-        "cli_bench.py",
-        "transfer_engine_topology_dump.py",
-    ):
+    for module in CLI_MODULES:
         assert f"../python/mooncake/{module}" in integration_cmake
         assert f"../mooncake-wheel/mooncake/{module}" not in integration_cmake
 

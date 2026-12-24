@@ -285,6 +285,8 @@ if(NOT SKBUILD)
         "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/mooncake_config.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/cli.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/cli_client.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/cli_main.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/config_reference.py"
       DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR})
 
     if(USE_NOF)
