@@ -6223,6 +6223,100 @@ TEST_F(MasterServiceTest, BackfillMissingReplicasL3AndL4) {
     std::filesystem::remove_all(dfs_root, ec);
 }
 
+TEST_F(MasterServiceTest, KeyPressureGroupQuotasSkipOversizedGroups) {
+    constexpr size_t kPairs = 20001;
+    constexpr size_t kLargeGroupMembers = 256;
+    constexpr size_t kKeys = kPairs * 2 + kLargeGroupMembers;
+
+    MasterServiceConfig config;
+    config.allow_evict_soft_pinned_objects = false;
+    config.client_active_ttl_sec = 600;
+    MasterService service(config);
+    MasterServiceTestPeer::StopEviction(service);
+    MasterServiceTestPeer::EvictionRunning(service) = true;
+    MasterServiceTestPeer peer(service);
+    const auto memory = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+
+    auto put_group = [&](const std::string& group, size_t members) {
+        ReplicateConfig replicas;
+        replicas.group_ids = std::vector<std::string>{group};
+        for (size_t i = 0; i < members; ++i) {
+            const auto key = group + "-" + std::to_string(i);
+            ASSERT_TRUE(
+                service.PutStart(memory.client_id, key, tenant, 64, replicas));
+            ASSERT_TRUE(service.PutEnd(memory.client_id, key, tenant,
+                                       ReplicaType::MEMORY));
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(put_group("large", kLargeGroupMembers));
+    for (size_t i = 0; i < kPairs; ++i) {
+        ASSERT_NO_FATAL_FAILURE(put_group("pair-" + std::to_string(i), 2));
+    }
+
+    size_t keys = kKeys;
+    ASSERT_EQ(service.GetKeyCount(), keys);
+    for (const uint64_t quota : {1, 9, 6}) {
+        SCOPED_TRACE(quota);
+        MasterServiceTestPeer::KeyPressureScanStats stats;
+        const auto [cpu, dfs] =
+            peer.RunKeyPressureRoundForTesting(quota, 0, &stats);
+        EXPECT_EQ(dfs, 0u);
+        EXPECT_EQ(cpu, quota - quota % 2);
+        EXPECT_LE(stats.visited, keys * 2);
+        EXPECT_EQ(stats.group_member_lock_attempts, cpu);
+        if (quota == 1) {
+            EXPECT_LE(stats.visited, keys);
+            EXPECT_GE(stats.group_over_quota, kPairs);
+        } else {
+            EXPECT_GT(stats.group_over_quota, 0u);
+        }
+        keys -= cpu;
+        EXPECT_EQ(service.GetKeyCount(), keys);
+    }
+    EXPECT_EQ(MasterServiceTestPeer::Namespaces(service)
+                  .Lookup(tenant)
+                  ->objects.GroupMembers("large")
+                  .size(),
+              kLargeGroupMembers);
+}
+
+TEST_F(MasterServiceTest, KeyPressureRefillsATruncatedSourceAtMostOnce) {
+    constexpr size_t kGroups = 4300;
+    MasterServiceConfig config;
+    config.allow_evict_soft_pinned_objects = false;
+    config.client_active_ttl_sec = 600;
+    MasterService service(config);
+    MasterServiceTestPeer::StopEviction(service);
+    MasterServiceTestPeer::EvictionRunning(service) = true;
+    MasterServiceTestPeer peer(service);
+    const auto memory = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+
+    for (size_t i = 0; i < kGroups; ++i) {
+        const auto group = "blocked-" + std::to_string(i);
+        ReplicateConfig replicas;
+        replicas.group_ids = std::vector<std::string>{group};
+        for (bool hard_pin : {false, true}) {
+            replicas.with_hard_pin = hard_pin;
+            const auto key = group + (hard_pin ? "-pinned" : "-candidate");
+            ASSERT_TRUE(
+                service.PutStart(memory.client_id, key, tenant, 64, replicas));
+            ASSERT_TRUE(service.PutEnd(memory.client_id, key, tenant,
+                                       ReplicaType::MEMORY));
+        }
+    }
+
+    MasterServiceTestPeer::KeyPressureScanStats stats;
+    const auto [cpu, dfs] = peer.RunKeyPressureRoundForTesting(2, 0, &stats);
+    EXPECT_EQ(cpu + dfs, 0u);
+    EXPECT_EQ(stats.group_over_quota, 0u);
+    EXPECT_GT(stats.visited, kGroups * 2);
+    EXPECT_LE(stats.visited, kGroups * 4);
+    EXPECT_EQ(service.GetKeyCount(), kGroups * 2);
+}
+
 TEST_F(MasterServiceTest,
        BackfillSettlesSoftPinAndAllowsGroupPressureEviction) {
     const auto dfs_root = MakeDfsTestRoot("backfill_pressure");
@@ -6314,9 +6408,11 @@ TEST_F(MasterServiceTest,
                         ASSERT_TRUE(hold);
                         hold->metadata().ActiveLease().SetDeadline({});
                     }
+                    const uint64_t target_quota = revoke ? 1 : 2;
                     const auto [cpu, dfs] = peer.RunKeyPressureRoundForTesting(
-                        backfill_dfs ? 0 : 2, backfill_dfs ? 2 : 0);
-                    EXPECT_EQ(backfill_dfs ? dfs : cpu, revoke ? 1u : 2u);
+                        backfill_dfs ? 0 : target_quota,
+                        backfill_dfs ? target_quota : 0);
+                    EXPECT_EQ(backfill_dfs ? dfs : cpu, target_quota);
                     EXPECT_EQ(service.GetKeyCount(), 1u);
                     auto remaining = service.GetReplicaList(key, tenant);
                     ASSERT_TRUE(remaining);

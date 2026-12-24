@@ -1796,8 +1796,14 @@ class MasterService {
     void DfsEvictionThreadFunc();
     void KeyPressureEvictionThreadFunc();
     bool KeyPressureRunning() const;
+    struct KeyPressureScanStats {
+        size_t visited = 0;
+        size_t group_over_quota = 0;
+        size_t group_member_lock_attempts = 0;
+    };
     std::pair<uint64_t, uint64_t> RunKeyPressureRoundForTesting(
-        uint64_t cpu_quota, uint64_t dfs_quota);
+        uint64_t cpu_quota, uint64_t dfs_quota,
+        KeyPressureScanStats* cpu_stats = nullptr);
     DfsUsageSnapshot ReadDfsUsage(bool capacity_only) const;
     bool IsKvcsPressureDeletePending(const std::string& key);
     void NofHeartbeatThreadFunc();

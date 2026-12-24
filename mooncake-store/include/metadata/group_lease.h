@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -13,6 +15,10 @@ struct NamedGroupLease : Lease {
     explicit NamedGroupLease(std::string_view name) : group_id(name) {}
     const std::string group_id;
     std::atomic<uint64_t> membership_version{0};
+    // Keys with at least one replica on each tier. A dual-replica key
+    // contributes once to each counter, regardless of replica status.
+    std::atomic<size_t> memory_members{0};
+    std::atomic<size_t> dfs_members{0};
 };
 
 }  // namespace mooncake

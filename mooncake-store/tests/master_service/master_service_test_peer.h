@@ -298,9 +298,13 @@ class MasterServiceTestPeer {
 
     void RefreshKvcsDfsUsageForTesting();
 
+    using KeyPressureScanStats = MasterService::KeyPressureScanStats;
+
     std::pair<uint64_t, uint64_t> RunKeyPressureRoundForTesting(
-        uint64_t cpu_quota, uint64_t dfs_quota) {
-        return service_.RunKeyPressureRoundForTesting(cpu_quota, dfs_quota);
+        uint64_t cpu_quota, uint64_t dfs_quota,
+        KeyPressureScanStats* cpu_stats = nullptr) {
+        return service_.RunKeyPressureRoundForTesting(cpu_quota, dfs_quota,
+                                                      cpu_stats);
     }
 
     DfsUsageSnapshot ReadDfsPressureSampleForTesting() const {

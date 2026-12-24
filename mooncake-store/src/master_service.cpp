@@ -546,18 +546,18 @@ struct MasterService::KeyPressureRound {
         uint64_t completed = 0;
         uint64_t bytes = 0;
         eviction::Report reclaim_report;
-        size_t visited = 0;
+        KeyPressureScanStats stats;
         size_t failures = 0;
         size_t lease_active = 0;
         size_t pinned = 0;
         size_t in_flight = 0;
-        size_t group_over_quota = 0;
         size_t busy = 0;
         size_t reserved = 0;
         size_t source = 0;
         bool fallback = false;
         bool exhausted = false;
         bool truncated = false;
+        bool refilled = false;
         size_t to_apply = 0;
         std::optional<Rank> after;
         std::map<Rank, Candidate> candidates;
@@ -572,6 +572,7 @@ struct MasterService::KeyPressureRound {
         void ResetSource() {
             exhausted = false;
             truncated = false;
+            refilled = false;
             after.reset();
             RestartScan();
         }
@@ -644,7 +645,8 @@ struct MasterService::KeyPressureRound {
             return false;
         }
         if (object.IsHardPinned() ||
-            service.weight_manager_.IsManagedGroup(object.GroupId()) ||
+            (object.IsGrouped() &&
+             service.weight_manager_.IsManagedGroup(object.GroupId())) ||
             (service.IsSoftPinActive(view, now) &&
              (!fallback || !service.allow_evict_soft_pinned_objects_))) {
             ++scan.pinned;
@@ -673,32 +675,43 @@ struct MasterService::KeyPressureRound {
                data.allocation_generation == descriptor.AllocationGeneration();
     }
 
+    static bool GroupFits(Scan& scan, const NamedGroupLease& group,
+                          bool on_dfs) {
+        const auto& count = on_dfs ? group.dfs_members : group.memory_members;
+        if (count.load(std::memory_order_relaxed) <= scan.Remaining())
+            return true;
+        ++scan.stats.group_over_quota;
+        return false;
+    }
+
     void Collect(Scan& scan, metadata::Namespace& ns, bool on_dfs,
                  std::string_view key,
                  std::optional<route::Generation> generation,
                  const DistributedFSDescriptor* bucket) {
-        ++scan.visited;
-        auto hold = ns.objects.TryWrite(key);
+        ++scan.stats.visited;
+        auto hold = ns.objects.TryRead(key);
         if (!hold) {
             ++scan.busy;
             return;
         }
-        if ((generation && hold->generation() != *generation) ||
+        if (generation && hold->generation() != *generation) return;
+        const auto& object = hold->metadata();
+        const auto& group = object.GroupLease();
+        const bool grouped = group != nullptr;
+        const auto deadline = object.EvictionDeadline();
+        const auto& name = grouped ? object.GroupId() : hold->key();
+        if (scan.after && std::tie(deadline, grouped, name) <= *scan.after)
+            return;
+        if (!object.HasReplica([&](const Replica& replica) {
+                return SelectReplica(replica, on_dfs) &&
+                       (!bucket || Matches(replica, *bucket));
+            }) ||
+            (group && !GroupFits(scan, *group, on_dfs)) ||
             !Eligible(ns.View(*hold), hold->state(), scan.fallback,
                       LeaseClock::now(), scan)) {
             return;
         }
-        const auto& object = hold->metadata();
-        if (!object.HasReplica([&](const Replica& replica) {
-                return SelectReplica(replica, on_dfs) &&
-                       (!bucket || Matches(replica, *bucket));
-            })) {
-            return;
-        }
-        const bool grouped = object.IsGrouped();
-        Rank rank(object.EvictionDeadline(), grouped,
-                  grouped ? object.GroupId() : hold->key());
-        if (scan.after && rank <= *scan.after) return;
+        Rank rank(deadline, grouped, name);
         if (scan.candidates.contains(rank)) return;
         if (scan.candidates.size() == kWindow) {
             scan.truncated = true;
@@ -708,7 +721,7 @@ struct MasterService::KeyPressureRound {
         }
         Candidate candidate{.ref = hold->ref()};
         if (grouped) {
-            candidate.group_lease = object.GroupLease();
+            candidate.group_lease = group;
             candidate.group_version =
                 candidate.group_lease->membership_version.load(
                     std::memory_order_acquire);
@@ -770,7 +783,10 @@ struct MasterService::KeyPressureRound {
             auto coldest = scan.candidates.extract(scan.candidates.begin());
             --scan.to_apply;
             if (scan.to_apply == 0 && scan.candidates.empty() &&
-                scan.truncated) {
+                scan.truncated && !scan.refilled) {
+                // Refill once past the trimmed window. Newly blocked or
+                // oversized candidates must not cause unbounded source scans.
+                scan.refilled = true;
                 scan.after = coldest.key();
                 scan.truncated = false;
                 scan.exhausted = false;
@@ -818,6 +834,12 @@ struct MasterService::KeyPressureRound {
         if (!candidate.group_lease) {
             if (!lock(candidate.ref.key)) return;
         } else {
+            if (!GroupFits(scan, *candidate.group_lease, on_dfs) ||
+                candidate.group_version !=
+                    candidate.group_lease->membership_version.load(
+                        std::memory_order_acquire)) {
+                return;
+            }
             auto members =
                 ns.objects.GroupMembers(candidate.group_lease->group_id);
             if (members.empty()) return;
@@ -828,6 +850,7 @@ struct MasterService::KeyPressureRound {
             }
             holds.reserve(members.size());
             for (const auto& member : members) {
+                ++scan.stats.group_member_lock_attempts;
                 if (!lock(member)) return;
             }
         }
@@ -878,7 +901,7 @@ struct MasterService::KeyPressureRound {
             if (plan.release.empty() || !matched_sample) return;
             plans.push_back({i, std::move(plan)});
             if (plans.size() > scan.Remaining()) {
-                ++scan.group_over_quota;
+                ++scan.stats.group_over_quota;
                 return;
             }
         }
@@ -13385,12 +13408,13 @@ void MasterService::RunNoFBatchEvictForTesting(double evict_ratio_target,
 void MasterService::RunDfsEvictionForTesting() { RunDfsEviction(); }
 
 std::pair<uint64_t, uint64_t> MasterService::RunKeyPressureRoundForTesting(
-    uint64_t cpu_quota, uint64_t dfs_quota) {
+    uint64_t cpu_quota, uint64_t dfs_quota, KeyPressureScanStats* cpu_stats) {
     KeyPressureRound round(*this, cpu_quota, dfs_quota, /*first_source=*/0);
     while (KeyPressureRunning() && AdmitsBusinessWorkers() && !round.Done()) {
         round.RunBatch(std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(4));
     }
+    if (cpu_stats) *cpu_stats = round.cpu.stats;
     return {round.cpu.completed, round.dfs.completed};
 }
 
@@ -13543,34 +13567,34 @@ void MasterService::KeyPressureEvictionThreadFunc() {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 SteadyClock::now() - start)
                 .count();
-        LOG(INFO) << "action=key_pressure_done, completed=" << completed
-                  << ", duration_ms=" << duration
-                  << ", cpu_reserved=" << round.cpu.reserved
-                  << ", cpu_completed=" << round.cpu.completed
-                  << ", cpu_bytes=" << round.cpu.bytes
-                  << ", cpu_remaining=" << round.cpu.Remaining()
-                  << ", cpu_lease_active=" << round.cpu.lease_active
-                  << ", cpu_pinned=" << round.cpu.pinned
-                  << ", cpu_in_flight=" << round.cpu.in_flight
-                  << ", cpu_group_over_quota=" << round.cpu.group_over_quota
-                  << ", cpu_busy=" << round.cpu.busy
-                  << ", cpu_visited=" << round.cpu.visited
-                  << ", cpu_offload_queued="
-                  << round.cpu.reclaim_report.Count(
-                         eviction::Outcome::kOffloadQueued)
-                  << ", dfs_reserved=" << round.dfs.reserved
-                  << ", dfs_completed=" << round.dfs.completed
-                  << ", dfs_bytes=" << round.dfs.bytes
-                  << ", dfs_remaining=" << round.dfs.Remaining()
-                  << ", dfs_lease_active=" << round.dfs.lease_active
-                  << ", dfs_pinned=" << round.dfs.pinned
-                  << ", dfs_in_flight=" << round.dfs.in_flight
-                  << ", dfs_group_over_quota=" << round.dfs.group_over_quota
-                  << ", dfs_busy=" << round.dfs.busy
-                  << ", dfs_visited=" << round.dfs.visited
-                  << ", dfs_delete_failures=" << round.dfs.failures
-                  << ", rss_valid=" << end_rss.has_value()
-                  << ", rss_bytes=" << end_rss.value_or(0);
+        LOG(INFO)
+            << "action=key_pressure_done, completed=" << completed
+            << ", duration_ms=" << duration
+            << ", cpu_reserved=" << round.cpu.reserved
+            << ", cpu_completed=" << round.cpu.completed
+            << ", cpu_bytes=" << round.cpu.bytes
+            << ", cpu_remaining=" << round.cpu.Remaining()
+            << ", cpu_lease_active=" << round.cpu.lease_active
+            << ", cpu_pinned=" << round.cpu.pinned
+            << ", cpu_in_flight=" << round.cpu.in_flight
+            << ", cpu_group_over_quota=" << round.cpu.stats.group_over_quota
+            << ", cpu_busy=" << round.cpu.busy
+            << ", cpu_visited=" << round.cpu.stats.visited
+            << ", cpu_offload_queued="
+            << round.cpu.reclaim_report.Count(eviction::Outcome::kOffloadQueued)
+            << ", dfs_reserved=" << round.dfs.reserved
+            << ", dfs_completed=" << round.dfs.completed
+            << ", dfs_bytes=" << round.dfs.bytes
+            << ", dfs_remaining=" << round.dfs.Remaining()
+            << ", dfs_lease_active=" << round.dfs.lease_active
+            << ", dfs_pinned=" << round.dfs.pinned
+            << ", dfs_in_flight=" << round.dfs.in_flight
+            << ", dfs_group_over_quota=" << round.dfs.stats.group_over_quota
+            << ", dfs_busy=" << round.dfs.busy
+            << ", dfs_visited=" << round.dfs.stats.visited
+            << ", dfs_delete_failures=" << round.dfs.failures
+            << ", rss_valid=" << end_rss.has_value()
+            << ", rss_bytes=" << end_rss.value_or(0);
     }
 }
 

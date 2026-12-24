@@ -456,6 +456,15 @@ class ObjectRoute {
         return Acquire<LockMode::kRead>(*this, ref.key, ref.generation);
     }
 
+    // Nonblocking key-lock admission for background sampling.
+    [[nodiscard]] std::optional<ReadGuard> TryRead(std::string_view key) const {
+        SlotHandle slot = FindSlot(key);
+        if (!slot) return std::nullopt;
+        ReadGuard guard(this, std::move(slot), std::try_to_lock);
+        if (!guard.lock_.owns_lock() || !guard.has_object())
+            return std::nullopt;
+        return std::optional<ReadGuard>(std::move(guard).HandOut());
+    }
     // The object under `key`, held exclusively; nullopt when it holds none.
     [[nodiscard]] std::optional<WriteGuard> Write(std::string_view key) {
         return Acquire<LockMode::kWrite>(*this, key, std::nullopt);
@@ -636,8 +645,11 @@ Guard<kMode>::~Guard() {
         return;  // moved from
     }
     if constexpr (kWrite) {
-        if (handed_out_ && route_->observer_ != nullptr) {
-            route_->observer_->OnWriteRelease(*this);
+        if (handed_out_) {
+            if (has_object()) metadata().SyncGroupReplicaCounts();
+            if (route_->observer_ != nullptr) {
+                route_->observer_->OnWriteRelease(*this);
+            }
         }
     } else {
         if (handed_out_ && route_->report_reads_) {
@@ -822,6 +834,9 @@ class ObjectRoute::Cursor {
 
     void UnlockSlot() {
         if (slot_lock_.owns_lock()) {
+            if constexpr (kWrite) {
+                current_->record_->metadata.SyncGroupReplicaCounts();
+            }
             slot_lock_.unlock();
         }
     }
@@ -939,6 +954,7 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
 inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
     const std::string& group_id = slot.record_->metadata.GroupId();
     if (!group_id.empty()) {
+        slot.record_->metadata.ClearGroupReplicaCounts();
         (void)groups_.RemoveMember(group_id, slot.key());
     }
     slot.record_.reset();
