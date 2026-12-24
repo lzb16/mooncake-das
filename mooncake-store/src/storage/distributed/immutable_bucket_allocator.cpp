@@ -1952,7 +1952,7 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
 ImmutableBucketAllocator::BucketEntry*
 ImmutableBucketAllocator::FindMatchingEntryInBucketLocked(
     BucketState& bucket, const std::string& key,
-    const DistributedFSDescriptor& desc, bool verify_key_index) {
+    const DistributedFSDescriptor& desc, bool verify_key_index) const {
     auto fail = [&key, &desc](const char* reason) -> BucketEntry* {
         LOG(ERROR) << "DFS entry match failed: reason=" << reason
                    << ", key=" << key << ", bucket_id=" << desc.shard_idx

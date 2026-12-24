@@ -535,6 +535,12 @@ struct MasterService::KeyPressureRound {
         eviction::Plan plan;
     };
 
+    struct PendingKvcsDelete {
+        metadata::Namespace* ns;
+        route::ObjectRef ref;
+        eviction::Plan plan;
+    };
+
     struct Scan {
         uint64_t quota = 0;
         uint64_t completed = 0;
@@ -584,7 +590,8 @@ struct MasterService::KeyPressureRound {
         : service(service),
           cpu{.quota = cpu_quota},
           dfs{.quota = dfs_quota},
-          start_stripe(first_source % route::ObjectRoute::kStripeCount) {
+          start_stripe(first_source % route::ObjectRoute::kStripeCount),
+          view_version(service.view_version_) {
         service.VisitNamespaces([&](const TenantId&, metadata::Namespace& ns) {
             sources.push_back(&ns);
         });
@@ -598,9 +605,21 @@ struct MasterService::KeyPressureRound {
         }
     }
 
+    KeyPressureRound(const KeyPressureRound&) = delete;
+    KeyPressureRound& operator=(const KeyPressureRound&) = delete;
+
+    ~KeyPressureRound() {
+        // The round can stop between members of a reserved group. Only
+        // requests already sent to KVCS are allowed to commit a deletion.
+        for (const auto& pending : kvcs_deletes) {
+            FinishKvcsDelete(pending, /*deleted=*/false);
+        }
+    }
+
     bool Done() const { return Done(cpu, false) && Done(dfs, true); }
 
     bool Done(const Scan& scan, bool on_dfs) const {
+        if (on_dfs && !kvcs_deletes.empty()) return false;
         const size_t num_sources = on_dfs && service.bucket_allocator_
                                        ? buckets.size()
                                        : sources.size();
@@ -608,7 +627,7 @@ struct MasterService::KeyPressureRound {
     }
 
     void RunBatch(Clock::time_point deadline) {
-        while (Clock::now() < deadline && service.eviction_running_ &&
+        while (Clock::now() < deadline && service.KeyPressureRunning() &&
                service.AdmitsBusinessWorkers() && !Done()) {
             if (!Done(cpu, false)) Step(cpu, false);
             if (Clock::now() >= deadline) return;
@@ -728,6 +747,10 @@ struct MasterService::KeyPressureRound {
     }
 
     void Step(Scan& scan, bool on_dfs) {
+        if (on_dfs && !kvcs_deletes.empty()) {
+            DeleteNextKvcsObject();
+            return;
+        }
         auto* bucket = on_dfs ? service.bucket_allocator_.get() : nullptr;
         auto* ns = bucket ? service.namespaces_.Lookup(TenantId::Default())
                           : sources[scan.source];
@@ -867,7 +890,7 @@ struct MasterService::KeyPressureRound {
             return;
         }
         if (on_dfs && service.use_kvcs_) {
-            ApplyKvcs(scan, ns, holds, plans);
+            ReserveKvcsDeletes(ns, holds, plans);
             return;
         }
 
@@ -908,70 +931,96 @@ struct MasterService::KeyPressureRound {
         return std::move(effect->detached);
     }
 
-    void ApplyKvcs(Scan& scan, metadata::Namespace& ns,
-                   std::vector<route::WriteGuard>& holds,
-                   const std::vector<MemberPlan>& plans) {
+    bool OwnsServingView() const {
+        // Each service instance belongs to one view. Restore is refused once
+        // the instance enters Serving, and shutdown joins the pressure worker.
+        return service.view_version_ == view_version &&
+               service.GetRestoreLifecycleState() ==
+                   RestoreLifecycleState::kServing;
+    }
+
+    void ReserveKvcsDeletes(metadata::Namespace& ns,
+                            const std::vector<route::WriteGuard>& holds,
+                            std::vector<MemberPlan>& plans) {
+        if (!OwnsServingView()) return;
         auto& backend = *service.kvcs_dfs_eviction_;
-        std::vector<route::ObjectRef> refs;
-        refs.reserve(plans.size());
+        std::lock_guard lock(backend.pressure_delete_mutex);
+        for (const auto& member : plans) {
+            if (backend.pressure_deletes.contains(
+                    holds[member.guard_index].key())) {
+                return;
+            }
+        }
+        for (auto& [index, plan] : plans) {
+            const auto& hold = holds[index];
+            kvcs_deletes.push_back({&ns, hold.ref(), std::move(plan)});
+            backend.pressure_deletes.insert(hold.key());
+            for (ReplicaID id : kvcs_deletes.back().plan.release) {
+                hold.metadata().GetReplicaByID(id)->mark_removed();
+            }
+        }
+        dfs.reserved += plans.size();
+    }
+
+    void DeleteNextKvcsObject() {
+        auto pending = std::move(kvcs_deletes.front());
+        kvcs_deletes.pop_front();
+        bool deleted = false;
+        // One provider call per step. Both state and key locks have been
+        // released, and the reservation fences PutStart and UpsertStart.
+        if (service.KeyPressureRunning() && OwnsServingView()) {
+            try {
+                auto result = service.dfs_kvcs_capacity_provider_->DeleteObject(
+                    pending.ref.key);
+                deleted = result.has_value();
+                if (!deleted) ++dfs.failures;
+            } catch (const std::exception& error) {
+                ++dfs.failures;
+                LOG(WARNING) << "action=key_pressure_dfs_delete_failed, error="
+                             << error.what();
+            }
+        }
+        FinishKvcsDelete(pending, deleted);
+    }
+
+    void FinishKvcsDelete(const PendingKvcsDelete& pending, bool deleted) {
+        std::shared_lock state_lock(service.master_state_mutex_);
+        auto* ns = service.namespaces_.Lookup(pending.ns->id());
+        auto hold =
+            ns == pending.ns ? ns->objects.Write(pending.ref) : std::nullopt;
+        auto& backend = *service.kvcs_dfs_eviction_;
         {
             std::lock_guard lock(backend.pressure_delete_mutex);
-            for (const auto& [index, plan] : plans) {
-                if (backend.pressure_deletes.contains(holds[index].key()))
-                    return;
-            }
-            for (const auto& [index, plan] : plans) {
-                const auto& hold = holds[index];
-                refs.push_back(hold.ref());
-                backend.pressure_deletes.insert(hold.key());
-                for (ReplicaID id : plan.release) {
-                    hold.metadata().GetReplicaByID(id)->mark_removed();
-                }
-            }
+            if (!backend.pressure_deletes.contains(pending.ref.key)) return;
         }
-        scan.reserved += refs.size();
-        // Keep the same restore barrier as watermark eviction. No key lock
-        // is held while a provider call is in flight.
-        holds.clear();
-        for (size_t i = 0; i < refs.size(); ++i) {
-            const auto& ref = refs[i];
-            bool deleted = false;
-            if (service.eviction_running_ && service.AdmitsBusinessWorkers()) {
-                try {
-                    deleted = service.dfs_kvcs_capacity_provider_
-                                  ->DeleteObject(ref.key)
-                                  .has_value();
-                } catch (const std::exception& error) {
-                    LOG(WARNING)
-                        << "action=key_pressure_dfs_delete_failed, error="
-                        << error.what();
+        if (hold && OwnsServingView() &&
+            (!deleted || !service.key_pressure_stop_requested_.load())) {
+            eviction::Plan current_plan;
+            for (ReplicaID id : pending.plan.release) {
+                auto* replica = hold->metadata().GetReplicaByID(id);
+                if (!replica || replica->status() != ReplicaStatus::REMOVED) {
+                    continue;
                 }
-            }
-            if (auto hold = ns.objects.Write(ref)) {
                 if (deleted) {
-                    ApplyMetadata(scan, ns, *hold, plans[i].plan,
-                                  /*on_dfs=*/true);
+                    current_plan.release.push_back(id);
                 } else {
-                    for (ReplicaID id : plans[i].plan.release) {
-                        if (auto* replica =
-                                hold->metadata().GetReplicaByID(id)) {
-                            replica->cancel_remove();
-                        }
-                    }
+                    replica->cancel_remove();
                 }
             }
-            if (!deleted) ++scan.failures;
-            {
-                std::lock_guard lock(backend.pressure_delete_mutex);
-                backend.pressure_deletes.erase(ref.key);
+            if (!current_plan.release.empty()) {
+                ApplyMetadata(dfs, *ns, *hold, current_plan, /*on_dfs=*/true);
             }
         }
+        std::lock_guard lock(backend.pressure_delete_mutex);
+        backend.pressure_deletes.erase(pending.ref.key);
     }
 
     MasterService& service;
     Scan cpu;
     Scan dfs;
     const size_t start_stripe;
+    const ViewVersionId view_version;
+    std::deque<PendingKvcsDelete> kvcs_deletes;
     std::vector<metadata::Namespace*> sources;
     std::vector<int64_t> buckets;
 };
@@ -1627,12 +1676,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
 MasterService::~MasterService() {
     dfs_retry_running_.store(false, std::memory_order_release);
     dfs_retry_cv_.notify_all();
-    {
-        std::lock_guard lock(key_pressure_mutex_);
-        eviction_running_ = false;
-    }
-    key_pressure_cv_.notify_all();
-    if (key_pressure_thread_.joinable()) key_pressure_thread_.join();
+    eviction_running_ = false;
+    StopKeyPressureEviction();
     if (dfs_retry_thread_.joinable()) dfs_retry_thread_.join();
     // Stop and join the remaining threads.
     client_monitor_running_ = false;
@@ -1742,10 +1787,13 @@ DfsUsageSnapshot MasterService::ReadDfsUsage(bool capacity_only) const {
         };
     } else if (enable_dfs_ && dfs_kvcs_capacity_provider_) {
         std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        const auto age = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::steady_clock::now() - dfs_kvcs_usage_sampled_at_);
-        if (age / 2 < dfs_kvcs_capacity_check_interval_) {
-            return dfs_kvcs_usage_;
+        if (!capacity_only) return dfs_kvcs_usage_;
+        if (dfs_kvcs_pressure_sample_.enabled) {
+            const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - dfs_kvcs_usage_sampled_at_);
+            if (age / 2 < dfs_kvcs_capacity_check_interval_) {
+                return dfs_kvcs_pressure_sample_;
+            }
         }
     }
     return {};
@@ -6514,8 +6562,9 @@ auto MasterService::PutEndWithGeneration(
             }
         });
 
-    if (!had_completed_replica && completed_pending_replica &&
-        metadata.HasReplica(&Replica::fn_is_completed)) {
+    // Backfills can enter with completed replicas from earlier writes.
+    // Only an eligible replica completed by this call settles the action.
+    if (completed_pending_replica) {
         const auto soft_pin_result =
             metadata.CommitPendingSoftPin(std::chrono::system_clock::now());
         ApplySoftPinEvaluation(accessor.View(), soft_pin_result);
@@ -9238,13 +9287,18 @@ void MasterService::RefreshKvcsDfsUsage() {
     if (capacity) {
         {
             std::lock_guard lock(dfs_kvcs_usage_mutex_);
+            dfs_kvcs_usage_ = *capacity;
             if (capacity->enabled && capacity->capacity_bytes > 0) {
-                dfs_kvcs_usage_ = *capacity;
+                dfs_kvcs_pressure_sample_ = *capacity;
                 dfs_kvcs_usage_sampled_at_ = std::chrono::steady_clock::now();
             }
         }
         RunKvcsDfsEviction(*capacity);
     } else {
+        {
+            std::lock_guard lock(dfs_kvcs_usage_mutex_);
+            dfs_kvcs_usage_ = {};
+        }
         VLOG(1) << "KVCS DFS capacity is unknown: "
                 << toString(capacity.error());
     }
@@ -13330,6 +13384,33 @@ void MasterService::RunNoFBatchEvictForTesting(double evict_ratio_target,
 
 void MasterService::RunDfsEvictionForTesting() { RunDfsEviction(); }
 
+std::pair<uint64_t, uint64_t> MasterService::RunKeyPressureRoundForTesting(
+    uint64_t cpu_quota, uint64_t dfs_quota) {
+    KeyPressureRound round(*this, cpu_quota, dfs_quota, /*first_source=*/0);
+    while (KeyPressureRunning() && AdmitsBusinessWorkers() && !round.Done()) {
+        round.RunBatch(std::chrono::steady_clock::now() +
+                       std::chrono::milliseconds(4));
+    }
+    return {round.cpu.completed, round.dfs.completed};
+}
+
+bool MasterService::KeyPressureRunning() const {
+    return eviction_running_ && !key_pressure_stop_requested_.load();
+}
+
+void MasterService::RequestKeyPressureStop() {
+    {
+        std::lock_guard lock(key_pressure_mutex_);
+        key_pressure_stop_requested_ = true;
+    }
+    key_pressure_cv_.notify_all();
+}
+
+void MasterService::StopKeyPressureEviction() {
+    RequestKeyPressureStop();
+    if (key_pressure_thread_.joinable()) key_pressure_thread_.join();
+}
+
 void MasterService::KeyPressureEvictionThreadFunc() {
     using namespace std::chrono_literals;
     using SteadyClock = std::chrono::steady_clock;
@@ -13343,8 +13424,8 @@ void MasterService::KeyPressureEvictionThreadFunc() {
     auto delay = 1s;
     auto wait = [this](auto interval) {
         std::unique_lock lock(key_pressure_mutex_);
-        return key_pressure_cv_.wait_for(lock, interval,
-                                         [this] { return !eviction_running_; });
+        return key_pressure_cv_.wait_for(
+            lock, interval, [this] { return !KeyPressureRunning(); });
     };
     auto sample_rss = [&]() {
         auto rss = AllocatorMetric::ReadProcessRssBytes();
@@ -13363,7 +13444,7 @@ void MasterService::KeyPressureEvictionThreadFunc() {
     while (!wait(delay)) {
         delay = 1s;
         if (!AdmitsBusinessWorkers() ||
-            (enable_ha_ &&
+            ((enable_ha_ || use_kvcs_) &&
              lifecycle_state_.load() != RestoreLifecycleState::kServing)) {
             reset_rss();
             continue;
@@ -13425,12 +13506,13 @@ void MasterService::KeyPressureEvictionThreadFunc() {
                   << ", dfs_planned=" << dfs_quota;
 
         KeyPressureRound round(*this, cpu_quota, dfs_quota, next_source++);
-        while (eviction_running_ && AdmitsBusinessWorkers() && !round.Done()) {
+        while (KeyPressureRunning() && AdmitsBusinessWorkers() &&
+               !round.Done()) {
             round.RunBatch(SteadyClock::now() + 4ms);
             if (!round.Done() && wait(1ms)) break;
         }
 
-        if (!eviction_running_) break;
+        if (!KeyPressureRunning()) break;
         if (bucket_allocator_ && round.dfs.completed != 0) {
             dfs_metadata_flush_worker_.Schedule();
         }
@@ -13760,10 +13842,14 @@ auto MasterService::PutStartInternal(const UUID& client_id, const std::string& k
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
-        MetadataAccessorRW accessor(this, object_id,
-                                    MetadataAccessorRW::CreateKey{});
-        if (config.dfs_replica_num > 0 && IsKvcsPressureDeletePending(key)) {
+        MetadataAccessorRW accessor(
+            this, object_id,
+            MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+        if (IsKvcsPressureDeletePending(key)) {
             return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
+        }
+        if (accessor.IsPublished()) {
+            CleanupInvalidMemoryReplicas(accessor);
         }
         if (auto admitted = accessor.Grow(0); !admitted) {
             return tl::make_unexpected(admitted.error());

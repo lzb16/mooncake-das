@@ -347,6 +347,8 @@ std::optional<int64_t> ReadDfsReplicaGauge(const std::string& serialized,
 struct KvcsWatermarkDriverState {
     std::vector<ObjectKey> deleted_keys;
     bool fail_delete{false};
+    bool fail_capacity{false};
+    std::function<void()> before_delete;
 };
 
 class KvcsWatermarkDriver final : public KvcsDriver {
@@ -359,6 +361,9 @@ class KvcsWatermarkDriver final : public KvcsDriver {
     uint64_t MaxValueSize() const override { return 4 * 1024 * 1024; }
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
+        if (state_->fail_capacity) {
+            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        }
         return std::vector<KvcsMountpointStat>{{.index = 1,
                                                 .id = "target-mp",
                                                 .total_bytes = 100,
@@ -371,6 +376,7 @@ class KvcsWatermarkDriver final : public KvcsDriver {
         return Errors(requests.size(), ErrorCode::NOT_SUPPORTED);
     }
     KvcsIoResults BatchDelete(std::span<const ObjectKey> keys) override {
+        if (state_->before_delete) state_->before_delete();
         KvcsIoResults results;
         results.reserve(keys.size());
         for (const auto& key : keys) {
@@ -465,6 +471,192 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(usage.enabled);
     EXPECT_EQ(usage.used_bytes, 95u);
     EXPECT_EQ(usage.capacity_bytes, 100u);
+}
+
+TEST_F(MasterServiceTest, KvcsCapacityExpiryOnlyAffectsPressureAdmission) {
+    ScopedEnvVar disable_dfs("MOONCAKE_ENABLE_DFS", "0");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    MasterService service;
+    MasterServiceTestPeer::StopEviction(service);
+    MasterServiceTestPeer peer(service);
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp",
+            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+        /*eviction_enabled=*/false, 0.9, 0.7);
+
+    auto expect_usage = [&](bool enabled) {
+        const auto snapshot = service.GetStorageUsageSnapshot();
+        EXPECT_EQ(snapshot.dfs.enabled, enabled);
+        EXPECT_EQ(snapshot.dfs.capacity_bytes, enabled ? 100u : 0u);
+        EXPECT_EQ(snapshot.dfs.used_bytes, enabled ? 95u : 0u);
+        auto& metrics = MasterMetricManager::instance();
+        metrics.project_storage_usage(snapshot);
+        EXPECT_EQ(metrics.get_dfs_total_capacity(), enabled ? 100 : 0);
+        EXPECT_EQ(metrics.get_dfs_allocated_bytes(), enabled ? 95 : 0);
+    };
+
+    peer.RefreshKvcsDfsUsageForTesting();
+    expect_usage(true);
+    EXPECT_TRUE(peer.ReadDfsPressureSampleForTesting().enabled);
+
+    driver_state->fail_capacity = true;
+    peer.RefreshKvcsDfsUsageForTesting();
+    expect_usage(false);
+    EXPECT_TRUE(peer.ReadDfsPressureSampleForTesting().enabled);
+    peer.RefreshKvcsDfsUsageForTesting();
+    expect_usage(false);
+    peer.ExpireKvcsPressureSampleForTesting();
+    EXPECT_FALSE(peer.ReadDfsPressureSampleForTesting().enabled);
+
+    driver_state->fail_capacity = false;
+    peer.RefreshKvcsDfsUsageForTesting();
+    expect_usage(true);
+    EXPECT_TRUE(peer.ReadDfsPressureSampleForTesting().enabled);
+
+    // A delayed refresh preserves public usage and expires pressure admission.
+    peer.ExpireKvcsPressureSampleForTesting();
+    expect_usage(true);
+    EXPECT_FALSE(peer.ReadDfsPressureSampleForTesting().enabled);
+    MasterMetricManager::instance().project_storage_usage({});
+}
+
+TEST_F(MasterServiceTest,
+       KvcsPressureDeleteReleasesLocksAndFencesMemoryBackfill) {
+    using namespace std::chrono_literals;
+    ScopedEnvVar disable_dfs("MOONCAKE_ENABLE_DFS", "0");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    MasterServiceConfig config;
+    config.key_pressure.key_threshold = 1;
+    config.allow_evict_soft_pinned_objects = false;
+    config.client_active_ttl_sec = 120;
+    MasterService service(config);
+    MasterServiceTestPeer::StopEviction(service);
+    MasterServiceTestPeer peer(service);
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp",
+            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+        /*eviction_enabled=*/false, 0.9, 0.7);
+    // Drive rounds synchronously without running either periodic evictor.
+    MasterServiceTestPeer::EvictionRunning(service) = true;
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto memory = PrepareSimpleSegment(service);
+    PrepareSimpleSegment(service, "kvcs-backfill",
+                         kDefaultSegmentBase + 2 * kDefaultSegmentSize);
+    ReplicateConfig initial;
+    initial.replica_num = 1;
+    initial.dfs_replica_num = 1;
+    initial.preferred_segment = "test_segment";
+    ReplicateConfig memory_backfill;
+    memory_backfill.replica_num = 2;
+    memory_backfill.preferred_segment = "kvcs-backfill";
+    memory_backfill.backfill_missing_replicas = true;
+
+    // Try the successful delete first so its reclaimed key cannot compete with
+    // the failure case in a later round.
+    for (bool fail : {false, true}) {
+        SCOPED_TRACE(fail);
+        const std::string key =
+            fail ? "kvcs-pressure-failure" : "kvcs-pressure-success";
+        const auto scratch = MakeSegment(
+            key + "-scratch", kDefaultSegmentBase + kDefaultSegmentSize);
+        const auto scratch_client = generate_uuid();
+        ASSERT_TRUE(service.MountSegment(scratch, scratch_client));
+        ASSERT_TRUE(service.PutStart(memory.client_id, key, TenantId::Default(),
+                                     4096, initial));
+        ASSERT_TRUE(service.PutEnd(memory.client_id, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+        {
+            auto hold = MasterServiceTestPeer::WriteObject(
+                service, MasterServiceTestPeer::ObjectIdentity{
+                             TenantId::Default(), key});
+            ASSERT_TRUE(hold);
+            hold->metadata().ActiveLease().SetDeadline({});
+        }
+
+        std::promise<void> entered;
+        auto entered_future = entered.get_future();
+        std::promise<void> release;
+        auto release_future = release.get_future();
+        driver_state->before_delete = [&] {
+            entered.set_value();
+            release_future.wait();
+        };
+        driver_state->fail_delete = fail;
+        auto eviction = std::async(std::launch::async, [&] {
+            return peer.RunKeyPressureRoundForTesting(/*cpu_quota=*/0,
+                                                      /*dfs_quota=*/1);
+        });
+        const bool started =
+            entered_future.wait_for(5s) == std::future_status::ready;
+        if (!started) {
+            release.set_value();
+            eviction.get();
+            FAIL() << "Pressure round did not call the KVCS provider";
+        }
+
+        auto rpc = std::async(std::launch::async, [&] {
+            {
+                std::unique_lock lock(
+                    MasterServiceTestPeer::MasterStateMutex(service));
+            }
+            EXPECT_TRUE(service.UnmountSegment(scratch.id, scratch_client));
+            EXPECT_TRUE(service.ReMountSegment({}, scratch_client));
+            EXPECT_TRUE(service.Ping(memory.client_id));
+            auto read = service.GetReplicaList(key, TenantId::Default());
+            EXPECT_TRUE(read);
+            if (read) {
+                ASSERT_EQ(read->replicas.size(), 1u);
+                EXPECT_TRUE(read->replicas.front().is_memory_replica());
+            }
+            const auto write =
+                service.PutStart(memory.client_id, key, TenantId::Default(),
+                                 4096, memory_backfill);
+            EXPECT_FALSE(write.has_value());
+            if (!write)
+                EXPECT_EQ(write.error(), ErrorCode::OBJECT_REPLICA_BUSY);
+        });
+        const bool responsive = rpc.wait_for(3s) == std::future_status::ready;
+        std::future<bool> late_ping;
+        if (responsive && fail) {
+            EXPECT_EQ(eviction.wait_for(31s), std::future_status::timeout);
+            late_ping = std::async(std::launch::async, [&] {
+                return service.Ping(memory.client_id).has_value();
+            });
+            EXPECT_EQ(late_ping.wait_for(3s), std::future_status::ready);
+        }
+        // Always unblock the provider before joining either thread or failing.
+        release.set_value();
+        rpc.get();
+        if (late_ping.valid()) EXPECT_TRUE(late_ping.get());
+        const auto completed = eviction.get();
+        driver_state->before_delete = {};
+        ASSERT_TRUE(responsive);
+        EXPECT_EQ(completed.second, fail ? 0u : 1u);
+
+        auto current = service.GetReplicaList(key, TenantId::Default());
+        ASSERT_TRUE(current);
+        EXPECT_EQ(current->replicas.size(), fail ? 2u : 1u);
+
+        ASSERT_TRUE(service.PutStart(memory.client_id, key, TenantId::Default(),
+                                     4096, memory_backfill));
+        ASSERT_TRUE(service.PutEnd(memory.client_id, key, TenantId::Default(),
+                                   ReplicaType::MEMORY));
+        {
+            auto hold = MasterServiceTestPeer::WriteObject(
+                service, MasterServiceTestPeer::ObjectIdentity{
+                             TenantId::Default(), key});
+            ASSERT_TRUE(hold);
+            EXPECT_FALSE(hold->state().is_processing);
+            EXPECT_FALSE(hold->metadata().pending_soft_pin_action);
+            hold->metadata().ActiveLease().SetDeadline({});
+        }
+        EXPECT_EQ(peer.RunKeyPressureRoundForTesting(1, 0).first, 1u);
+    }
 }
 
 TEST_F(MasterServiceTest,
@@ -6026,6 +6218,115 @@ TEST_F(MasterServiceTest, BackfillMissingReplicasL3AndL4) {
                   std::optional<uint64_t>(0x1111));
         ASSERT_EQ(after_mismatch->replicas.size(), 1u);
         EXPECT_TRUE(after_mismatch->replicas.front().is_memory_replica());
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+TEST_F(MasterServiceTest,
+       BackfillSettlesSoftPinAndAllowsGroupPressureEviction) {
+    const auto dfs_root = MakeDfsTestRoot("backfill_pressure");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    {
+        MasterServiceConfig config;
+        config.allow_evict_soft_pinned_objects = false;
+        MasterService service(config);
+        MasterServiceTestPeer::StopEviction(service);
+        MasterServiceTestPeer::EvictionRunning(service) = true;
+        MasterServiceTestPeer peer(service);
+        const auto memory = PrepareSimpleSegment(service);
+        const auto tenant = TenantId::Default();
+
+        for (bool backfill_dfs : {true, false}) {
+            for (auto action : {SoftPinAction::PRESERVE, SoftPinAction::ENABLE,
+                                SoftPinAction::DISABLE}) {
+                for (bool revoke : {false, true}) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << backfill_dfs << '/'
+                                 << static_cast<int>(action) << '/' << revoke);
+                    const std::string key = "backfill";
+                    const std::string sibling = "sibling";
+                    const auto target =
+                        backfill_dfs ? ReplicaType::DFS : ReplicaType::MEMORY;
+                    ReplicateConfig original;
+                    original.group_ids = std::vector<std::string>{"group"};
+                    original.replica_num = backfill_dfs ? 1 : 0;
+                    original.dfs_replica_num = backfill_dfs ? 0 : 1;
+                    if (action == SoftPinAction::DISABLE) {
+                        original.soft_pin_action = SoftPinAction::ENABLE;
+                        original.soft_pin_ttl_ms = 60000;
+                    }
+                    ASSERT_TRUE(service.PutStart(memory.client_id, key, tenant,
+                                                 4096, original));
+                    ASSERT_TRUE(service.PutEnd(memory.client_id, key, tenant,
+                                               ReplicaType::ALL));
+
+                    ReplicateConfig backfill;
+                    backfill.group_ids = original.group_ids;
+                    backfill.replica_num = backfill_dfs ? 0 : 1;
+                    backfill.dfs_replica_num = backfill_dfs ? 1 : 0;
+                    backfill.backfill_missing_replicas = true;
+                    if (action != SoftPinAction::PRESERVE) {
+                        backfill.soft_pin_action = action;
+                    }
+                    if (action == SoftPinAction::ENABLE) {
+                        backfill.soft_pin_ttl_ms = 60000;
+                    }
+                    ASSERT_TRUE(service.PutStart(memory.client_id, key, tenant,
+                                                 4096, backfill));
+                    if (revoke) {
+                        ASSERT_TRUE(service.PutRevoke(memory.client_id, key,
+                                                      tenant, target));
+                    } else {
+                        ASSERT_TRUE(service.PutEnd(memory.client_id, key,
+                                                   tenant, target));
+                    }
+
+                    std::optional<std::chrono::system_clock::time_point> pin;
+                    {
+                        auto hold = MasterServiceTestPeer::WriteObject(
+                            service,
+                            MasterServiceTestPeer::ObjectIdentity{tenant, key});
+                        ASSERT_TRUE(hold);
+                        EXPECT_FALSE(hold->state().is_processing);
+                        EXPECT_FALSE(hold->metadata().pending_soft_pin_action);
+                        pin = hold->metadata().GetCommittedSoftPinTimeout();
+                        hold->metadata().ActiveLease().SetDeadline({});
+                    }
+                    const bool expect_pin =
+                        revoke ? action == SoftPinAction::DISABLE
+                               : action == SoftPinAction::ENABLE;
+                    EXPECT_EQ(pin.has_value(), expect_pin);
+                    if (pin) CleanupExpiredSoftPinsAt(service, *pin);
+
+                    ReplicateConfig sibling_config;
+                    sibling_config.group_ids = original.group_ids;
+                    sibling_config.replica_num = backfill.replica_num;
+                    sibling_config.dfs_replica_num = backfill.dfs_replica_num;
+                    ASSERT_TRUE(service.PutStart(memory.client_id, sibling,
+                                                 tenant, 4096, sibling_config));
+                    ASSERT_TRUE(service.PutEnd(memory.client_id, sibling,
+                                               tenant, ReplicaType::ALL));
+                    {
+                        auto hold = MasterServiceTestPeer::WriteObject(
+                            service, MasterServiceTestPeer::ObjectIdentity{
+                                         tenant, sibling});
+                        ASSERT_TRUE(hold);
+                        hold->metadata().ActiveLease().SetDeadline({});
+                    }
+                    const auto [cpu, dfs] = peer.RunKeyPressureRoundForTesting(
+                        backfill_dfs ? 0 : 2, backfill_dfs ? 2 : 0);
+                    EXPECT_EQ(backfill_dfs ? dfs : cpu, revoke ? 1u : 2u);
+                    EXPECT_EQ(service.GetKeyCount(), 1u);
+                    auto remaining = service.GetReplicaList(key, tenant);
+                    ASSERT_TRUE(remaining);
+                    ASSERT_EQ(remaining->replicas.size(), 1u);
+                    EXPECT_EQ(remaining->replicas[0].is_memory_replica(),
+                              backfill_dfs);
+                    ASSERT_TRUE(service.Remove(key, tenant, /*force=*/true));
+                }
+            }
+        }
     }
     std::error_code ec;
     std::filesystem::remove_all(dfs_root, ec);

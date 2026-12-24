@@ -752,7 +752,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // `shared_lock(bucket.mutex)` (or `unique_lock`). Returns nullptr when stale.
     BucketEntry* FindMatchingEntryInBucketLocked(
         BucketState& bucket, const std::string& key,
-        const DistributedFSDescriptor& desc, bool verify_key_index = true);
+        const DistributedFSDescriptor& desc,
+        bool verify_key_index = true) const;
 
     tl::expected<void, ErrorCode> RecoverFromDisk(bool recover_metadata);
 

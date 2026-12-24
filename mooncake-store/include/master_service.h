@@ -1186,6 +1186,8 @@ class MasterService {
      * activated on a service whose restore did not succeed.
      */
     void ActivateServing();
+    void RequestKeyPressureStop();
+    void StopKeyPressureEviction();
 
     /**
      * @brief Query the status of a task
@@ -1793,6 +1795,9 @@ class MasterService {
     void EvictionThreadFunc();
     void DfsEvictionThreadFunc();
     void KeyPressureEvictionThreadFunc();
+    bool KeyPressureRunning() const;
+    std::pair<uint64_t, uint64_t> RunKeyPressureRoundForTesting(
+        uint64_t cpu_quota, uint64_t dfs_quota);
     DfsUsageSnapshot ReadDfsUsage(bool capacity_only) const;
     bool IsKvcsPressureDeletePending(const std::string& key);
     void NofHeartbeatThreadFunc();
@@ -1897,6 +1902,7 @@ class MasterService {
     struct KeyPressureRound;
     KeyPressureEvictionConfig key_pressure_config_;
     std::thread key_pressure_thread_;
+    std::atomic<bool> key_pressure_stop_requested_{false};
     std::mutex key_pressure_mutex_;
     std::mutex bucket_eviction_commit_mutex_;
     std::condition_variable key_pressure_cv_;
@@ -2437,6 +2443,7 @@ class MasterService {
     mutable std::mutex dfs_kvcs_usage_mutex_;
     std::chrono::steady_clock::time_point dfs_kvcs_usage_sampled_at_{};
     DfsUsageSnapshot dfs_kvcs_usage_;
+    DfsUsageSnapshot dfs_kvcs_pressure_sample_;
     ShardAllocator* shard_allocator_{nullptr};
     std::mutex dfs_bucket_recovery_mutex_;
 
