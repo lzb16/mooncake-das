@@ -1,3 +1,4 @@
+#include "storage/distributed/cmx/cmx_io_perf.h"
 #include "storage/distributed/cmx/cmx_object_storage_adapter.h"
 #include "storage/distributed/cmx/cmx_client_c_api.h"
 #include "storage/distributed/cmx/cmx_config.h"
@@ -181,6 +182,50 @@ class ScopedCmxEnv {
    private:
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
 };
+
+TEST(CmxIoPerfTest, AccumulatesTimeWeightedDepthAndQueueDelay) {
+    cmx_perf::Chunk c;
+    c.depth = 4;
+    c.ops = 2;
+    c.queued = 10;
+    c.start = c.previous = 20;
+    c.Submitted(25);
+    c.Submitted(30);
+    c.Completed(40);
+    c.Completed(60);
+    c.end = 65;
+    c.Advance(c.end);
+    c.resumed = 68;
+    cmx_perf::Totals t;
+    t.Add(c);
+    EXPECT_EQ(t.area, 45u);  // 5*1 + 10*2 + 20*1
+    EXPECT_EQ(t.low, 10u);   // exclude natural drain after last submit
+    EXPECT_EQ(t.wait, 10u);
+    EXPECT_EQ(t.execute, 45u);
+    EXPECT_EQ(t.resume, 3u);
+    EXPECT_EQ(t.peak, 2u);
+    EXPECT_EQ(c.half, 40u);
+    EXPECT_EQ(c.p90, 60u);
+    EXPECT_EQ(t.completed, 2u);
+}
+
+TEST(CmxIoPerfTest, RestoresCallerAndOwnerContext) {
+    const auto before = cmx_perf::caller;
+    {
+        cmx_perf::ReadScope outer(42, 2, true);
+        {
+            cmx_perf::ReadScope inner(43, 1, false);
+            EXPECT_STREQ(cmx_perf::caller.type, "fg");
+        }
+        EXPECT_STREQ(cmx_perf::caller.type, "pf");
+        EXPECT_EQ(cmx_perf::caller.trace, 42u);
+        cmx_perf::Chunk c;
+        { cmx_perf::OwnerScope owner(&c); }
+        EXPECT_EQ(cmx_perf::current, nullptr);
+        EXPECT_GE(c.end, c.start);
+    }
+    EXPECT_EQ(cmx_perf::caller.trace, before.trace);
+}
 
 TEST(CmxKeyEncodingTest, EncodesBinaryKeysAndDerivesDeterministicAkey16) {
     const std::string logical_key = std::string("a/b\0c:1", 7);

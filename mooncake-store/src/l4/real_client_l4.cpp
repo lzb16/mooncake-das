@@ -3,6 +3,7 @@
 // Modified by Hygon Information Technology Co., Ltd., 2026.
 
 #include <unistd.h>
+#include "storage/distributed/cmx/cmx_io_perf.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <numa.h>
@@ -1669,7 +1670,11 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
                                          &disk_buffer_owners);
             }
         };
-        auto disk_results = read_batch();
+        auto disk_results = [&] {
+            if (!cmx_perf::Level()) return read_batch();
+            cmx_perf::ReadScope scope(trace_id, chunk_index, prefetch_only);
+            return read_batch();
+        }();
         const double io_duration =
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                           io_start)

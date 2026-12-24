@@ -1,0 +1,50 @@
+import unittest
+
+import analyze_cmx_io_perf as perf
+
+
+def record(kind='BATCH', **changes):
+    row = dict.fromkeys(perf.COMMON + perf.BATCH + perf.CHUNK, 1)
+    row.update({t+'_ns': 0 for t in perf.TIMES})
+    row.update(type='fg', errors=0, busy=0, exec_ns=100, depth=4, area_ns=250)
+    row.update(changes)
+    return 'I1221 log] CMX_PERF_' + kind + ' ' + ' '.join(
+        f'{k}={v}' for k, v in row.items())
+
+
+class PerfTest(unittest.TestCase):
+    def test_weighted_and_failed(self):
+        result = perf.analyze([record(), record(batch=2, area_ns=150, exec_ns=300),
+                               record(batch=3, errors=1), 'CMX_PERF_BATCH pid=1'])
+        group = result['groups']['fg:small']
+        self.assertEqual(group['avg_inflight'], 1)
+        self.assertEqual(group['utilization'], .25)
+        self.assertEqual(result['malformed'], 1)
+        self.assertEqual(result['failed_or_incomplete_batches'], 1)
+        self.assertIsNone(result['detail_mismatches'])
+
+    def test_wait_attribution(self):
+        rows = [record('CHUNK', queued=5, start=20, end=30),
+                record('CHUNK', type='pf', batch=2, start=1, end=15),
+                record('CHUNK', type='put', pid=2, start=1, end=20)]
+        result = perf.analyze(rows)
+        owner = result['owner_intervals']['1:1']
+        self.assertEqual(owner['fg_wait_overlapping_ms'], {'pf': 10/1e6})
+        self.assertEqual(owner['uncovered_ms'], 5/1e6)
+        self.assertEqual(result['detail_mismatches'], 3)
+
+    def test_l4_is_separate_from_driver(self):
+        result = perf.analyze([record(), 'execute_session_dfs_range_reads: trace_id=1, '
+                               'input_entries=771, prefetch_only=1, '
+                               'dfs_batch_entries=771, dfs_read_us=379470'])
+        self.assertEqual(result['l4_read_ms']['pf:771']['p50'], 379.47)
+        self.assertEqual(result['batch_records'], 1)
+
+    def test_incomplete_or_unrelated(self):
+        result = perf.analyze(['CMX_TXN_TIMELINE phase=complete', record(completed=0)])
+        self.assertEqual(result['groups'], {})
+        self.assertEqual(result['failed_or_incomplete_batches'], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

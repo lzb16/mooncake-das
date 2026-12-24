@@ -23,6 +23,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "storage/distributed/cmx/cmx_driver.h"
+#include "storage/distributed/cmx/cmx_io_perf.h"
 
 namespace mooncake {
 namespace {
@@ -117,7 +118,8 @@ class DedicatedWorkerThread {
     }
 
     template <typename Fn, typename Fallback>
-    auto DispatchOr(Fn&& fn, Fallback fallback) -> decltype(fn()) {
+    auto DispatchOr(Fn&& fn, Fallback fallback,
+                    cmx_perf::Chunk* stats = nullptr) -> decltype(fn()) {
         using ReturnT = decltype(fn());
         auto promise = std::make_shared<std::promise<ReturnT>>();
         auto future = promise->get_future();
@@ -127,6 +129,10 @@ class DedicatedWorkerThread {
             std::lock_guard lock(mutex_);
             if (!running_ || stop_) {
                 return static_cast<ReturnT>(fallback);
+            }
+            if (stats) {
+                stats->ahead = queue_.size();
+                stats->queued = cmx_perf::Now();
             }
             queue_.emplace_back([promise, task_fn]() mutable {
                 try {
@@ -290,6 +296,11 @@ void SleepBounded(std::chrono::steady_clock::time_point deadline,
                   remaining)
             : std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                   interval));
+    if (auto* c = cmx_perf::current) {
+        ++c->sleeps;
+        c->slept += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - now).count();
+    }
 }
 
 tl::expected<uint32_t, ErrorCode> ResolveDeploymentIoDepthLimit(
@@ -507,20 +518,27 @@ class CmxClientSdkDriver final : public CmxDriver {
         }
         if (valid_indices.empty()) return results;
 
+        const auto started = perf_id_ ? cmx_perf::Now() : 0;
+        const auto batch = perf_id_ ? cmx_perf::NextId() : 0;
+        const auto context = cmx_perf::Context{0, 0, "put"};
+        cmx_perf::Totals totals;
         const auto chunks = BuildStagingChunks(requests, valid_indices);
         for (const auto& chunk : chunks) {
-            const bool dispatched = data_owner_.DispatchOr(
+            const bool dispatched = DispatchData(
+                batch, context, totals, requests, results, chunk, &chunk != &chunks.back(),
                 [&]() -> bool {
                     ExecutePutChunkOnDataOwner(requests, chunk, results);
                     return true;
-                },
-                false);
+                });
             if (!dispatched) {
                 for (const auto& item : chunk) {
                     results[item.req_index] = tl::make_unexpected(
                         ErrorCode::DFS_SERVICE_UNAVAILABLE);
                 }
             }
+        }
+        if (perf_id_) {
+            LogBatch(batch, context, started, requests.size(), chunks.size(), totals);
         }
         return results;
     }
@@ -549,15 +567,19 @@ class CmxClientSdkDriver final : public CmxDriver {
         if (valid_indices.empty()) return results;
 
         std::vector<size_t> io_failed_indices;
+        const auto started = perf_id_ ? cmx_perf::Now() : 0;
+        const auto batch = perf_id_ ? cmx_perf::NextId() : 0;
+        const auto context = cmx_perf::caller;
+        cmx_perf::Totals totals;
         const auto chunks = BuildStagingChunks(requests, valid_indices);
         for (const auto& chunk : chunks) {
-            const bool dispatched = data_owner_.DispatchOr(
+            const bool dispatched = DispatchData(
+                batch, context, totals, requests, results, chunk, &chunk != &chunks.back(),
                 [&]() -> bool {
                     ExecuteGetChunkOnDataOwner(requests, chunk, results,
                                                io_failed_indices);
                     return true;
-                },
-                false);
+                });
             if (!dispatched) {
                 for (const auto& item : chunk) {
                     results[item.req_index] = tl::make_unexpected(
@@ -569,6 +591,9 @@ class CmxClientSdkDriver final : public CmxDriver {
         if (!io_failed_indices.empty() &&
             !quarantined_.load(std::memory_order_acquire)) {
             DisambiguateGetFailures(requests, io_failed_indices, results);
+        }
+        if (perf_id_) {
+            LogBatch(batch, context, started, requests.size(), chunks.size(), totals);
         }
         return results;
     }
@@ -667,6 +692,58 @@ class CmxClientSdkDriver final : public CmxDriver {
         return chunks;
     }
 
+    template <typename Fn>
+    bool DispatchData(uint64_t batch, cmx_perf::Context context,
+                      cmx_perf::Totals& totals, std::span<const CmxIoRequest> requests,
+                      const CmxIoResults& results,
+                      const std::vector<ChunkItem>& chunk, bool more, Fn&& fn) {
+        if (!perf_id_) return data_owner_.DispatchOr(std::forward<Fn>(fn), false);
+        cmx_perf::Chunk c;
+        c.ops = chunk.size();
+        c.depth = effective_io_depth_;
+        c.more = more;
+        const bool dispatched = data_owner_.DispatchOr(
+            [&] {
+                cmx_perf::OwnerScope scope(&c);
+                return fn();
+            }, false, &c);
+        if (!dispatched) return false;
+        c.resumed = cmx_perf::Now();
+        for (const auto& item : chunk) {
+            if (!results[item.req_index]) ++c.errors;
+            c.bytes += requests[item.req_index].size;
+            c.span = item.staging_offset + requests[item.req_index].size;
+        }
+        totals.Add(c);
+        if (cmx_perf::Level() == 2) {
+            cmx_perf::Totals t;
+            t.Add(c);
+            LOG(INFO) << "CMX_PERF_CHUNK pid=" << getpid() << " driver=" << perf_id_
+                      << " batch=" << batch << " type=" << context.type
+                      << " trace=" << context.trace << " restore=" << context.restore
+                      << " index=" << totals.chunks << " queued=" << c.queued
+                      << " start=" << c.start << " end=" << c.end
+                      << " span=" << c.span << " more=" << c.more
+                      << " submit_first=" << c.first_submit
+                      << " submit_last=" << c.last_submit
+                      << " first=" << c.first << " half=" << c.half
+                      << " p90=" << c.p90 << " last=" << c.last << t;
+        }
+        return true;
+    }
+
+    void LogBatch(uint64_t batch, cmx_perf::Context context, uint64_t started,
+                  size_t requests, size_t planned, const cmx_perf::Totals& t) const {
+        const auto elapsed = cmx_perf::Now() - started;
+        LOG(INFO) << "CMX_PERF_BATCH pid=" << getpid() << " driver=" << perf_id_
+                  << " batch=" << batch << " type=" << context.type
+                  << " trace=" << context.trace << " restore=" << context.restore
+                  << " caller=" << cmx_perf::Tid() << " owner=" << owner_tid_
+                  << " depth=" << effective_io_depth_ << " requests=" << requests
+                  << " adapter_ns=" << context.adapter_ns << " objects=" << context.objects
+                  << " planned=" << planned << " total_ns=" << elapsed << t;
+    }
+
     tl::expected<void, ErrorCode> InitializeOnDataOwner() {
         auto effective_depth = ResolveDeploymentIoDepthLimit(
             config_.deployment_config_path, config_.io_depth);
@@ -731,6 +808,14 @@ class CmxClientSdkDriver final : public CmxDriver {
                                  : MapCmxResult(reg_rc, false, false));
         }
         staging_handle_ = staging_handle;
+        if (perf_id_) {
+            owner_tid_ = cmx_perf::Tid();
+            LOG(INFO) << "CMX_PERF_INIT pid=" << getpid() << " driver=" << perf_id_
+                      << " owner=" << owner_tid_ << " configured=" << config_.io_depth
+                      << " depth=" << effective_io_depth_
+                      << " staging=" << config_.staging_buffer_bytes
+                      << " poll_us=" << config_.poll_interval_us;
+        }
         return {};
     }
 
@@ -829,9 +914,16 @@ class CmxClientSdkDriver final : public CmxDriver {
         bool timed_out_phase,
         const std::function<void(size_t, uint64_t, int32_t)>& on_terminal) {
         uint32_t count = 0;
+        auto* perf = cmx_perf::current;
+        const auto poll_begin = perf ? cmx_perf::Now() : 0;
         const int32_t rc = api_.client_poll(
             client_.load(std::memory_order_acquire), completions.data(),
             static_cast<uint32_t>(completions.size()), &count);
+        if (perf) {
+            ++perf->polls;
+            perf->poll_time += cmx_perf::Now() - poll_begin;
+            if (rc == CMX_OK && count == 0) ++perf->empty;
+        }
         if (rc != CMX_OK || count > completions.size()) {
             const int32_t err_rc = rc != CMX_OK ? rc : CMX_E_INTERNAL;
             // Any poll failure with active in-flight ops leaves DMA completion
@@ -864,6 +956,7 @@ class CmxClientSdkDriver final : public CmxDriver {
             if (it == inflight.end()) continue;
             const size_t req_idx = it->second;
             inflight.erase(it);
+            if (perf) perf->Completed(cmx_perf::Now());
             on_terminal(req_idx, index_to_offset.at(req_idx), comp.result);
             ++consumed_tracked;
         }
@@ -953,7 +1046,17 @@ class CmxClientSdkDriver final : public CmxDriver {
                 return CMX_E_TIMEOUT;
             }
             *out_op_id = 0;
+            auto* perf = cmx_perf::current;
+            const auto begin = perf ? cmx_perf::Now() : 0;
             const int32_t rc = submit_fn(rem_ms, out_op_id);
+            if (perf) {
+                if (perf->attempts == 0) perf->first_submit = begin;
+                ++perf->attempts;
+                perf->last_submit = cmx_perf::Now();
+                perf->submit += perf->last_submit - begin;
+                if (rc == CMX_E_BUSY) ++perf->busy;
+                if (rc == CMX_OK && *out_op_id) perf->Submitted(perf->last_submit);
+            }
             if (rc != CMX_E_BUSY) {
                 return rc;
             }
@@ -975,6 +1078,7 @@ class CmxClientSdkDriver final : public CmxDriver {
                     break;
                 }
             }
+            if (perf) perf->busy_wait += cmx_perf::Now() - perf->last_submit;
             if (std::chrono::steady_clock::now() >= deadline) {
                 return CMX_E_TIMEOUT;
             }
@@ -1089,8 +1193,15 @@ class CmxClientSdkDriver final : public CmxDriver {
             const auto& req = requests[req_idx];
             uint64_t slice_off = 0;
             for (const auto& slice : req.slices) {
+                auto* perf = cmx_perf::current;
+                const auto begin = perf ? cmx_perf::Now() : 0;
                 std::memcpy(slice.ptr, staging_base + off + slice_off,
                             slice.size);
+                if (perf) {
+                    perf->copy_time += cmx_perf::Now() - begin;
+                    ++perf->copies;
+                    perf->copied += slice.size;
+                }
                 slice_off += slice.size;
             }
             results[req_idx] = {};
@@ -1209,6 +1320,8 @@ class CmxClientSdkDriver final : public CmxDriver {
     std::mutex lifecycle_mutex_;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> quarantined_{false};
+    const uint64_t perf_id_ = cmx_perf::Level() ? cmx_perf::NextId() : 0;
+    long owner_tid_ = 0;
     DedicatedWorkerThread data_owner_;
     DedicatedWorkerThread meta_owner_;
 

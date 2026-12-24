@@ -1,3 +1,4 @@
+#include "storage/distributed/cmx/cmx_io_perf.h"
 #include "storage/distributed/cmx/cmx_object_storage_adapter.h"
 
 #include <array>
@@ -188,6 +189,7 @@ std::vector<tl::expected<size_t, ErrorCode>> CmxObjectStorageAdapter::GetBatch(
     if (!initialized_) {
         return Errors<size_t>(requests.size(), ErrorCode::INTERNAL_ERROR);
     }
+    const auto perf_start = cmx_perf::Level() ? cmx_perf::Now() : 0;
     std::vector<tl::expected<size_t, ErrorCode>> results(requests.size());
     std::vector<CmxIoRequest> gets;
     std::vector<size_t> get_indices;
@@ -206,6 +208,7 @@ std::vector<tl::expected<size_t, ErrorCode>> CmxObjectStorageAdapter::GetBatch(
             {std::move(*key), {{request.buffer, request.size}}, request.size});
         get_indices.push_back(i);
     }
+    cmx_perf::AdapterScope perf_scope(perf_start, requests.size());
     RunCmxBatch<size_t>(
         get_indices, results, [&] { return driver_->BatchGet(gets); },
         [&](auto result,
