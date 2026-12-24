@@ -1,21 +1,30 @@
-"""Command-line reference for Mooncake L4 deployments."""
+"""Command-line reference for Mooncake CPU and DFS replicas."""
 
 import argparse
+import os
 import shutil
+import sys
 import textwrap
 from itertools import zip_longest
 
-from .config_reference import CONFIGS
+from .config_reference_l3 import L3_CONFIGS
+from .config_reference_l4 import L4_CONFIGS
+
+BACKENDS = {"l3": L3_CONFIGS, "l4": L4_CONFIGS}
 
 ROLES = {
     "master": "Mooncake Master",
-    "client": "Mooncake Client",
-    "prefill": "SGLang Prefill",
+    "client": "Standalone Mooncake Client",
+    "embedded-client": "Embedded Mooncake Client",
 }
 KINDS = {"env": "Environment Variables", "args": "Command-line Arguments"}
 
 
-def _table(items, width):
+def _style(text, code, color):
+    return f"\033[{code}m{text}\033[0m" if color else text
+
+
+def _table(items, width, color=False):
     headers = ("Name", "Type", "Default", "Description")
     rows = [(c.name, c.type, c.default, c.description) for c in items]
     name, dtype, default, _ = [max(map(len, col)) for col in zip(headers, *rows)]
@@ -26,8 +35,8 @@ def _table(items, width):
     def line(values):
         return "  ".join(v.ljust(w) for v, w in zip(values, widths)).rstrip()
 
-    yield line(headers)
-    yield line("-" * w for w in widths)
+    yield _style(line(headers), "1;36", color)
+    yield _style(line("-" * w for w in widths), "36", color)
     for i, row in enumerate(rows):
         if i:
             yield ""
@@ -36,18 +45,35 @@ def _table(items, width):
             yield line(values)
 
 
+def _use_color():
+    return (
+        sys.stdout.isatty()
+        and not os.getenv("NO_COLOR")
+        and os.getenv("TERM") != "dumb"
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="mooncake")
     commands = parser.add_subparsers(required=True)
     listing = commands.add_parser(
         "list",
-        help="List L4 deployment settings",
-        epilog="Example: mooncake list env --master --required",
+        help="List CPU and DFS replica settings",
+        epilog="Example: mooncake list env -b l3 -r embedded-client --required",
     )
-    listing.add_argument("kind", nargs="?", choices=KINDS, help="env: variables; args: startup flags")
-    roles = listing.add_mutually_exclusive_group()
-    for key, label in ROLES.items():
-        roles.add_argument(f"--{key}", dest="role", action="store_const", const=key, help=label)
+    listing.add_argument(
+        "kind", nargs="?", choices=KINDS, help="env: variables; args: startup flags"
+    )
+    listing.add_argument(
+        "-b", "--backend", choices=BACKENDS,
+        metavar="{" + ", ".join(BACKENDS) + "}",
+        help="l3: CPU replicas and common settings; l4: DFS additions only.",
+    )
+    listing.add_argument(
+        "-r", "--role", choices=ROLES,
+        metavar="{" + ", ".join(ROLES) + "}",
+        help="master, standalone client or embedded-client",
+    )
     requirements = listing.add_mutually_exclusive_group()
     for key in ("required", "optional"):
         requirements.add_argument(
@@ -56,6 +82,11 @@ def main(argv=None):
         )
     args = parser.parse_args(argv)
     width = shutil.get_terminal_size(fallback=(160, 24)).columns
+    groups = [
+        (key.upper(), configs) for key, configs in BACKENDS.items()
+        if not args.backend or args.backend == key
+    ]
+    color = _use_color()
     found = False
     for role, label in ROLES.items():
         if args.role and args.role != role:
@@ -66,15 +97,21 @@ def main(argv=None):
             for level in ("required", "optional"):
                 if args.requirement and args.requirement != level:
                     continue
-                items = [c for c in CONFIGS if c.kind == kind and c.roles.get(role) == level]
-                if items:
+                for backend, configs in groups:
+                    items = [
+                        c for c in configs
+                        if c.kind == kind and c.roles.get(role) == level
+                    ]
+                    if not items:
+                        continue
                     if found:
-                        print()
-                    print(f"{label} - {title} [{level.title()} | L4]")
-                    print("\n".join(_table(items, width)))
+                        print("\n")
+                    heading = f"{label} - {title} [{backend} | {level.title()}]"
+                    print(_style(heading, "1;32", color))
+                    print("\n".join(_table(items, width, color)))
                     found = True
     if not found:
-        print("No matching L4 settings.")
+        print("No matching replica settings.")
 
 
 if __name__ == "__main__":

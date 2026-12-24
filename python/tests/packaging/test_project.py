@@ -17,6 +17,8 @@ CLI_MODULES = (
     "cli.py",
     "cli_main.py",
     "config_reference.py",
+    "config_reference_l3.py",
+    "config_reference_l4.py",
     "cli_client.py",
     "cli_bench.py",
     "transfer_engine_topology_dump.py",
