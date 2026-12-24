@@ -29,6 +29,7 @@
 #include <thread>
 #include <tuple>
 #include <regex>
+#include <unordered_map>
 #include <unordered_set>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -530,6 +531,13 @@ struct MasterService::KeyPressureRound {
 
     using Rank = std::tuple<LeaseClock::time_point, bool, std::string>;
 
+    enum class Eligibility { kEligible, kLeaseActive, kProtected, kSoftPinned };
+
+    struct RejectedGroup {
+        uint64_t version;
+        Eligibility reason;
+    };
+
     struct MemberPlan {
         size_t guard_index;
         eviction::Plan plan;
@@ -636,28 +644,49 @@ struct MasterService::KeyPressureRound {
         }
     }
 
-    bool Eligible(const metadata::ObjectView& view,
-                  const route::ObjectState& state, bool fallback,
-                  LeaseClock::time_point now, Scan& scan) const {
+    Eligibility CheckEligibility(const metadata::ObjectView& view,
+                                 const route::ObjectState& state, Scan& scan,
+                                 LeaseClock::time_point now) const {
         const auto& object = view.metadata();
         if (!object.IsLeaseExpired(now)) {
             ++scan.lease_active;
-            return false;
+            return Eligibility::kLeaseActive;
         }
         if (object.IsHardPinned() ||
             (object.IsGrouped() &&
-             service.weight_manager_.IsManagedGroup(object.GroupId())) ||
-            (service.IsSoftPinActive(view, now) &&
-             (!fallback || !service.allow_evict_soft_pinned_objects_))) {
+             service.weight_manager_.IsManagedGroup(object.GroupId()))) {
             ++scan.pinned;
-            return false;
+            return Eligibility::kProtected;
         }
         if (state.HasWorkInFlight() || state.dynamic_replication_pending ||
             object.pending_soft_pin_action) {
             ++scan.in_flight;
-            return false;
+            return Eligibility::kProtected;
         }
-        return true;
+        if (service.IsSoftPinActive(view, now) &&
+            (!scan.fallback || !service.allow_evict_soft_pinned_objects_)) {
+            ++scan.pinned;
+            return Eligibility::kSoftPinned;
+        }
+        return Eligibility::kEligible;
+    }
+
+    bool GroupRejected(const std::shared_ptr<const NamedGroupLease>& group,
+                       uint64_t version, bool fallback) const {
+        const auto it = rejected_groups.find(group);
+        return it != rejected_groups.end() && it->second.version == version &&
+               (!fallback || it->second.reason != Eligibility::kSoftPinned);
+    }
+
+    void RememberRejection(const std::shared_ptr<const NamedGroupLease>& group,
+                           uint64_t version, Eligibility reason) {
+        // Slot contention and descriptor mismatches do not identify a
+        // protected group. A shared lease is already cheap to check directly.
+        if (group && (reason == Eligibility::kProtected ||
+                      reason == Eligibility::kSoftPinned)) {
+            rejected_groups.insert_or_assign(group,
+                                             RejectedGroup{version, reason});
+        }
     }
 
     bool SelectReplica(const Replica& replica, bool on_dfs) const {
@@ -698,19 +727,33 @@ struct MasterService::KeyPressureRound {
         const auto& object = hold->metadata();
         const auto& group = object.GroupLease();
         const bool grouped = group != nullptr;
+        const auto version =
+            group ? group->membership_version.load(std::memory_order_acquire)
+                  : 0;
+        if (group && GroupRejected(group, version, scan.fallback)) return;
         const auto deadline = object.EvictionDeadline();
         const auto& name = grouped ? object.GroupId() : hold->key();
         if (scan.after && std::tie(deadline, grouped, name) <= *scan.after)
             return;
-        if (!object.HasReplica([&](const Replica& replica) {
+        auto has_candidate_replica = [&] {
+            return object.HasReplica([&](const Replica& replica) {
                 return SelectReplica(replica, on_dfs) &&
                        (!bucket || Matches(replica, *bucket));
-            }) ||
-            (group && !GroupFits(scan, *group, on_dfs)) ||
-            !Eligible(ns.View(*hold), hold->state(), scan.fallback,
-                      LeaseClock::now(), scan)) {
+            });
+        };
+        if (group ? !GroupFits(scan, *group, on_dfs)
+                  : !has_candidate_replica()) {
             return;
         }
+        // A member can protect its group even if it has no replica on this
+        // tier. Check group protection before discarding the member.
+        const auto eligibility = CheckEligibility(ns.View(*hold), hold->state(),
+                                                  scan, LeaseClock::now());
+        if (eligibility != Eligibility::kEligible) {
+            RememberRejection(group, version, eligibility);
+            return;
+        }
+        if (group && !has_candidate_replica()) return;
         Rank rank(deadline, grouped, name);
         if (scan.candidates.contains(rank)) return;
         if (scan.candidates.size() == kWindow) {
@@ -722,9 +765,7 @@ struct MasterService::KeyPressureRound {
         Candidate candidate{.ref = hold->ref()};
         if (grouped) {
             candidate.group_lease = group;
-            candidate.group_version =
-                candidate.group_lease->membership_version.load(
-                    std::memory_order_acquire);
+            candidate.group_version = version;
         }
         if (bucket) candidate.bucket = *bucket;
         scan.candidates.emplace(std::move(rank), std::move(candidate));
@@ -784,8 +825,8 @@ struct MasterService::KeyPressureRound {
             --scan.to_apply;
             if (scan.to_apply == 0 && scan.candidates.empty() &&
                 scan.truncated && !scan.refilled) {
-                // Refill once past the trimmed window. Newly blocked or
-                // oversized candidates must not cause unbounded source scans.
+                // Visit the suffix in bounded windows on a single forward
+                // pass, allowing a refill even when the coldest window failed.
                 scan.refilled = true;
                 scan.after = coldest.key();
                 scan.truncated = false;
@@ -797,9 +838,12 @@ struct MasterService::KeyPressureRound {
         }
 
         if (Next(scan, *ns, on_dfs, bucket)) {
-            if (scan.Remaining() > kWindow &&
-                scan.candidates.size() == kWindow) {
-                scan.to_apply = kWindow / 2;
+            if (scan.candidates.size() == kWindow) {
+                if (scan.refilled) {
+                    scan.to_apply = kWindow;
+                } else if (scan.Remaining() > kWindow) {
+                    scan.to_apply = kWindow / 2;
+                }
             }
             return;
         }
@@ -828,13 +872,26 @@ struct MasterService::KeyPressureRound {
                 hold->generation() != candidate.ref.generation) {
                 return false;
             }
+            if (candidate.group_lease &&
+                hold->metadata().GroupLease() != candidate.group_lease) {
+                return false;
+            }
+            const auto eligibility = CheckEligibility(
+                ns.View(*hold), hold->state(), scan, LeaseClock::now());
+            if (eligibility != Eligibility::kEligible) {
+                RememberRejection(candidate.group_lease,
+                                  candidate.group_version, eligibility);
+                return false;
+            }
             holds.push_back(std::move(*hold));
             return true;
         };
         if (!candidate.group_lease) {
             if (!lock(candidate.ref.key)) return;
         } else {
-            if (!GroupFits(scan, *candidate.group_lease, on_dfs) ||
+            if (GroupRejected(candidate.group_lease, candidate.group_version,
+                              scan.fallback) ||
+                !GroupFits(scan, *candidate.group_lease, on_dfs) ||
                 candidate.group_version !=
                     candidate.group_lease->membership_version.load(
                         std::memory_order_acquire)) {
@@ -866,12 +923,6 @@ struct MasterService::KeyPressureRound {
         for (size_t i = 0; i < holds.size(); ++i) {
             const auto& hold = holds[i];
             const auto& object = hold.metadata();
-            if ((candidate.group_lease &&
-                 object.GroupLease() != candidate.group_lease) ||
-                !Eligible(ns.View(hold), hold.state(), scan.fallback,
-                          LeaseClock::now(), scan)) {
-                return;
-            }
             eviction::Plan plan;
             bool target_present = false;
             bool matched_sample =
@@ -906,11 +957,18 @@ struct MasterService::KeyPressureRound {
             }
         }
 
-        if (candidate.group_lease &&
-            candidate.group_version !=
+        if (candidate.group_lease) {
+            if (candidate.group_version !=
                 candidate.group_lease->membership_version.load(
                     std::memory_order_acquire)) {
-            return;
+                return;
+            }
+            // A member could have renewed the shared lease while we were
+            // acquiring the group locks.
+            if (!candidate.group_lease->IsExpired(LeaseClock::now())) {
+                ++scan.lease_active;
+                return;
+            }
         }
         if (on_dfs && service.use_kvcs_) {
             ReserveKvcsDeletes(ns, holds, plans);
@@ -1046,6 +1104,8 @@ struct MasterService::KeyPressureRound {
     std::deque<PendingKvcsDelete> kvcs_deletes;
     std::vector<metadata::Namespace*> sources;
     std::vector<int64_t> buckets;
+    std::unordered_map<std::shared_ptr<const NamedGroupLease>, RejectedGroup>
+        rejected_groups;
 };
 
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
@@ -13408,13 +13468,15 @@ void MasterService::RunNoFBatchEvictForTesting(double evict_ratio_target,
 void MasterService::RunDfsEvictionForTesting() { RunDfsEviction(); }
 
 std::pair<uint64_t, uint64_t> MasterService::RunKeyPressureRoundForTesting(
-    uint64_t cpu_quota, uint64_t dfs_quota, KeyPressureScanStats* cpu_stats) {
+    uint64_t cpu_quota, uint64_t dfs_quota, KeyPressureScanStats* cpu_stats,
+    KeyPressureScanStats* dfs_stats) {
     KeyPressureRound round(*this, cpu_quota, dfs_quota, /*first_source=*/0);
     while (KeyPressureRunning() && AdmitsBusinessWorkers() && !round.Done()) {
         round.RunBatch(std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(4));
     }
     if (cpu_stats) *cpu_stats = round.cpu.stats;
+    if (dfs_stats) *dfs_stats = round.dfs.stats;
     return {round.cpu.completed, round.dfs.completed};
 }
 

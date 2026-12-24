@@ -19,10 +19,10 @@
 // Locking: a stripe lock is held only to find, create or drop a slot, and
 // across a cursor, which only tries slot locks while it holds one. Nothing
 // waits for a slot lock while holding a stripe lock, so a slot holder may
-// still look up other keys. A thread holds at most one slot lock at a time (a
-// cursor holds the one it stands on), since two writers each holding one key
-// and waiting for the other's would deadlock. The group index is a leaf under
-// a slot lock.
+// still look up other keys. A blocking slot acquisition requires holding no
+// other slot lock. A cursor holds the slot it stands on. Group eviction may
+// hold several slots using only nonblocking slot acquisitions and abandons
+// the attempt on contention. The group index is a leaf under a slot lock.
 //
 // Layout: every key costs one allocation. Its slot lives in its stripe's map
 // node, next to the key it is filed under, and holds the object inline. Guards

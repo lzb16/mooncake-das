@@ -302,9 +302,10 @@ class MasterServiceTestPeer {
 
     std::pair<uint64_t, uint64_t> RunKeyPressureRoundForTesting(
         uint64_t cpu_quota, uint64_t dfs_quota,
-        KeyPressureScanStats* cpu_stats = nullptr) {
+        KeyPressureScanStats* cpu_stats = nullptr,
+        KeyPressureScanStats* dfs_stats = nullptr) {
         return service_.RunKeyPressureRoundForTesting(cpu_quota, dfs_quota,
-                                                      cpu_stats);
+                                                      cpu_stats, dfs_stats);
     }
 
     DfsUsageSnapshot ReadDfsPressureSampleForTesting() const {
