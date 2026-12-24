@@ -515,6 +515,55 @@ class ObjectRoute {
     [[nodiscard]] Cursor<LockMode::kRead> ReadCursor() const;
     [[nodiscard]] Cursor<LockMode::kWrite> WriteCursor();
 
+    // A bounded walk that releases every lock before returning to its caller.
+    // A stripe that rehashes during the walk is taken up on the next round.
+    struct SamplePosition {
+        size_t stripes_done = 0;
+        size_t bucket = 0;
+        size_t bucket_count = 0;
+        size_t offset = 0;
+    };
+
+    bool SamplePublished(SamplePosition& position, size_t start_stripe,
+                         std::vector<ObjectRef>& samples) const {
+        constexpr size_t kBatch = 128;
+        samples.clear();
+        for (size_t steps = 0;
+             position.stripes_done < kStripeCount && steps < kBatch;) {
+            const auto index =
+                (start_stripe + position.stripes_done) % kStripeCount;
+            const auto& stripe = stripes_[index];
+            std::shared_lock stripe_lock(stripe.lock);
+            const auto& slots = stripe.slots;
+            if (!position.bucket_count)
+                position.bucket_count = slots.bucket_count();
+            if (position.bucket_count != slots.bucket_count() ||
+                position.bucket >= position.bucket_count) {
+                position = {.stripes_done = position.stripes_done + 1};
+                ++steps;
+                continue;
+            }
+
+            auto it = slots.cbegin(position.bucket);
+            const auto end = slots.cend(position.bucket);
+            for (size_t i = 0; i < position.offset && it != end; ++i) ++it;
+            for (; it != end && steps < kBatch;
+                 ++it, ++steps, ++position.offset) {
+                const auto& slot = it->second;
+                std::shared_lock key_lock(slot.mutex_, std::try_to_lock);
+                if (key_lock.owns_lock() && slot.record_) {
+                    samples.push_back({slot.key(), slot.record_->generation});
+                }
+            }
+            if (it == end) {
+                ++position.bucket;
+                position.offset = 0;
+                ++steps;
+            }
+        }
+        return position.stripes_done < kStripeCount;
+    }
+
     // The member keys of one group, as a snapshot to resolve again: a key in
     // it may hold a different object by the time the caller reads it, or none.
     [[nodiscard]] std::vector<std::string> GroupMembers(

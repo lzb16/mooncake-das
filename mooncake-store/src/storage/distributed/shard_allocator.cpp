@@ -435,6 +435,22 @@ void ShardAllocator::Free(uint64_t offset, uint64_t /*aligned_size*/,
     shard.offset_to_handle.erase(it);
 }
 
+bool ShardAllocator::HasAllocation(
+    const std::string& key, const DistributedFSDescriptor& descriptor) const {
+    if (!IsInitialized() || descriptor.shard_idx < 0) return false;
+    const auto* shards = shards_.load(std::memory_order_acquire);
+    if (!shards ||
+        static_cast<size_t>(descriptor.shard_idx) >= shards->size()) {
+        return false;
+    }
+    auto& shard = *(*shards)[descriptor.shard_idx];
+    std::shared_lock lock(shard.handle_mutex);
+    auto it = shard.offset_to_handle.find(descriptor.offset);
+    return it != shard.offset_to_handle.end() && it->second.key == key &&
+           it->second.bytes == shard.allocator->normalizedAllocationSize(
+                                   descriptor.aligned_size);
+}
+
 void ShardAllocator::UpdateAccess(const std::string& key, int shard_idx,
                                   uint64_t offset) {
     if (!initialized_.load(std::memory_order_acquire)) return;

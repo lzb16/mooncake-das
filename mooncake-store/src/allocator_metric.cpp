@@ -4,8 +4,9 @@
 
 #include <array>
 #include <atomic>
-#include <cstdio>
+#include <charconv>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string_view>
 
@@ -20,18 +21,29 @@ constexpr int64_t kKibiBytes = 1024;
 // The only label on the per-bin series; its value is the size class in bytes.
 const std::array<std::string, 1> kBinSizeLabel = {"size"};
 
-// /proc/self/status reports sizes as "VmRSS:\t  123456 kB". Takes the line by
-// reference to a std::string so that the sscanf below sees a terminated buffer.
+// /proc/self/status reports sizes as "VmRSS:\t  123456 kB".
 bool ParseStatusKib(const std::string& line, std::string_view key,
                     int64_t& bytes) {
     if (line.size() <= key.size() || line.compare(0, key.size(), key) != 0) {
         return false;
     }
-    long long value = 0;
-    if (std::sscanf(line.data() + key.size(), " %lld kB", &value) != 1) {
+    std::string_view field(line);
+    field.remove_prefix(key.size());
+    const auto first_digit = field.find_first_not_of(" \t");
+    if (first_digit == field.npos) return false;
+    field.remove_prefix(first_digit);
+    int64_t value = 0;
+    auto [end, error] =
+        std::from_chars(field.data(), field.data() + field.size(), value);
+    if (error != std::errc{} || value < 0 ||
+        value > std::numeric_limits<int64_t>::max() / kKibiBytes) {
         return false;
     }
-    bytes = static_cast<int64_t>(value) * kKibiBytes;
+    const std::string_view unit(end, field.data() + field.size() - end);
+    const auto first_unit = unit.find_first_not_of(" \t");
+    if (first_unit == unit.npos || unit.substr(first_unit) != "kB")
+        return false;
+    bytes = value * kKibiBytes;
     return true;
 }
 
@@ -183,6 +195,18 @@ void AllocatorMetric::Refresh() {
 void AllocatorMetric::RefreshLocked() {
     RefreshProcess();
     RefreshJemalloc();
+}
+
+std::optional<uint64_t> AllocatorMetric::ReadProcessRssBytes() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        int64_t bytes = 0;
+        if (ParseStatusKib(line, "VmRSS:", bytes)) {
+            return static_cast<uint64_t>(bytes);
+        }
+    }
+    return std::nullopt;
 }
 
 void AllocatorMetric::RefreshProcess() {

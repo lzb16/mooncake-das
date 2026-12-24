@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -99,6 +100,7 @@ class AllocatorMetricTest;
  */
 class AllocatorMetric {
    public:
+    static std::optional<uint64_t> ReadProcessRssBytes();
     /**
      * @param labels Static labels applied to every series, matching the
      *               convention of the sibling client metric structs.

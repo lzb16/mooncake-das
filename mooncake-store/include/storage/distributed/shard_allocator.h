@@ -101,6 +101,8 @@ class ShardAllocator final : public DfsAllocatorInterface {
               const std::string& key);
     void UpdateAccess(const std::string& key, int shard_idx, uint64_t offset);
 
+    bool HasAllocation(const std::string& key,
+                       const DistributedFSDescriptor& descriptor) const;
     PendingEviction PrepareEviction();
     void CommitPreparedEviction(PendingEviction&& pending);
     void RestorePreparedEviction(PendingEviction&& pending);

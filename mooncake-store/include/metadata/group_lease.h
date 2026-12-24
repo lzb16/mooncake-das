@@ -12,6 +12,7 @@ namespace mooncake {
 struct NamedGroupLease : Lease {
     explicit NamedGroupLease(std::string_view name) : group_id(name) {}
     const std::string group_id;
+    std::atomic<uint64_t> membership_version{0};
 };
 
 }  // namespace mooncake
