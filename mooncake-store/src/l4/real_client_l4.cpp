@@ -852,6 +852,25 @@ int RealClient::prepare_dfs_unified_buffer(int32_t device_id,
     // The unified buffer is only worth preparing when this process will serve
     // DFS. Everything here is best effort: a failure leaves the existing
     // late-allocation path in place, so a caller can log and continue.
+    bool already_set_up = false;
+    {
+        // setup_internal assigns client_ before it constructs FileStorage, and
+        // close() resets both under the exclusive lock; reading the pointers
+        // without it would race with that reset.
+        std::shared_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
+        already_set_up = client_ != nullptr || file_storage_ != nullptr;
+    }
+    if (already_set_up) {
+        // FileStorage only claims a prepared buffer while it is being
+        // constructed, so once setup has run nothing can claim a new one: it
+        // would sit in the process-wide table until the process exits. Warming
+        // the existing H2D path is still useful on this thread.
+        LOG(INFO) << "prepare_dfs_unified_buffer: the client is already set "
+                     "up; warming the existing buffer instead of preparing "
+                     "another";
+        (void)warmup_dfs_h2d(device_id);
+        return 0;
+    }
     const int status = PrepareDfsUnifiedBuffer(device_id, size_bytes);
     if (status != 0) return status;
 
