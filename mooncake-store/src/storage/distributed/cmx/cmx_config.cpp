@@ -37,12 +37,13 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
 
     // Reject removed interface options instead of silently accepting old
     // profiles.
-    constexpr std::array<std::string_view, 17> keys{
+    constexpr std::array<std::string_view, 18> keys{
         "io_depth",
         "enable_fg_priority",
         "max_consecutive_fg_chunks",
         "chunks_per_dispatch",
         "submit_batch_size",
+        "max_inflight_batches",
         "key_prefix",
         "max_value_size",
         "max_key_size",
@@ -69,6 +70,7 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
     OverlayValue(root, "max_consecutive_fg_chunks", config.max_consecutive_fg_chunks);
     OverlayValue(root, "chunks_per_dispatch", config.chunks_per_dispatch);
     OverlayValue(root, "submit_batch_size", config.submit_batch_size);
+    OverlayValue(root, "max_inflight_batches", config.max_inflight_batches);
 
     OverlayString(root, "key_prefix", config.key_prefix);
     OverlayValue(root, "max_value_size", config.max_value_size);
@@ -127,6 +129,9 @@ tl::expected<CmxConfig, ErrorCode> LoadCmxConfig(
     CmxConfig config;
     using Variables = CmxEnvironmentVariables;
 
+    config.max_inflight_batches = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_MAX_INFLIGHT_BATCHES,
+        config.max_inflight_batches);
     config.submit_batch_size = Environ::ReadOr(
         Variables::MOONCAKE_CMX_SUBMIT_BATCH_SIZE, config.submit_batch_size);
     config.chunks_per_dispatch = Environ::ReadOr(

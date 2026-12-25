@@ -23,6 +23,7 @@ struct CmxConfig {
     uint32_t max_consecutive_fg_chunks = 4;
     uint32_t chunks_per_dispatch = 1;
     uint32_t submit_batch_size = 1;
+    uint32_t max_inflight_batches = 0;  // Zero preserves legacy object-based chunks.
 
     std::string key_prefix;
     uint64_t max_value_size = kCmxDefaultMaxValueSize;

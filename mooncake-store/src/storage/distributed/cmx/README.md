@@ -79,6 +79,7 @@ and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
   max_consecutive_fg_chunks: 4
   chunks_per_dispatch: 1
   submit_batch_size: 1
+  max_inflight_batches: 0
   staging_buffer_bytes: 67108864
   operation_timeout_ms: 30000
   close_timeout_ms: 5000
@@ -113,9 +114,9 @@ and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
 
 ## Read scheduling and grouped LOAD
 
-The four optional YAML settings above also accept `MOONCAKE_CMX_` plus
+The five optional YAML settings above also accept `MOONCAKE_CMX_` plus
 an uppercase setting name in the environment. YAML takes precedence.
-All counts must be positive. Defaults retain FIFO, one chunk per dispatch
+Only `max_inflight_batches` can be zero. Defaults retain FIFO, one chunk per dispatch
 and one descriptor per SDK call. SAVE always submits one object at a time.
 
 - `enable_fg_priority` lets L4 foreground reads pass prefetch reads, never
@@ -123,8 +124,17 @@ and one descriptor per SDK call. SAVE always submits one object at a time.
   foreground streak when prefetch is waiting in the same run of reads.
 - `chunks_per_dispatch` limits consecutive **prefetch** chunks. Priority
   scheduling checks for waiting foreground work after each drained chunk.
+- `max_inflight_batches: 0` keeps the original `io_depth` object cap.
+  A positive value enables fixed GET windows: each chunk holds up to
+  `min(max_inflight_batches, effective_depth) * submit_batch_size` objects
+  subject to aligned staging space and descriptor limits. For example,
+  depth 64, width 64 and window 4 allow 256 objects in four LOADs. The
+  Owner drains each chunk before starting the next (not sliding refill).
+  Both FG and PF share this rule. Larger windows lengthen the non-preemptible
+  chunk and share one timeout. Compare windows 1/2/4 with the same data;
+  check `read_object_limit`, `peak`, `object_peak`, busy and fallback counts.
 - `submit_batch_size` groups LOAD descriptors within a chunk, capped by
-  effective depth and deployment `common.max_descriptors` when present.
+  deployment `common.max_descriptors` and, in legacy mode, effective depth.
   Use values above one only with an SDK supporting distinct KVB IDs and a
   successful terminal guaranteeing valid data for every descriptor. Failed
   groups with `CMX_E_IO` are reread individually after drain if the original

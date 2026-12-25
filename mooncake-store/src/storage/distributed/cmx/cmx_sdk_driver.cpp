@@ -553,9 +553,9 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto batch = perf_id_ ? cmx_perf::NextId() : 0;
         const auto context = cmx_perf::Context{0, 0, "put"};
         cmx_perf::Totals totals;
-        const auto chunks = BuildStagingChunks(requests, valid_indices);
+        const auto chunks = BuildStagingChunks(requests, valid_indices, effective_io_depth_);
         DispatchChunks(batch, context, totals, requests, results, chunks,
-                       ReadClass::Other, [&](const auto& chunk) {
+                       effective_io_depth_, ReadClass::Other, [&](const auto& chunk) {
                            ExecutePutChunkOnDataOwner(
                                requests, chunk, results);
                        });
@@ -593,9 +593,9 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto batch = perf_id_ ? cmx_perf::NextId() : 0;
         const auto context = cmx_perf::caller;
         cmx_perf::Totals totals;
-        const auto chunks = BuildStagingChunks(requests, valid_indices);
+        const auto chunks = BuildStagingChunks(requests, valid_indices, read_objects_);
         DispatchChunks(batch, context, totals, requests, results, chunks,
-                       cmx::read_class, [&](const auto& chunk) {
+                       read_objects_, cmx::read_class, [&](const auto& chunk) {
                            ExecuteGetChunkOnDataOwner(
                                requests, chunk, results, io_failed_indices);
                        });
@@ -677,8 +677,7 @@ class CmxClientSdkDriver final : public CmxDriver {
 
     std::vector<std::vector<ChunkItem>> BuildStagingChunks(
         std::span<const CmxIoRequest> requests,
-        const std::vector<size_t>& valid_indices) const {
-        const size_t max_items = std::max<size_t>(1, effective_io_depth_);
+        const std::vector<size_t>& valid_indices, uint64_t max_items) const {
         std::vector<std::vector<ChunkItem>> chunks;
         std::vector<ChunkItem> current;
         uint64_t offset = 0;
@@ -709,7 +708,7 @@ class CmxClientSdkDriver final : public CmxDriver {
                         cmx_perf::Totals& totals, std::span<const CmxIoRequest> requests,
                         CmxIoResults& results,
                         const std::vector<std::vector<ChunkItem>>& chunks,
-                        ReadClass kind, Fn&& run) {
+                        uint64_t object_budget, ReadClass kind, Fn&& run) {
         const size_t quantum = kind == ReadClass::Prefetch
                                    ? config_.chunks_per_dispatch : 1;
         size_t next = 0;
@@ -724,7 +723,7 @@ class CmxClientSdkDriver final : public CmxDriver {
                     if (c) {
                         c->dispatch = i == first;
                         c->ops = chunks[i].size();
-                        c->depth = effective_io_depth_;
+                        c->depth = object_budget;
                         c->more = i + 1 < chunks.size();
                     }
                     cmx_perf::OwnerScope scope(c);
@@ -803,13 +802,26 @@ class CmxClientSdkDriver final : public CmxDriver {
             return tl::make_unexpected(effective_depth.error());
         }
         effective_io_depth_ = *effective_depth;
-        submit_size_ = std::min(submit_size_, effective_io_depth_);
+        // Legacy chunks count objects. Opt-in windows count public LOAD ops;
+        // the descriptor width was already capped by common.max_descriptors.
+        read_ops_ = effective_io_depth_;
+        read_objects_ = effective_io_depth_;
+        if (config_.max_inflight_batches) {
+            read_ops_ = std::min(config_.max_inflight_batches, effective_io_depth_);
+            // Widen before multiplying two uint32_t limits.
+            read_objects_ = uint64_t{submit_size_} * read_ops_;
+        } else {
+            submit_size_ = std::min(submit_size_, effective_io_depth_);
+        }
         data_owner_.SetPriorityLimit(config_.enable_fg_priority
                                          ? config_.max_consecutive_fg_chunks : 0);
         LOG(INFO) << "CMX enable_fg_priority=" << config_.enable_fg_priority
                   << " max_consecutive_fg_chunks=" << config_.max_consecutive_fg_chunks
                   << " chunks_per_dispatch=" << config_.chunks_per_dispatch
-                  << " submit_batch_size=" << submit_size_;
+                  << " submit_batch_size=" << submit_size_
+                  << " max_inflight_batches=" << config_.max_inflight_batches
+                  << " read_op_limit=" << read_ops_
+                  << " read_object_limit=" << read_objects_;
 
         const std::string resolved_instance_key =
             ExpandRankPlaceholders(config_.instance_key);
@@ -1322,7 +1334,13 @@ class CmxClientSdkDriver final : public CmxDriver {
         }
         PollUntilSettled(inflight, deadline, on_terminal);
         for (const auto group : retry) {
-            for (const auto& item : group) submit(Group(&item, 1));
+            // Each retried object now consumes a full operation slot. Drain
+            // before reusing the budget, never resetting the chunk deadline.
+            for (const auto& item : group) {
+                if (inflight.size() >= read_ops_)
+                    PollUntilSettled(inflight, deadline, on_terminal);
+                submit(Group(&item, 1));
+            }
         }
         if (!retry.empty()) PollUntilSettled(inflight, deadline, on_terminal);
     }
@@ -1402,6 +1420,8 @@ class CmxClientSdkDriver final : public CmxDriver {
     uint64_t staging_handle_ = 0;
     uint32_t effective_io_depth_ = 1;
     uint32_t submit_size_ = 1;
+    uint32_t read_ops_ = 1;
+    uint64_t read_objects_ = 1;
     bool immutable_kv_ = false;
 };
 

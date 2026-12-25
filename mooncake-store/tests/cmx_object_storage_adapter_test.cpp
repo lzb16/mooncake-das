@@ -301,6 +301,7 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
             << "max_consecutive_fg_chunks: 3\n"
             << "chunks_per_dispatch: 2\n"
             << "submit_batch_size: 8\n"
+            << "max_inflight_batches: 4\n"
             << "key_prefix: cmx-l4/\n"
             << "max_value_size: 4194304\n"
             << "staging_buffer_bytes: 8388608\n";
@@ -316,6 +317,7 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
     EXPECT_EQ(loaded->max_consecutive_fg_chunks, 3u);
     EXPECT_EQ(loaded->chunks_per_dispatch, 2u);
     EXPECT_EQ(loaded->submit_batch_size, 8u);
+    EXPECT_EQ(loaded->max_inflight_batches, 4u);
     EXPECT_EQ(loaded->key_prefix, "cmx-l4/");
     EXPECT_EQ(loaded->max_value_size, 4194304ULL);
     EXPECT_EQ(loaded->staging_buffer_bytes, 8388608ULL);
@@ -1420,6 +1422,7 @@ TEST(CmxConfigTest, SchedulingDefaultsAndBounds) {
     EXPECT_FALSE(cfg.enable_fg_priority);
     EXPECT_EQ(cfg.chunks_per_dispatch, 1u);
     EXPECT_EQ(cfg.submit_batch_size, 1u);
+    EXPECT_EQ(cfg.max_inflight_batches, 0u);
     ASSERT_TRUE(cfg.Validate());
     for (auto member : {&CmxConfig::chunks_per_dispatch,
                         &CmxConfig::max_consecutive_fg_chunks,
@@ -1427,6 +1430,50 @@ TEST(CmxConfigTest, SchedulingDefaultsAndBounds) {
         auto invalid = cfg;
         invalid.*member = 0;
         EXPECT_FALSE(invalid.Validate());
+    }
+}
+
+TEST(CmxClientSdkDriverTest, FixedLoadWindowAndBoundedSingleRetries) {
+    for (uint32_t window : {0u, 1u, 2u, 8u}) {
+        SCOPED_TRACE(window);
+        auto state = std::make_shared<MockCmxClientState>();
+        auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+        auto cfg = MakeTestClientV1Config();
+        cfg.io_depth = 2;
+        cfg.staging_buffer_bytes = 6 * 4096;
+        cfg.submit_batch_size = 3;
+        cfg.max_inflight_batches = window;
+        auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+        ASSERT_TRUE(created);
+        auto driver = std::move(*created);
+        ASSERT_TRUE(driver->Init());
+        std::string data = "abcdefg";
+        std::vector<CmxIoRequest> requests;
+        for (size_t i = 0; i < data.size(); ++i) {
+            requests.push_back({"win-" + std::to_string(i), {{&data[i], 1}}, 1});
+        }
+        const auto put_start = state->poll_calls;
+        for (const auto& r : driver->BatchPut(requests)) ASSERT_TRUE(r);
+        EXPECT_EQ(state->poll_calls - put_start, 4u);
+        const auto start = state->poll_calls;
+        const auto loads = state->load_calls;
+        std::fill(data.begin(), data.end(), '?');
+        for (const auto& r : driver->BatchGet(requests)) ASSERT_TRUE(r);
+        EXPECT_EQ(data, "abcdefg");
+        EXPECT_EQ(state->load_calls - loads, window ? 3u : 4u);
+        EXPECT_EQ(state->poll_calls - start, !window ? 4u : window == 1 ? 3u : 2u);
+
+        // Both groups fail. Unbounded retry would issue six single LOADs.
+        state->operation_capacity = window == 1 ? 1 : 2;
+        requests[1].provider_key = "missing-one";
+        requests[4].provider_key = "missing-two";
+        std::fill(data.begin(), data.end(), '?');
+        const auto results = driver->BatchGet(requests);
+        ASSERT_EQ(results.size(), data.size());
+        for (size_t i = 0; i < results.size(); ++i)
+            EXPECT_EQ(static_cast<bool>(results[i]), i != 1 && i != 4);
+        EXPECT_EQ(data, "a?cd?fg");
+        EXPECT_EQ(state->busy_returns, 0u);
     }
 }
 
