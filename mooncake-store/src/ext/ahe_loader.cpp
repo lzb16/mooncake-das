@@ -119,6 +119,12 @@ bool AheProvider::Sync(void* handle) {
     return ext_->sync(ext_->user_data, handle) == MOONCAKE_EXT_STATUS_OK;
 }
 
+bool AheProvider::Warmup(void* handle, const void* alias, uint64_t size) {
+    return ext_ && ext_->warmup && handle && alias && size &&
+           ext_->warmup(ext_->user_data, handle, alias, size) ==
+               MOONCAKE_EXT_STATUS_OK;
+}
+
 void AheProvider::Destroy(void* handle) {
     if (ext_ == nullptr || ext_->destroy == nullptr || handle == nullptr) {
         return;

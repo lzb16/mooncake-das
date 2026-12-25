@@ -1819,6 +1819,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             enable_dfs_prefetch && file_storage_->HasPinnedRestoreArena() &&
                 file_storage_->UnifiedPrefetchLimitBytes() > 0,
             std::memory_order_release);
+        if (file_storage_->UnifiedBufferDeviceAddress()) {
+            const auto *hip = device::GetAcceleratorRegistry().GetDevice(
+                device::AcceleratorVendor::kHip);
+            if (hip && warmup_dfs_h2d(hip->CurrentDeviceId()) != 0) {
+                LOG(WARNING) << "DFS H2D warm-up unavailable or failed";
+            }
+        }
     }
     if (enable_ssd_offload && !use_distributed) {
         // The dangling-replica heal in Client::Put needs an existence check
