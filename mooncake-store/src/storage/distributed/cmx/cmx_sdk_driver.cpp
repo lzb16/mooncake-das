@@ -24,6 +24,7 @@
 
 #include "storage/distributed/cmx/cmx_driver.h"
 #include "storage/distributed/cmx/cmx_io_perf.h"
+#include "storage/distributed/cmx/cmx_read_policy.h"
 
 namespace mooncake {
 namespace {
@@ -68,7 +69,14 @@ Fn ResolveRequiredSymbol(void* handle, const char* name) {
     return reinterpret_cast<Fn>(::dlsym(handle, name));
 }
 
+using cmx::ReadClass;
+
 class DedicatedWorkerThread {
+    struct Task {
+        std::function<void()> run;
+        ReadClass kind = ReadClass::Other;
+        cmx_perf::Chunk* stats = nullptr;
+    };
    public:
     DedicatedWorkerThread() = default;
     ~DedicatedWorkerThread() { Stop(); }
@@ -100,7 +108,7 @@ class DedicatedWorkerThread {
                     return ReturnT{};
                 }
             }
-            queue_.emplace_back([promise, task_fn]() mutable {
+            queue_.push_back(Task{[promise, task_fn]() mutable {
                 try {
                     if constexpr (std::is_void_v<ReturnT>) {
                         (*task_fn)();
@@ -111,7 +119,7 @@ class DedicatedWorkerThread {
                 } catch (...) {
                     promise->set_exception(std::current_exception());
                 }
-            });
+            }});
         }
         cv_.notify_one();
         return future.get();
@@ -119,7 +127,8 @@ class DedicatedWorkerThread {
 
     template <typename Fn, typename Fallback>
     auto DispatchOr(Fn&& fn, Fallback fallback,
-                    cmx_perf::Chunk* stats = nullptr) -> decltype(fn()) {
+                    cmx_perf::Chunk* stats = nullptr,
+                    ReadClass kind = ReadClass::Other) -> decltype(fn()) {
         using ReturnT = decltype(fn());
         auto promise = std::make_shared<std::promise<ReturnT>>();
         auto future = promise->get_future();
@@ -134,16 +143,28 @@ class DedicatedWorkerThread {
                 stats->ahead = queue_.size();
                 stats->queued = cmx_perf::Now();
             }
-            queue_.emplace_back([promise, task_fn]() mutable {
+            queue_.push_back(Task{[promise, task_fn]() mutable {
                 try {
                     promise->set_value((*task_fn)());
                 } catch (...) {
                     promise->set_exception(std::current_exception());
                 }
-            });
+            }, kind, stats});
         }
         cv_.notify_one();
         return future.get();
+    }
+
+    void SetPriorityLimit(uint32_t limit) {
+        std::lock_guard lock(mutex_);
+        policy_ = cmx::ReadPolicy(limit);
+    }
+
+    bool ShouldYield() {
+        std::lock_guard lock(mutex_);
+        return stop_ || std::any_of(queue_.begin(), queue_.end(), [](const Task& t) {
+            return t.kind != ReadClass::Prefetch;
+        });
     }
 
     void Stop() {
@@ -171,8 +192,11 @@ class DedicatedWorkerThread {
                 if (stop_ && queue_.empty()) {
                     return;
                 }
-                task = std::move(queue_.front());
-                queue_.pop_front();
+                auto next = policy_.Select(queue_.begin(), queue_.end());
+                if (next != queue_.begin() && next->kind == ReadClass::Foreground &&
+                    next->stats) next->stats->promoted = true;
+                task = std::move(next->run);
+                queue_.erase(next);
             }
             task();
         }
@@ -180,7 +204,8 @@ class DedicatedWorkerThread {
 
     std::mutex mutex_;
     std::condition_variable cv_;
-    std::deque<std::function<void()>> queue_;
+    std::deque<Task> queue_;
+    cmx::ReadPolicy policy_;
     std::thread thread_;
     bool running_ = false;
     bool stop_ = false;
@@ -304,7 +329,8 @@ void SleepBounded(std::chrono::steady_clock::time_point deadline,
 }
 
 tl::expected<uint32_t, ErrorCode> ResolveDeploymentIoDepthLimit(
-    const std::string& path, uint32_t configured_io_depth) {
+    const std::string& path, uint32_t configured_io_depth,
+    uint32_t& submit_size) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec)) {
         return configured_io_depth;
@@ -331,6 +357,11 @@ tl::expected<uint32_t, ErrorCode> ResolveDeploymentIoDepthLimit(
                            << "'; schema v1 requires 'route_insecure: true' "
                               "(CPU+DRAM lab) or 'route_tls'";
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            if (submit_size > 1 && common["max_descriptors"]) {
+                const auto limit = common["max_descriptors"].as<uint32_t>();
+                if (!limit) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                submit_size = std::min(submit_size, limit);
             }
             for (const char* key :
                  {"queue_depth", "operation_capacity", "max_restore_tasks"}) {
@@ -523,20 +554,11 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto context = cmx_perf::Context{0, 0, "put"};
         cmx_perf::Totals totals;
         const auto chunks = BuildStagingChunks(requests, valid_indices);
-        for (const auto& chunk : chunks) {
-            const bool dispatched = DispatchData(
-                batch, context, totals, requests, results, chunk, &chunk != &chunks.back(),
-                [&]() -> bool {
-                    ExecutePutChunkOnDataOwner(requests, chunk, results);
-                    return true;
-                });
-            if (!dispatched) {
-                for (const auto& item : chunk) {
-                    results[item.req_index] = tl::make_unexpected(
-                        ErrorCode::DFS_SERVICE_UNAVAILABLE);
-                }
-            }
-        }
+        DispatchChunks(batch, context, totals, requests, results, chunks,
+                       ReadClass::Other, [&](const auto& chunk) {
+                           ExecutePutChunkOnDataOwner(
+                               requests, chunk, results);
+                       });
         if (perf_id_) {
             LogBatch(batch, context, started, requests.size(), chunks.size(), totals);
         }
@@ -572,21 +594,11 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto context = cmx_perf::caller;
         cmx_perf::Totals totals;
         const auto chunks = BuildStagingChunks(requests, valid_indices);
-        for (const auto& chunk : chunks) {
-            const bool dispatched = DispatchData(
-                batch, context, totals, requests, results, chunk, &chunk != &chunks.back(),
-                [&]() -> bool {
-                    ExecuteGetChunkOnDataOwner(requests, chunk, results,
-                                               io_failed_indices);
-                    return true;
-                });
-            if (!dispatched) {
-                for (const auto& item : chunk) {
-                    results[item.req_index] = tl::make_unexpected(
-                        ErrorCode::DFS_SERVICE_UNAVAILABLE);
-                }
-            }
-        }
+        DispatchChunks(batch, context, totals, requests, results, chunks,
+                       cmx::read_class, [&](const auto& chunk) {
+                           ExecuteGetChunkOnDataOwner(
+                               requests, chunk, results, io_failed_indices);
+                       });
 
         if (!io_failed_indices.empty() &&
             !quarantined_.load(std::memory_order_acquire)) {
@@ -693,22 +705,61 @@ class CmxClientSdkDriver final : public CmxDriver {
     }
 
     template <typename Fn>
-    bool DispatchData(uint64_t batch, cmx_perf::Context context,
-                      cmx_perf::Totals& totals, std::span<const CmxIoRequest> requests,
-                      const CmxIoResults& results,
-                      const std::vector<ChunkItem>& chunk, bool more, Fn&& fn) {
-        if (!perf_id_) return data_owner_.DispatchOr(std::forward<Fn>(fn), false);
-        cmx_perf::Chunk c;
-        c.ops = chunk.size();
-        c.depth = effective_io_depth_;
-        c.more = more;
-        const bool dispatched = data_owner_.DispatchOr(
-            [&] {
-                cmx_perf::OwnerScope scope(&c);
-                return fn();
-            }, false, &c);
-        if (!dispatched) return false;
-        c.resumed = cmx_perf::Now();
+    void DispatchChunks(uint64_t batch, cmx_perf::Context context,
+                        cmx_perf::Totals& totals, std::span<const CmxIoRequest> requests,
+                        CmxIoResults& results,
+                        const std::vector<std::vector<ChunkItem>>& chunks,
+                        ReadClass kind, Fn&& run) {
+        const size_t quantum = kind == ReadClass::Prefetch
+                                   ? config_.chunks_per_dispatch : 1;
+        size_t next = 0;
+        while (next < chunks.size()) {
+            const size_t first = next;
+            const size_t limit = std::min(quantum, chunks.size() - first);
+            std::vector<cmx_perf::Chunk> stats(perf_id_ ? limit : 0);
+            // DispatchOr waits for completion before the caller reads next/stats.
+            const bool ok = data_owner_.DispatchOr([&] {
+                auto execute = [&](size_t i) {
+                    auto* c = perf_id_ ? &stats[i - first] : nullptr;
+                    if (c) {
+                        c->dispatch = i == first;
+                        c->ops = chunks[i].size();
+                        c->depth = effective_io_depth_;
+                        c->more = i + 1 < chunks.size();
+                    }
+                    cmx_perf::OwnerScope scope(c);
+                    run(chunks[i]);
+                };
+                const bool yielded = cmx::RunRound(next, limit, execute, [&] {
+                    return config_.enable_fg_priority && data_owner_.ShouldYield();
+                });
+                if (yielded && perf_id_) stats[next - first - 1].yielded = true;
+                return true;
+            }, false, perf_id_ ? stats.data() : nullptr, kind);
+            if (!ok) {
+                for (; next < chunks.size(); ++next) {
+                    for (const auto& item : chunks[next]) {
+                        results[item.req_index] = tl::make_unexpected(
+                            ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                    }
+                }
+                return;
+            }
+            if (!perf_id_) continue;
+            const auto resumed = cmx_perf::Now();
+            for (size_t i = first; i < next; ++i) {
+                auto& c = stats[i - first];
+                if (!c.dispatch) c.queued = c.start;
+                c.resumed = i + 1 == next ? resumed : c.end;
+                RecordChunk(batch, context, totals, requests, results, chunks[i], c);
+            }
+        }
+    }
+
+    void RecordChunk(uint64_t batch, cmx_perf::Context context,
+                     cmx_perf::Totals& totals, std::span<const CmxIoRequest> requests,
+                     const CmxIoResults& results, const std::vector<ChunkItem>& chunk,
+                     cmx_perf::Chunk& c) {
         for (const auto& item : chunk) {
             if (!results[item.req_index]) ++c.errors;
             c.bytes += requests[item.req_index].size;
@@ -721,6 +772,7 @@ class CmxClientSdkDriver final : public CmxDriver {
             LOG(INFO) << "CMX_PERF_CHUNK pid=" << getpid() << " driver=" << perf_id_
                       << " batch=" << batch << " type=" << context.type
                       << " trace=" << context.trace << " restore=" << context.restore
+                      << " dispatch_id=" << totals.dispatches
                       << " index=" << totals.chunks << " queued=" << c.queued
                       << " start=" << c.start << " end=" << c.end
                       << " span=" << c.span << " more=" << c.more
@@ -729,7 +781,6 @@ class CmxClientSdkDriver final : public CmxDriver {
                       << " first=" << c.first << " half=" << c.half
                       << " p90=" << c.p90 << " last=" << c.last << t;
         }
-        return true;
     }
 
     void LogBatch(uint64_t batch, cmx_perf::Context context, uint64_t started,
@@ -745,12 +796,20 @@ class CmxClientSdkDriver final : public CmxDriver {
     }
 
     tl::expected<void, ErrorCode> InitializeOnDataOwner() {
+        submit_size_ = config_.submit_batch_size;
         auto effective_depth = ResolveDeploymentIoDepthLimit(
-            config_.deployment_config_path, config_.io_depth);
+            config_.deployment_config_path, config_.io_depth, submit_size_);
         if (!effective_depth) {
             return tl::make_unexpected(effective_depth.error());
         }
         effective_io_depth_ = *effective_depth;
+        submit_size_ = std::min(submit_size_, effective_io_depth_);
+        data_owner_.SetPriorityLimit(config_.enable_fg_priority
+                                         ? config_.max_consecutive_fg_chunks : 0);
+        LOG(INFO) << "CMX enable_fg_priority=" << config_.enable_fg_priority
+                  << " max_consecutive_fg_chunks=" << config_.max_consecutive_fg_chunks
+                  << " chunks_per_dispatch=" << config_.chunks_per_dispatch
+                  << " submit_batch_size=" << submit_size_;
 
         const std::string resolved_instance_key =
             ExpandRankPlaceholders(config_.instance_key);
@@ -905,14 +964,18 @@ class CmxClientSdkDriver final : public CmxDriver {
         }
     }
 
+    // Chunks outlive all polls (including busy retry and cancellation drain).
+    using Group = std::span<const ChunkItem>;
+    using Inflight = std::unordered_map<uint64_t, Group>;
+    using Terminal = std::function<void(Group, int32_t)>;
+
     enum class PollStepOutcome { kAdvanced, kEmpty, kError };
 
     PollStepOutcome PollStep(
-        std::unordered_map<uint64_t, size_t>& inflight,
-        const std::unordered_map<size_t, uint64_t>& index_to_offset,
+        Inflight& inflight,
         std::vector<CmxKvbCompletionC>& completions,
         bool timed_out_phase,
-        const std::function<void(size_t, uint64_t, int32_t)>& on_terminal) {
+        const Terminal& on_terminal) {
         uint32_t count = 0;
         auto* perf = cmx_perf::current;
         const auto poll_begin = perf ? cmx_perf::Now() : 0;
@@ -935,9 +998,9 @@ class CmxClientSdkDriver final : public CmxDriver {
                            << ", count=" << count << ") with " << inflight.size()
                            << " inflight CMX operations; client quarantined";
             }
-            for (const auto& [op_id, req_idx] : inflight) {
+            for (const auto& [op_id, group] : inflight) {
                 (void)op_id;
-                on_terminal(req_idx, index_to_offset.at(req_idx),
+                on_terminal(group,
                             timed_out_phase &&
                                     err_rc != CMX_E_CLIENT_QUARANTINED
                                 ? CMX_E_TIMEOUT
@@ -954,10 +1017,10 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
             auto it = inflight.find(comp.op_id);
             if (it == inflight.end()) continue;
-            const size_t req_idx = it->second;
+            const Group group = it->second;
             inflight.erase(it);
-            if (perf) perf->Completed(cmx_perf::Now());
-            on_terminal(req_idx, index_to_offset.at(req_idx), comp.result);
+            if (perf) perf->Completed(cmx_perf::Now(), group.size());
+            on_terminal(group, comp.result);
             ++consumed_tracked;
         }
         return consumed_tracked > 0 ? PollStepOutcome::kAdvanced
@@ -965,17 +1028,16 @@ class CmxClientSdkDriver final : public CmxDriver {
     }
 
     bool PollUntilSettled(
-        std::unordered_map<uint64_t, size_t>& inflight,
-        const std::unordered_map<size_t, uint64_t>& index_to_offset,
+        Inflight& inflight,
         std::chrono::steady_clock::time_point deadline,
-        const std::function<void(size_t, uint64_t, int32_t)>& on_terminal) {
+        const Terminal& on_terminal) {
         const size_t poll_cap =
             std::max<size_t>(16, std::min<size_t>(inflight.size() * 2, 1024));
         std::vector<CmxKvbCompletionC> completions(poll_cap);
 
         while (!inflight.empty() &&
                std::chrono::steady_clock::now() < deadline) {
-            const auto outcome = PollStep(inflight, index_to_offset,
+            const auto outcome = PollStep(inflight,
                                           completions, false, on_terminal);
             if (outcome == PollStepOutcome::kError) {
                 return false;
@@ -991,8 +1053,8 @@ class CmxClientSdkDriver final : public CmxDriver {
 
         // Cancel all remaining timed-out ops and wait for physical DMA drain.
         const uint64_t client = client_.load(std::memory_order_acquire);
-        for (const auto& [op_id, req_idx] : inflight) {
-            (void)req_idx;
+        for (const auto& [op_id, group] : inflight) {
+            (void)group;
             const int32_t cancel_rc = api_.kvb_cancel(client, op_id);
             if (cancel_rc == CMX_E_CLIENT_QUARANTINED) {
                 quarantined_.store(true, std::memory_order_release);
@@ -1003,7 +1065,7 @@ class CmxClientSdkDriver final : public CmxDriver {
             std::chrono::milliseconds(config_.close_timeout_ms);
         while (!inflight.empty() &&
                std::chrono::steady_clock::now() < drain_deadline) {
-            const auto outcome = PollStep(inflight, index_to_offset,
+            const auto outcome = PollStep(inflight,
                                           completions, true, on_terminal);
             if (outcome == PollStepOutcome::kError) {
                 return !quarantined_.load(std::memory_order_acquire);
@@ -1015,10 +1077,9 @@ class CmxClientSdkDriver final : public CmxDriver {
 
         if (!inflight.empty()) {
             quarantined_.store(true, std::memory_order_release);
-            for (const auto& [op_id, req_idx] : inflight) {
+            for (const auto& [op_id, group] : inflight) {
                 (void)op_id;
-                on_terminal(req_idx, index_to_offset.at(req_idx),
-                            CMX_E_CLIENT_QUARANTINED);
+                on_terminal(group, CMX_E_CLIENT_QUARANTINED);
             }
             inflight.clear();
             LOG(ERROR) << "Timed out waiting for cancelled CMX operations to "
@@ -1031,11 +1092,10 @@ class CmxClientSdkDriver final : public CmxDriver {
     template <typename SubmitFn>
     int32_t SubmitWithBusyRetry(
         SubmitFn&& submit_fn,
-        std::unordered_map<uint64_t, size_t>& inflight,
-        const std::unordered_map<size_t, uint64_t>& index_to_offset,
+        Inflight& inflight,
         std::chrono::steady_clock::time_point deadline,
-        const std::function<void(size_t, uint64_t, int32_t)>& on_terminal,
-        uint64_t* out_op_id) {
+        const Terminal& on_terminal,
+        uint64_t* out_op_id, size_t descriptors = 1) {
         const size_t poll_cap =
             std::max<size_t>(16, std::min<size_t>(effective_io_depth_ * 2, 1024));
         std::vector<CmxKvbCompletionC> completions(poll_cap);
@@ -1055,7 +1115,8 @@ class CmxClientSdkDriver final : public CmxDriver {
                 perf->last_submit = cmx_perf::Now();
                 perf->submit += perf->last_submit - begin;
                 if (rc == CMX_E_BUSY) ++perf->busy;
-                if (rc == CMX_OK && *out_op_id) perf->Submitted(perf->last_submit);
+                if (rc == CMX_OK && *out_op_id)
+                    perf->Submitted(perf->last_submit, descriptors);
             }
             if (rc != CMX_E_BUSY) {
                 return rc;
@@ -1063,7 +1124,7 @@ class CmxClientSdkDriver final : public CmxDriver {
 
             while (!quarantined_.load(std::memory_order_acquire) &&
                    std::chrono::steady_clock::now() < deadline) {
-                const auto outcome = PollStep(inflight, index_to_offset,
+                const auto outcome = PollStep(inflight,
                                               completions, false, on_terminal);
                 if (outcome == PollStepOutcome::kError) {
                     return quarantined_.load(std::memory_order_acquire)
@@ -1097,13 +1158,13 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
             return;
         }
-        std::unordered_map<uint64_t, size_t> inflight;
-        std::unordered_map<size_t, uint64_t> index_to_offset;
+        Inflight inflight;
         auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(
                                   config_.operation_timeout_ms);
-        auto on_terminal = [&](size_t req_idx, uint64_t, int32_t comp_rc) {
+        const Terminal on_terminal = [&](Group group, int32_t comp_rc) {
+            const auto req_idx = group.front().req_index;
             if (comp_rc == CMX_OK) {
                 results[req_idx] = {};
             } else {
@@ -1147,7 +1208,7 @@ class CmxClientSdkDriver final : public CmxDriver {
                 [&](uint32_t rem_ms, uint64_t* out_op) {
                     return api_.kvb_save_v1(client, &desc, 1, rem_ms, out_op);
                 },
-                inflight, index_to_offset, deadline, on_terminal, &op_id);
+                inflight, deadline, on_terminal, &op_id);
             if (rc != CMX_OK || op_id == 0) {
                 if (rc == CMX_E_CLIENT_QUARANTINED) {
                     quarantined_.store(true, std::memory_order_release);
@@ -1157,12 +1218,10 @@ class CmxClientSdkDriver final : public CmxDriver {
                                  : MapCmxResult(rc, true, false));
                 continue;
             }
-            inflight.emplace(op_id, item.req_index);
-            index_to_offset.emplace(item.req_index, item.staging_offset);
+            inflight.emplace(op_id, Group(&item, 1));
         }
 
-        PollUntilSettled(
-            inflight, index_to_offset, deadline, on_terminal);
+        PollUntilSettled(inflight, deadline, on_terminal);
     }
 
     void ExecuteGetChunkOnDataOwner(std::span<const CmxIoRequest> requests,
@@ -1177,13 +1236,12 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
             return;
         }
-        std::unordered_map<uint64_t, size_t> inflight;
-        std::unordered_map<size_t, uint64_t> index_to_offset;
+        Inflight inflight;
         auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(
                                   config_.operation_timeout_ms);
-        auto on_terminal = [&](size_t req_idx, uint64_t off, int32_t comp_rc) {
+        auto finish = [&](size_t req_idx, uint64_t off, int32_t comp_rc) {
             if (comp_rc != CMX_OK) {
                 if (comp_rc == CMX_E_IO) io_failed_indices.push_back(req_idx);
                 results[req_idx] =
@@ -1207,52 +1265,66 @@ class CmxClientSdkDriver final : public CmxDriver {
             results[req_idx] = {};
         };
 
-        for (size_t ci = 0; ci < chunk.size(); ++ci) {
+        // A failed aggregate has no per-object status. Never consume its
+        // bytes. Retry only recoverable read errors after draining the round,
+        // using the original deadline and disjoint staging slots.
+        std::vector<Group> retry;
+        const Terminal on_terminal = [&](Group group, int32_t rc) {
+            if (group.size() > 1 && rc == CMX_E_IO && !quarantined_.load() &&
+                std::chrono::steady_clock::now() < deadline) {
+                retry.push_back(group);
+                if (auto* c = cmx_perf::current) ++c->fallbacks;
+                return;
+            }
+            for (const auto& item : group)
+                finish(item.req_index, item.staging_offset, rc);
+        };
+
+        CmxKvbIoDescC single{};
+        std::vector<CmxKvbIoDescC> multiple;
+        const size_t width = std::min<size_t>(submit_size_, chunk.size());
+        if (width > 1) multiple.resize(width);
+        auto submit = [&](Group group) {
             if (quarantined_.load(std::memory_order_acquire)) {
-                for (size_t rem = ci; rem < chunk.size(); ++rem) {
-                    results[chunk[rem].req_index] = tl::make_unexpected(
+                for (const auto& item : group)
+                    results[item.req_index] = tl::make_unexpected(
                         ErrorCode::DFS_SERVICE_UNAVAILABLE);
-                }
-                break;
+                return;
             }
-            const auto& item = chunk[ci];
-            const auto& req = requests[item.req_index];
-            if (std::chrono::steady_clock::now() >= deadline) {
-                results[item.req_index] =
-                    tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                continue;
+            auto* descs = group.size() == 1 ? &single : multiple.data();
+            for (size_t i = 0; i < group.size(); ++i) {
+                const auto& item = group[i];
+                const auto& req = requests[item.req_index];
+                auto& desc = descs[i];
+                desc.kvb = MakeCmxKvbId(req.provider_key);
+                desc.memory = staging_handle_;
+                desc.memory_offset = item.staging_offset;
+                desc.object_offset = 0;
+                desc.length = req.size;
+                desc.kvb_length = req.size;
             }
-            CmxKvbIoDescC desc{};
-            desc.kvb = MakeCmxKvbId(req.provider_key);
-            desc.memory = staging_handle_;
-            desc.memory_offset = item.staging_offset;
-            desc.object_offset = 0;
-            desc.length = req.size;
-            desc.kvb_length = req.size;
-
             uint64_t op_id = 0;
-            int32_t rc = SubmitWithBusyRetry(
+            const auto count = static_cast<uint32_t>(group.size());
+            const int32_t rc = SubmitWithBusyRetry(
                 [&](uint32_t rem_ms, uint64_t* out_op) {
-                    return api_.kvb_load_v1(client, &desc, 1, rem_ms, out_op);
-                },
-                inflight, index_to_offset, deadline, on_terminal, &op_id);
-            if (rc != CMX_OK || op_id == 0) {
-                if (rc == CMX_E_CLIENT_QUARANTINED) {
-                    quarantined_.store(true, std::memory_order_release);
-                } else if (rc == CMX_E_IO) {
-                    io_failed_indices.push_back(item.req_index);
-                }
-                results[item.req_index] = tl::make_unexpected(
-                    rc == CMX_OK ? ErrorCode::INTERNAL_ERROR
-                                 : MapCmxResult(rc, false, true));
-                continue;
+                    return api_.kvb_load_v1(client, descs, count, rem_ms, out_op);
+                }, inflight, deadline, on_terminal, &op_id, count);
+            if (rc == CMX_OK && op_id) {
+                inflight.emplace(op_id, group);
+                return;
             }
-            inflight.emplace(op_id, item.req_index);
-            index_to_offset.emplace(item.req_index, item.staging_offset);
+            if (rc == CMX_E_CLIENT_QUARANTINED || rc == CMX_OK)
+                quarantined_.store(true, std::memory_order_release);
+            on_terminal(group, rc == CMX_OK ? CMX_E_INTERNAL : rc);
+        };
+        for (size_t i = 0; i < chunk.size(); i += width) {
+            submit(Group(chunk).subspan(i, std::min(width, chunk.size() - i)));
         }
-
-        PollUntilSettled(
-            inflight, index_to_offset, deadline, on_terminal);
+        PollUntilSettled(inflight, deadline, on_terminal);
+        for (const auto group : retry) {
+            for (const auto& item : group) submit(Group(&item, 1));
+        }
+        if (!retry.empty()) PollUntilSettled(inflight, deadline, on_terminal);
     }
 
     void DisambiguateGetFailures(std::span<const CmxIoRequest> requests,
@@ -1329,6 +1401,7 @@ class CmxClientSdkDriver final : public CmxDriver {
     void* staging_ptr_ = nullptr;
     uint64_t staging_handle_ = 0;
     uint32_t effective_io_depth_ = 1;
+    uint32_t submit_size_ = 1;
     bool immutable_kv_ = false;
 };
 

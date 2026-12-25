@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 #include "storage/distributed/cmx/cmx_io_perf.h"
+#include "storage/distributed/cmx/cmx_read_policy.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <numa.h>
@@ -1671,6 +1672,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
         };
         auto disk_results = [&] {
+            cmx::ReadClassScope scheduling(prefetch_only);
             if (!cmx_perf::Level()) return read_batch();
             cmx_perf::ReadScope scope(trace_id, chunk_index, prefetch_only);
             return read_batch();

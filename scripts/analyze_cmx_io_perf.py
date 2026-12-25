@@ -28,14 +28,26 @@ def summarize(rows):
     duration = sum(r['exec_ns'] for r in rows)
     area = sum(r['area_ns'] for r in rows)
     capacity = sum(r['depth'] * r['exec_ns'] for r in rows)
+    objects = sum(r['ops'] for r in rows)
+    attempts = sum(r['attempts'] for r in rows)
+    submit = sum(r['submit_ns'] for r in rows)
+    object_area = sum(r['object_area_ns'] for r in rows)
     return {
+        'dispatches': sum(r['dispatches'] for r in rows),
+        'attempts': attempts,
+        'submit_us_per_call': submit / attempts / 1000 if attempts else None,
+        'submit_us_per_object': submit / objects / 1000 if objects else None,
+        'avg_inflight_objects': object_area / duration if duration else None,
+        'object_peak': max(r['object_peak'] for r in rows),
+        **{k: sum(r[k] for r in rows) for k in
+           ('accepted', 'completed', 'descriptors', 'harvested', 'fallbacks', 'promoted', 'yielded')},
         'count': len(rows),
         'ms': {t: percentiles(r[t+'_ns']/1e6 for r in rows) for t in TIMES},
         'avg_inflight': area / duration if duration else None,
         'utilization': area / capacity if capacity else None,
         'peak': max(r['peak'] for r in rows),
         'busy': sum(r['busy'] for r in rows),
-        'ops': sum(r['ops'] for r in rows),
+        'ops': objects,
         'chunks': sum(r['chunks'] for r in rows),
     }
 
@@ -89,6 +101,14 @@ def analyze(lines):
         required = COMMON + (BATCH + [t+'_ns' for t in TIMES] if batch else CHUNK)
         try:
             r = {k: int(fields[k]) if k != 'type' else fields[k] for k in required}
+            if batch:
+                # Older one-object logs omit separate operation/object counters.
+                for name, default in [('dispatches', 'chunks'), ('descriptors', 'accepted'),
+                                      ('harvested', 'completed'), ('object_peak', 'peak'),
+                                      ('object_area_ns', 'area_ns')]:
+                    r[name] = int(fields.get(name, r[default]))
+                for name in ('attempts', 'fallbacks', 'promoted', 'yielded'):
+                    r[name] = int(fields.get(name, 0))
         except (KeyError, ValueError):
             bad += 1
             continue
@@ -103,7 +123,9 @@ def analyze(lines):
             continue
         expected[key] = r['chunks']
         callers[owner].add((r['owner'], r['caller'], r['type']))
-        if (r['errors'] or r['completed'] != r['ops'] or r['accepted'] != r['ops']
+        if (r['errors'] or r['completed'] != r['accepted']
+                or r['harvested'] != r['descriptors'] or r['harvested'] < r['ops']
+                or (not r['fallbacks'] and r['harvested'] != r['ops'])
                 or r['planned'] != r['chunks'] or r['requests'] != r['ops']):
             failed += 1
             continue

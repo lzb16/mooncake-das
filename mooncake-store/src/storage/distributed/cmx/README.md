@@ -75,6 +75,10 @@ and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
   instance_key: app-0
   worker_id: worker-0
   io_depth: 16
+  enable_fg_priority: false
+  max_consecutive_fg_chunks: 4
+  chunks_per_dispatch: 1
+  submit_batch_size: 1
   staging_buffer_bytes: 67108864
   operation_timeout_ms: 30000
   close_timeout_ms: 5000
@@ -106,3 +110,30 @@ and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
 - Shutdown retries `cmx_mem_unregister` and `cmx_client_close` on `CMX_E_BUSY`
   while polling completions within `close_timeout_ms`, frees DRAM only after both
   succeed, and retains handles/allocations on failure or quarantine.
+
+## Read scheduling and grouped LOAD
+
+The four optional YAML settings above also accept `MOONCAKE_CMX_` plus
+an uppercase setting name in the environment. YAML takes precedence.
+All counts must be positive. Defaults retain FIFO, one chunk per dispatch
+and one descriptor per SDK call. SAVE always submits one object at a time.
+
+- `enable_fg_priority` lets L4 foreground reads pass prefetch reads, never
+  crossing writes or control tasks. `max_consecutive_fg_chunks` bounds the
+  foreground streak when prefetch is waiting in the same run of reads.
+- `chunks_per_dispatch` limits consecutive **prefetch** chunks. Priority
+  scheduling checks for waiting foreground work after each drained chunk.
+- `submit_batch_size` groups LOAD descriptors within a chunk, capped by
+  effective depth and deployment `common.max_descriptors` when present.
+  Use values above one only with an SDK supporting distinct KVB IDs and a
+  successful terminal guaranteeing valid data for every descriptor. Failed
+  groups with `CMX_E_IO` are reread individually after drain if the original
+  deadline and client state allow. Other failures are reported to the group.
+
+Validate the deployed SDK first with distinct payloads and a missing member.
+Compare FIFO vs priority, then prefetch quanta 1/2/4 and LOAD widths 1/8/64
+separately. Check restored bytes, errors, TTFT, completion rate and total
+read latency, not just API time. In performance logs `ops` counts logical
+objects, `accepted`/`completed` count SDK operations, `descriptors`/`harvested`
+include accepted retries. `dispatch_id` is local to a batch. Only the first
+chunk of a round records queue wait and only the last records resume time.

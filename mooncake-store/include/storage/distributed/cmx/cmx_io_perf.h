@@ -67,7 +67,7 @@ struct ReadScope {
     ~ReadScope() { caller = saved; }
 };
 
-// One record per data-owner task. The caller reads it only after future.get().
+// One record per chunk. The caller reads it only after future.get().
 struct Chunk {
     uint64_t queued = 0, start = 0, end = 0, resumed = 0, cpu = 0;
     uint64_t ahead = 0, ops = 0, bytes = 0, span = 0;
@@ -78,26 +78,35 @@ struct Chunk {
     uint64_t previous = 0, active = 0, peak = 0, area = 0, low = 0;
     uint64_t depth = 0;
     bool more = false;
+    bool dispatch = true, promoted = false, yielded = false;
+    uint64_t descriptors = 0, fallbacks = 0, harvested = 0;
+    uint64_t object_active = 0, object_peak = 0, object_area = 0;
 
     void Advance(uint64_t now) {
         const auto dt = now - previous;
         area += dt * active;
-        if ((more || accepted < ops) && active * 2 < depth) low += dt;
+        object_area += dt * object_active;
+        if ((more || descriptors < ops) && object_active * 2 < depth) low += dt;
         previous = now;
     }
-    void Submitted(uint64_t now) {
+    void Submitted(uint64_t now, size_t count = 1) {
         Advance(now);
+        descriptors += count;
+        object_active += count;
+        object_peak = std::max(object_peak, object_active);
         ++accepted;
         ++active;
         peak = std::max(peak, active);
     }
-    void Completed(uint64_t now) {
+    void Completed(uint64_t now, size_t count = 1) {
         Advance(now);
         if (active) --active;
         ++completed;
+        harvested += count;
+        object_active -= std::min<uint64_t>(object_active, count);
         if (!first) first = now;
-        if (!half && completed * 2 >= ops) half = now;
-        if (!p90 && completed * 10 >= ops * 9) p90 = now;
+        if (!half && harvested * 2 >= ops) half = now;
+        if (!p90 && harvested * 10 >= ops * 9) p90 = now;
         last = now;
     }
 };
@@ -124,6 +133,8 @@ struct OwnerScope {
 };
 
 struct Totals {
+    uint64_t dispatches = 0, promoted = 0, yielded = 0, fallbacks = 0;
+    uint64_t descriptors = 0, harvested = 0, object_peak = 0, object_area = 0;
     uint64_t chunks = 0, wait = 0, execute = 0, resume = 0, cpu = 0, ahead = 0;
     uint64_t ops = 0, bytes = 0, attempts = 0, busy = 0, busy_wait = 0, submit = 0;
     uint64_t polls = 0, empty = 0, poll_time = 0, sleeps = 0, slept = 0;
@@ -131,6 +142,14 @@ struct Totals {
     uint64_t accepted = 0, completed = 0, errors = 0, tail = 0;
     void Add(const Chunk& c) {
         ++chunks;
+        dispatches += c.dispatch;
+        promoted += c.promoted;
+        yielded += c.yielded;
+        fallbacks += c.fallbacks;
+        descriptors += c.descriptors;
+        harvested += c.harvested;
+        object_peak = std::max(object_peak, c.object_peak);
+        object_area += c.object_area;
         wait += c.start - c.queued;
         execute += c.end - c.start;
         resume += c.resumed - c.end;
@@ -156,7 +175,7 @@ struct Totals {
         accepted += c.accepted;
         completed += c.completed;
         errors += c.errors;
-        if (c.p90 && c.completed == c.ops) tail += c.last - c.p90;
+        if (c.p90 && c.harvested == c.ops) tail += c.last - c.p90;
     }
 };
 
@@ -173,6 +192,10 @@ inline std::ostream& operator<<(std::ostream& os, const Totals& t) {
               << " peak=" << t.peak << " area_ns=" << t.area
               << " low_ns=" << t.low << " tail_ns=" << t.tail
               << " accepted=" << t.accepted << " completed=" << t.completed
+              << " dispatches=" << t.dispatches << " promoted=" << t.promoted
+              << " yielded=" << t.yielded << " fallbacks=" << t.fallbacks
+              << " descriptors=" << t.descriptors << " harvested=" << t.harvested
+              << " object_peak=" << t.object_peak << " object_area_ns=" << t.object_area
               << " errors=" << t.errors;
 }
 

@@ -1,4 +1,5 @@
 #include "storage/distributed/cmx/cmx_io_perf.h"
+#include "storage/distributed/cmx/cmx_read_policy.h"
 #include "storage/distributed/cmx/cmx_object_storage_adapter.h"
 #include "storage/distributed/cmx/cmx_client_c_api.h"
 #include "storage/distributed/cmx/cmx_config.h"
@@ -209,6 +210,49 @@ TEST(CmxIoPerfTest, AccumulatesTimeWeightedDepthAndQueueDelay) {
     EXPECT_EQ(t.completed, 2u);
 }
 
+TEST(CmxReadPolicyTest, YieldResumesAtNextChunk) {
+    size_t next = 0;
+    std::vector<size_t> executed;
+    auto run = [&](size_t index) { executed.push_back(index); };
+    EXPECT_TRUE(cmx::RunRound(next, 4, run, [&] { return next == 2; }));
+    EXPECT_EQ(next, 2u);
+    EXPECT_FALSE(cmx::RunRound(next, 3, run, [] { return false; }));
+    EXPECT_EQ(executed, (std::vector<size_t>{0, 1, 2, 3, 4}));
+}
+
+TEST(CmxReadPolicyTest, LimitsPriorityAndRespectsBarriers) {
+    using cmx::ReadClass;
+    struct Task { ReadClass kind; };
+    std::vector<Task> tasks{{ReadClass::Prefetch}, {ReadClass::Foreground},
+                            {ReadClass::Foreground}, {ReadClass::Foreground}};
+    cmx::ReadPolicy fifo;
+    EXPECT_EQ(fifo.Select(tasks.begin(), tasks.end()), tasks.begin());
+    cmx::ReadPolicy policy(2);
+    for (int i = 0; i < 2; ++i) {
+        auto next = policy.Select(tasks.begin(), tasks.end());
+        ASSERT_EQ(next, tasks.begin() + 1);
+        tasks.erase(next);
+    }
+    EXPECT_EQ(policy.Select(tasks.begin(), tasks.end()), tasks.begin());
+    tasks.insert(tasks.begin() + 1, Task{ReadClass::Other});
+    EXPECT_EQ(policy.Select(tasks.begin(), tasks.end()), tasks.begin());
+}
+
+TEST(CmxIoPerfTest, GroupedOperationsCountObjectsSeparately) {
+    cmx_perf::Chunk c;
+    c.ops = c.depth = 4;
+    c.Submitted(10, 2);
+    c.Submitted(20, 2);
+    c.Completed(30, 2);
+    c.Completed(40, 2);
+    EXPECT_EQ(c.completed, 2u);
+    EXPECT_EQ(c.harvested, 4u);
+    EXPECT_EQ(c.object_peak, 4u);
+    EXPECT_EQ(c.object_area, 2 * c.area);
+    EXPECT_EQ(c.half, 30u);
+    EXPECT_EQ(c.p90, 40u);
+}
+
 TEST(CmxIoPerfTest, RestoresCallerAndOwnerContext) {
     const auto before = cmx_perf::caller;
     {
@@ -253,6 +297,10 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
         out << "deployment_config_path: /etc/cmx/sdk.json\n"
             << "bucket_name: yaml-bucket\n"
             << "io_depth: 32\n"
+            << "enable_fg_priority: true\n"
+            << "max_consecutive_fg_chunks: 3\n"
+            << "chunks_per_dispatch: 2\n"
+            << "submit_batch_size: 8\n"
             << "key_prefix: cmx-l4/\n"
             << "max_value_size: 4194304\n"
             << "staging_buffer_bytes: 8388608\n";
@@ -264,6 +312,10 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
     EXPECT_EQ(loaded->bucket_name, "yaml-bucket");
     EXPECT_EQ(loaded->instance_key, "node0-gpu0");
     EXPECT_EQ(loaded->io_depth, 32u);
+    EXPECT_TRUE(loaded->enable_fg_priority);
+    EXPECT_EQ(loaded->max_consecutive_fg_chunks, 3u);
+    EXPECT_EQ(loaded->chunks_per_dispatch, 2u);
+    EXPECT_EQ(loaded->submit_batch_size, 8u);
     EXPECT_EQ(loaded->key_prefix, "cmx-l4/");
     EXPECT_EQ(loaded->max_value_size, 4194304ULL);
     EXPECT_EQ(loaded->staging_buffer_bytes, 8388608ULL);
@@ -1114,7 +1166,7 @@ std::pair<CmxClientApi, CmxMemoryOps> MakeMockCmxApiAndMemory(
         std::lock_guard lock(state->mutex);
         if (!state->CheckDataOwnerLocked()) return CMX_E_INTERNAL;
         if (timeout_ms == 0) state->saw_zero_timeout = true;
-        if (client != state->client_handle || !descs || nr != 1 ||
+        if (client != state->client_handle || !descs || !nr ||
             timeout_ms == 0 || !out_op) {
             return CMX_E_INVALID_ARGUMENT;
         }
@@ -1134,6 +1186,26 @@ std::pair<CmxClientApi, CmxMemoryOps> MakeMockCmxApiAndMemory(
             return CMX_E_INVALID_ARGUMENT;
         }
         ++state->load_calls;
+        if (nr > 1) {
+            const auto op = state->next_op_id++;
+            *out_op = op;
+            int32_t result = CMX_OK;
+            for (uint32_t i = 0; i < nr; ++i) {
+                const auto& d = descs[i];
+                auto obj = state->objects.find(MockCmxClientState::KvbKeyString(d.kvb));
+                if (d.memory != descs[0].memory ||
+                    d.memory_offset + d.length > reg->second.length ||
+                    obj == state->objects.end() || obj->second.size() != d.length) {
+                    result = CMX_E_IO;
+                    break;
+                }
+                std::memcpy(reinterpret_cast<void*>(reg->second.address + d.memory_offset),
+                            obj->second.data(), d.length);
+            }
+            // Deliberately deliver groups in reverse order.
+            state->completions.insert(state->completions.begin(), {op, result, 0});
+            return CMX_OK;
+        }
         auto it =
             state->objects.find(MockCmxClientState::KvbKeyString(descs[0].kvb));
         if (state->sync_io_error_on_load &&
@@ -1341,6 +1413,56 @@ TEST(CmxClientSdkDriverTest, ImmutableMissingObjectIsReconciled) {
     ASSERT_EQ(result.size(), 1u);
     ASSERT_FALSE(result[0]);
     EXPECT_EQ(result[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+}
+
+TEST(CmxConfigTest, SchedulingDefaultsAndBounds) {
+    auto cfg = MakeTestClientV1Config();
+    EXPECT_FALSE(cfg.enable_fg_priority);
+    EXPECT_EQ(cfg.chunks_per_dispatch, 1u);
+    EXPECT_EQ(cfg.submit_batch_size, 1u);
+    ASSERT_TRUE(cfg.Validate());
+    for (auto member : {&CmxConfig::chunks_per_dispatch,
+                        &CmxConfig::max_consecutive_fg_chunks,
+                        &CmxConfig::submit_batch_size}) {
+        auto invalid = cfg;
+        invalid.*member = 0;
+        EXPECT_FALSE(invalid.Validate());
+    }
+}
+
+TEST(CmxClientSdkDriverTest, GroupedReadTailAndMissingMember) {
+    auto state = std::make_shared<MockCmxClientState>();
+    auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+    auto cfg = MakeTestClientV1Config();
+    cfg.io_depth = 4;
+    cfg.staging_buffer_bytes = 4 * 4096;
+    cfg.submit_batch_size = 2;
+    cfg.chunks_per_dispatch = 2;
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    std::string data = "abcde";
+    std::vector<CmxIoRequest> requests;
+    for (size_t i = 0; i < data.size(); ++i) {
+        requests.push_back({"group-" + std::to_string(i), {{&data[i], 1}}, 1});
+    }
+    for (const auto& r : driver->BatchPut(requests)) ASSERT_TRUE(r);
+    cmx::ReadClassScope scope(true);
+    std::fill(data.begin(), data.end(), '?');
+    const auto before = state->load_calls;
+    for (const auto& r : driver->BatchGet(requests)) ASSERT_TRUE(r);
+    EXPECT_EQ(state->load_calls - before, 3u);
+    EXPECT_EQ(data, "abcde");
+    requests[1].provider_key = "missing";
+    std::fill(data.begin(), data.end(), '?');
+    state->operation_capacity = 1;
+    auto results = driver->BatchGet(requests);
+    ASSERT_EQ(results.size(), 5u);
+    EXPECT_FALSE(results[1]);
+    for (size_t i : {0, 2, 3, 4}) EXPECT_TRUE(results[i]);
+    EXPECT_EQ(data, "a?cde");
+    EXPECT_GT(state->busy_returns, 0u);
 }
 
 TEST(CmxClientSdkDriverTest, MixedLengthDramReadsAlignSlotsAndAccountForPadding) {

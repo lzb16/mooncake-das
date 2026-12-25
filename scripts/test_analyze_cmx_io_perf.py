@@ -23,6 +23,19 @@ class PerfTest(unittest.TestCase):
         self.assertEqual(result['failed_or_incomplete_batches'], 1)
         self.assertIsNone(result['detail_mismatches'])
 
+    def test_grouped_and_retried_operations(self):
+        row = record(ops=64, requests=64, accepted=4, completed=4, attempts=4,
+                     descriptors=64, harvested=64, submit_ns=64000, object_area_ns=3200)
+        group = perf.analyze([row])['groups']['fg:small']
+        self.assertEqual(group['submit_us_per_call'], 16)
+        self.assertEqual(group['submit_us_per_object'], 1)
+        self.assertEqual(group['avg_inflight_objects'], 32)
+        retry = record(ops=2, requests=2, accepted=3, completed=3,
+                       descriptors=4, harvested=4, fallbacks=1)
+        self.assertEqual(perf.analyze([retry])['failed_or_incomplete_batches'], 0)
+        self.assertEqual(perf.analyze([row.replace('harvested=64', 'harvested=63')])
+                         ['failed_or_incomplete_batches'], 1)
+
     def test_wait_attribution(self):
         rows = [record('CHUNK', queued=5, start=20, end=30),
                 record('CHUNK', type='pf', batch=2, start=1, end=15),

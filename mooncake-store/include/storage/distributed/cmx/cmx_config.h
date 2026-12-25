@@ -19,6 +19,10 @@ inline constexpr size_t kCmxMinEncodedKeyBytes = 6;
 
 struct CmxConfig {
     uint32_t io_depth = 16;
+    bool enable_fg_priority = false;
+    uint32_t max_consecutive_fg_chunks = 4;
+    uint32_t chunks_per_dispatch = 1;
+    uint32_t submit_batch_size = 1;
 
     std::string key_prefix;
     uint64_t max_value_size = kCmxDefaultMaxValueSize;

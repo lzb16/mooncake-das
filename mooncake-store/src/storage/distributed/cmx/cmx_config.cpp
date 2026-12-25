@@ -37,8 +37,12 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
 
     // Reject removed interface options instead of silently accepting old
     // profiles.
-    constexpr std::array<std::string_view, 13> keys{
+    constexpr std::array<std::string_view, 17> keys{
         "io_depth",
+        "enable_fg_priority",
+        "max_consecutive_fg_chunks",
+        "chunks_per_dispatch",
+        "submit_batch_size",
         "key_prefix",
         "max_value_size",
         "max_key_size",
@@ -61,6 +65,10 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
     }
 
     OverlayValue(root, "io_depth", config.io_depth);
+    OverlayValue(root, "enable_fg_priority", config.enable_fg_priority);
+    OverlayValue(root, "max_consecutive_fg_chunks", config.max_consecutive_fg_chunks);
+    OverlayValue(root, "chunks_per_dispatch", config.chunks_per_dispatch);
+    OverlayValue(root, "submit_batch_size", config.submit_batch_size);
 
     OverlayString(root, "key_prefix", config.key_prefix);
     OverlayValue(root, "max_value_size", config.max_value_size);
@@ -92,7 +100,8 @@ bool CmxConfig::Validate() const {
         key_prefix.size() > max_key_size - kCmxMinEncodedKeyBytes) {
         return false;
     }
-    if (io_depth == 0) return false;
+    if (!io_depth || !max_consecutive_fg_chunks || !chunks_per_dispatch ||
+        !submit_batch_size) return false;
     const uint64_t timeout_limit =
         static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1000000);
     if (operation_timeout_ms == 0 || operation_timeout_ms > timeout_limit) {
@@ -118,6 +127,14 @@ tl::expected<CmxConfig, ErrorCode> LoadCmxConfig(
     CmxConfig config;
     using Variables = CmxEnvironmentVariables;
 
+    config.submit_batch_size = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_SUBMIT_BATCH_SIZE, config.submit_batch_size);
+    config.chunks_per_dispatch = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_CHUNKS_PER_DISPATCH, config.chunks_per_dispatch);
+    config.max_consecutive_fg_chunks = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_MAX_CONSECUTIVE_FG_CHUNKS, config.max_consecutive_fg_chunks);
+    config.enable_fg_priority = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_ENABLE_FG_PRIORITY, config.enable_fg_priority);
     config.io_depth =
         Environ::ReadOr(Variables::MOONCAKE_CMX_IO_DEPTH, config.io_depth);
 
