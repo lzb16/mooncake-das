@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "storage/distributed/cmx/cmx_read_policy.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_root_identity.h"
 
@@ -4118,7 +4119,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
     std::vector<ErrorCode> results(keys.size(), ErrorCode::OK);
     std::vector<DfsWriteRequest> requests;
     std::vector<size_t> request_indices;
-    std::vector<std::unique_ptr<BufferHandle>> staging_buffers;
+    std::vector<std::shared_ptr<BufferHandle>> staging_buffers;
     requests.reserve(keys.size());
     request_indices.reserve(keys.size());
 
@@ -4139,7 +4140,11 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
     const auto flush_requests = [&]() {
         if (requests.empty()) return;
         const auto write_started = std::chrono::steady_clock::now();
-        auto write_results = backend->BatchWrite(requests);
+        auto write_results = [&] {
+            // Host-only caller slices have no lease and must stay staged.
+            cmx::WriteScope scope(unified_buffer_allocator_, staging_buffers);
+            return backend->BatchWrite(requests);
+        }();
         const double write_duration_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                           write_started)
@@ -4319,7 +4324,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
                 DfsWriteRequest{keys[i], descriptors[i], std::move(host_slices)});
             request_indices.push_back(i);
             staging_buffers.push_back(
-                std::make_unique<BufferHandle>(std::move(*staging_buffer)));
+                std::make_shared<BufferHandle>(std::move(*staging_buffer)));
             break;
         }
     }
@@ -7806,12 +7811,16 @@ void Client::SubmitDfsWriteChunk(
                                 deadline - std::chrono::steady_clock::now()));
         if (deadline_expired) staging_allocation_timed_out = true;
         const auto alloc_started = std::chrono::steady_clock::now();
-        context->staging_buffer =
+        auto allocation =
             context->unified_buffer_allocator->allocate_aligned_wait(
                 payload_size, dfs_write_alignment_, DfsBufferUsageKind::kWrite,
                 staging_wait, &staging_allocation_timed_out,
                 &staging_request_exceeds_limit);
         context->buffer_wait_us = elapsed_us_since(alloc_started);
+        if (allocation) {
+            context->staging_buffer =
+                std::make_shared<BufferHandle>(std::move(*allocation));
+        }
         if (!context->staging_buffer) {
             static DfsLogLimiter allocation_timing_limiter;
             const bool trace = dfs_read_trace_enabled();

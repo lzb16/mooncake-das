@@ -297,6 +297,7 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
         out << "deployment_config_path: /etc/cmx/sdk.json\n"
             << "bucket_name: yaml-bucket\n"
             << "io_depth: 32\n"
+            << "enable_direct_dram_io: true\n"
             << "enable_fg_priority: true\n"
             << "max_consecutive_fg_chunks: 3\n"
             << "chunks_per_dispatch: 2\n"
@@ -313,6 +314,7 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
     EXPECT_EQ(loaded->bucket_name, "yaml-bucket");
     EXPECT_EQ(loaded->instance_key, "node0-gpu0");
     EXPECT_EQ(loaded->io_depth, 32u);
+    EXPECT_TRUE(loaded->enable_direct_dram_io);
     EXPECT_TRUE(loaded->enable_fg_priority);
     EXPECT_EQ(loaded->max_consecutive_fg_chunks, 3u);
     EXPECT_EQ(loaded->chunks_per_dispatch, 2u);
@@ -1419,6 +1421,7 @@ TEST(CmxClientSdkDriverTest, ImmutableMissingObjectIsReconciled) {
 
 TEST(CmxConfigTest, SchedulingDefaultsAndBounds) {
     auto cfg = MakeTestClientV1Config();
+    EXPECT_FALSE(cfg.enable_direct_dram_io);
     EXPECT_FALSE(cfg.enable_fg_priority);
     EXPECT_EQ(cfg.chunks_per_dispatch, 1u);
     EXPECT_EQ(cfg.submit_batch_size, 1u);
@@ -1431,6 +1434,248 @@ TEST(CmxConfigTest, SchedulingDefaultsAndBounds) {
         invalid.*member = 0;
         EXPECT_FALSE(invalid.Validate());
     }
+}
+
+TEST(CmxClientSdkDriverTest, DirectSaveFirstSharesPoolAndPreservesAdmission) {
+    constexpr size_t capacity = 1024 * 1024;
+    void* raw = nullptr;
+    ASSERT_EQ(::posix_memalign(&raw, 4096, capacity), 0);
+    std::shared_ptr<void> backing(raw, std::free);
+    auto usage = std::make_shared<DfsBufferUsageTracker>(capacity);
+    usage->ConfigureAdmission(capacity / 4, capacity / 4, capacity / 2);
+    auto pool = ClientBufferAllocator::create(raw, capacity, "", nullptr,
+                                               backing, usage);
+    auto state = std::make_shared<MockCmxClientState>();
+    state->delay_completion_until_poll = true;
+    auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+    auto cfg = MakeTestClientV1Config();
+    cfg.enable_direct_dram_io = true;
+    cfg.staging_buffer_bytes = 8192;
+    std::vector<uint64_t> addresses;
+    const auto save = api.kvb_save_v1;
+    api.kvb_save_v1 = [&](uint64_t client, const CmxKvbIoDescC* descs,
+                          uint32_t n, uint32_t timeout, uint64_t* op) {
+        EXPECT_EQ(n, 1u);
+        addresses.push_back(state->regions.at(descs->memory).address + descs->memory_offset);
+        return save(client, descs, n, timeout, op);
+    };
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    auto write = pool->allocate_aligned(4096, 4096, DfsBufferUsageKind::kWrite);
+    auto pf = pool->allocate_aligned(4096, 4096, DfsBufferUsageKind::kPrefetch);
+    ASSERT_TRUE(write);
+    ASSERT_TRUE(pf);
+    auto* src = static_cast<char*>(write->ptr());
+    auto* dst = static_cast<char*>(pf->ptr());
+    std::memcpy(src, "abcd", 4);
+    std::memcpy(dst, "other", 5);
+    const auto before = usage->Snapshot();
+    ASSERT_GT(before.write_bytes, 0u);
+    {
+        std::vector<std::shared_ptr<BufferHandle>> leases{
+            std::make_shared<BufferHandle>(std::move(*write))};
+        cmx::WriteScope scope(pool, leases);
+        // Only the first object is contiguous and has a write lease. The
+        // second is inside the pool but not the leased allocation.
+        std::vector<CmxIoRequest> puts{
+            {"direct", {{src, 2}, {src + 2, 2}}, 4},
+            {"unowned", {{dst, 5}}, 5},
+            {"gap", {{src, 1}, {src + 3, 1}}, 2}};
+        for (const auto& r : driver->BatchPut(puts)) ASSERT_TRUE(r);
+        ASSERT_EQ(addresses.size(), 3u);
+        EXPECT_EQ(addresses[0], reinterpret_cast<uintptr_t>(src));
+        EXPECT_NE(addresses[1], reinterpret_cast<uintptr_t>(dst));
+        EXPECT_NE(addresses[2], reinterpret_cast<uintptr_t>(src));
+        EXPECT_EQ(usage->Snapshot().write_bytes, before.write_bytes);
+        EXPECT_EQ(usage->Snapshot().prefetch_bytes, before.prefetch_bytes);
+        EXPECT_FALSE(pool->allocate_aligned(capacity, 4096, DfsBufferUsageKind::kWrite));
+        EXPECT_FALSE(pool->allocate_aligned(capacity / 2, 4096, DfsBufferUsageKind::kPrefetch));
+    }
+    EXPECT_EQ(usage->Snapshot().write_bytes, 0u);
+    EXPECT_EQ(state->register_calls, 2u);
+    std::vector<std::shared_ptr<BufferHandle>> views{
+        std::make_shared<BufferHandle>(std::move(*pf))};
+    cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(raw), capacity, views};
+    cmx::ReadClassScope read(true, &target);
+    std::vector<CmxIoRequest> gets{{"direct", {{dst, 4}}, 4}};
+    ASSERT_TRUE(driver->BatchGet(gets)[0]);
+    EXPECT_EQ(std::string(dst, 4), "abcd");
+    EXPECT_EQ(state->register_calls, 2u);
+    driver->Shutdown();
+    EXPECT_EQ(state->unregister_calls, 2u);
+}
+
+TEST(CmxClientSdkDriverTest, DirectSavePollFailureRetainsWriteSlot) {
+    auto state = std::make_shared<MockCmxClientState>();
+    auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+    auto cfg = MakeTestClientV1Config();
+    cfg.enable_direct_dram_io = true;
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    std::weak_ptr<BufferHandle> slot;
+    {
+        void* raw = nullptr;
+        ASSERT_EQ(::posix_memalign(&raw, 4096, 65536), 0);
+        std::shared_ptr<void> backing(raw, std::free);
+        auto pool = ClientBufferAllocator::create(raw, 65536, "", nullptr, backing);
+        auto allocation = pool->allocate_aligned(4096, 4096, DfsBufferUsageKind::kWrite);
+        ASSERT_TRUE(allocation);
+        auto handle = std::make_shared<BufferHandle>(std::move(*allocation));
+        slot = handle;
+        cmx::WriteScope scope(pool, {&handle, 1});
+        state->hang_next_put_until_cancelled = true;
+        state->fail_next_poll_rc = CMX_E_INTERNAL;
+        std::vector<CmxIoRequest> puts{{"save-poll-error", {{handle->ptr(), 1}}, 1}};
+        EXPECT_FALSE(driver->BatchPut(puts)[0]);
+    }
+    driver->Shutdown();
+    EXPECT_FALSE(slot.expired());
+}
+
+TEST(CmxClientSdkDriverTest, UnifiedDramLoadUsesPoolAndPreservesFixedWindows) {
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        auto state = std::make_shared<MockCmxClientState>();
+        auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+        auto cfg = MakeTestClientV1Config();
+        cfg.enable_direct_dram_io = enabled;
+        cfg.staging_buffer_bytes = 4 * 4096;
+        cfg.submit_batch_size = 2;
+        cfg.max_inflight_batches = 2;
+        void* raw = nullptr;
+        ASSERT_EQ(::posix_memalign(&raw, 4096, 5 * 4096), 0);
+        std::shared_ptr<void> pool(raw, std::free);
+        std::vector<std::shared_ptr<BufferHandle>> views{
+            std::make_shared<BufferHandle>(raw, 5 * 4096, [pool] {})};
+        cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(raw),
+                                      5 * 4096, views};
+        std::vector<uint64_t> addresses;
+        const auto load = api.kvb_load_v1;
+        api.kvb_load_v1 = [&](uint64_t client, const CmxKvbIoDescC* descs,
+                              uint32_t n, uint32_t timeout, uint64_t* op) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto& d = descs[i];
+                addresses.push_back(state->regions.at(d.memory).address + d.memory_offset);
+            }
+            return load(client, descs, n, timeout, op);
+        };
+        auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+        ASSERT_TRUE(created);
+        auto driver = std::move(*created);
+        ASSERT_TRUE(driver->Init());
+        auto* data = static_cast<char*>(raw);
+        std::vector<CmxIoRequest> reads;
+        for (size_t i = 0; i < 5; ++i) {
+            data[i * 4096] = 'A' + i;
+            reads.push_back({"direct-" + std::to_string(i), {{data + i * 4096, 1}}, 1});
+        }
+        for (const auto& r : driver->BatchPut(reads)) ASSERT_TRUE(r);
+        for (bool pf : {true, false}) {
+            cmx::ReadClassScope scope(pf, &target);
+            addresses.clear();
+            std::memset(data, '?', target.bytes);
+            auto before = state->load_calls;
+            for (const auto& r : driver->BatchGet(reads)) ASSERT_TRUE(r);
+            EXPECT_EQ(state->load_calls - before, 3u);
+            ASSERT_EQ(addresses.size(), 5u);
+            for (size_t i = 0; i < 5; ++i) {
+                EXPECT_EQ(addresses[i] == target.base + i * 4096, enabled);
+                EXPECT_EQ(data[i * 4096], 'A' + i);
+                EXPECT_EQ(data[i * 4096 + 1], '?');
+            }
+        }
+        if (enabled) {
+            cmx::ReadClassScope scope(true, &target);
+            const auto key = reads[1].provider_key;
+            reads[1].provider_key = "missing-direct";
+            std::memset(data, '?', target.bytes);
+            const auto results = driver->BatchGet(reads);
+            ASSERT_EQ(results.size(), reads.size());
+            EXPECT_FALSE(results[1]);  // Failed destinations are not consumable.
+            for (size_t i : {0, 2, 3, 4}) {
+                ASSERT_TRUE(results[i]);
+                EXPECT_EQ(data[i * 4096], 'A' + i);
+            }
+            reads[1].provider_key = key;
+        }
+        EXPECT_EQ(state->register_calls, enabled ? 2u : 1u);
+        // Outside L4 even an address in the registered range must be staged.
+        addresses.clear();
+        for (const auto& r : driver->BatchGet(reads)) ASSERT_TRUE(r);
+        ASSERT_FALSE(addresses.empty());
+        EXPECT_NE(addresses.front(), target.base);
+        driver->Shutdown();
+        EXPECT_EQ(state->unregister_calls, enabled ? 2u : 1u);
+    }
+}
+
+TEST(CmxClientSdkDriverTest, UnifiedRegistrationRefusalFallsBackToStaging) {
+    auto state = std::make_shared<MockCmxClientState>();
+    auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+    const auto reg = api.mem_register_dram_v1;
+    unsigned attempts = 0;
+    api.mem_register_dram_v1 = [&](uint64_t client, const CmxMemRegionC* region,
+                                   uint64_t* handle) -> int32_t {
+        if (++attempts > 1) return CMX_E_UNSUPPORTED;
+        return reg(client, region, handle);
+    };
+    auto cfg = MakeTestClientV1Config();
+    cfg.enable_direct_dram_io = true;
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    void* ptr = nullptr;
+    ASSERT_EQ(::posix_memalign(&ptr, 4096, 4096), 0);
+    std::shared_ptr<void> pool(ptr, std::free);
+    std::vector<std::shared_ptr<BufferHandle>> views{
+        std::make_shared<BufferHandle>(ptr, 4096, [pool] {})};
+    cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(ptr), 4096, views};
+    cmx::ReadClassScope scope(true, &target);
+    auto* data = static_cast<char*>(ptr);
+    std::vector<CmxIoRequest> reads{{"fallback", {{data, 1}}, 1}};
+    *data = 'X';
+    ASSERT_TRUE(driver->BatchPut(reads)[0]);
+    for (int i = 0; i < 2; ++i) {
+        *data = '?';
+        ASSERT_TRUE(driver->BatchGet(reads)[0]);
+        EXPECT_EQ(*data, 'X');
+    }
+    EXPECT_EQ(attempts, 2u);
+    EXPECT_FALSE(target.Contains(data + 4095, 2));
+    EXPECT_TRUE(target.Contains(data + 4095, 1));
+}
+
+TEST(CmxClientSdkDriverTest, FailedDirectPollPinsViewAfterShutdown) {
+    auto state = std::make_shared<MockCmxClientState>();
+    auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+    auto cfg = MakeTestClientV1Config();
+    cfg.enable_direct_dram_io = true;
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    std::weak_ptr<void> slot;
+    {
+        void* ptr = nullptr;
+        ASSERT_EQ(::posix_memalign(&ptr, 4096, 4096), 0);
+        std::shared_ptr<void> pool(ptr, std::free);
+        std::vector<std::shared_ptr<BufferHandle>> views{
+            std::make_shared<BufferHandle>(ptr, 4096, [pool] {})};
+        slot = views.front();
+        cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(ptr), 4096, views};
+        cmx::ReadClassScope scope(false, &target);
+        std::vector<CmxIoRequest> reads{{"poll-error", {{ptr, 1}}, 1}};
+        state->fail_next_poll_rc = CMX_E_INTERNAL;
+        EXPECT_FALSE(driver->BatchGet(reads)[0]);
+    }
+    driver->Shutdown();
+    EXPECT_FALSE(slot.expired());
+    EXPECT_FALSE(driver->CheckHealth());
 }
 
 TEST(CmxClientSdkDriverTest, FixedLoadWindowAndBoundedSingleRetries) {

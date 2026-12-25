@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "storage/distributed/cmx/cmx_read_policy.h"
 #include "storage/distributed/dfs_log_limiter.h"
 
 #include <boost/algorithm/string.hpp>
@@ -449,6 +450,10 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                 context->slices[i]});
         }
         try {
+            // Staging has finished. Keep the actual kWrite allocation, not
+            // the context whose ReleaseStagingBuffer() resets that handle.
+            cmx::WriteScope scope(context->unified_buffer_allocator,
+                                  {&context->staging_buffer, 1});
             results = context->backend->BatchWrite(requests, &backend_timings);
         } catch (const std::exception& e) {
             LOG(ERROR) << "Async DFS BatchWrite failed: " << e.what();
@@ -593,8 +598,8 @@ void Client::RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context) {
                         write_duration_seconds);
     }
 
-    // BatchWrite is synchronous: once it returns, neither the backend nor the
-    // local request views use the staging bytes. Release the slot before the
+    // Drop our reference after BatchWrite (a quarantined CMX Client may
+    // independently retain its lease). Release the slot before the
     // completion RPCs so another chunk can stage while PutEnd/PutRevoke runs.
     requests.clear();
     context->slices.clear();

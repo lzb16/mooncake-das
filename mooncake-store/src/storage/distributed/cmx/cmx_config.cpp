@@ -37,8 +37,9 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
 
     // Reject removed interface options instead of silently accepting old
     // profiles.
-    constexpr std::array<std::string_view, 18> keys{
+    constexpr std::array<std::string_view, 19> keys{
         "io_depth",
+        "enable_direct_dram_io",
         "enable_fg_priority",
         "max_consecutive_fg_chunks",
         "chunks_per_dispatch",
@@ -66,6 +67,7 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
     }
 
     OverlayValue(root, "io_depth", config.io_depth);
+    OverlayValue(root, "enable_direct_dram_io", config.enable_direct_dram_io);
     OverlayValue(root, "enable_fg_priority", config.enable_fg_priority);
     OverlayValue(root, "max_consecutive_fg_chunks", config.max_consecutive_fg_chunks);
     OverlayValue(root, "chunks_per_dispatch", config.chunks_per_dispatch);
@@ -138,6 +140,9 @@ tl::expected<CmxConfig, ErrorCode> LoadCmxConfig(
         Variables::MOONCAKE_CMX_CHUNKS_PER_DISPATCH, config.chunks_per_dispatch);
     config.max_consecutive_fg_chunks = Environ::ReadOr(
         Variables::MOONCAKE_CMX_MAX_CONSECUTIVE_FG_CHUNKS, config.max_consecutive_fg_chunks);
+    config.enable_direct_dram_io = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_ENABLE_DIRECT_DRAM_IO,
+        config.enable_direct_dram_io);
     config.enable_fg_priority = Environ::ReadOr(
         Variables::MOONCAKE_CMX_ENABLE_FG_PRIORITY, config.enable_fg_priority);
     config.io_depth =

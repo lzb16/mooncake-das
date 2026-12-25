@@ -1439,7 +1439,7 @@ class Client {
         std::vector<std::string> keys;
         std::vector<DistributedFSDescriptor> descriptors;
         std::shared_ptr<ClientBufferAllocator> unified_buffer_allocator;
-        std::optional<BufferHandle> staging_buffer;
+        std::shared_ptr<BufferHandle> staging_buffer;
         std::vector<std::vector<Slice>> slices;
         std::vector<ServiceDualWriteCompletion> service_dual_writes;
         std::atomic<bool> service_metrics_settled{false};

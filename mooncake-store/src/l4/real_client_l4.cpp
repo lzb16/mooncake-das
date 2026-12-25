@@ -1672,7 +1672,14 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
         };
         auto disk_results = [&] {
-            cmx::ReadClassScope scheduling(prefetch_only);
+            cmx::UnifiedIoTarget target;
+            if (file_storage_ && (prefetch_only || pinned_restore_arena_used)) {
+                if (auto pool = file_storage_->UnifiedBufferAllocator()) {
+                    target = {pool, reinterpret_cast<uintptr_t>(pool->getBase()),
+                              pool->size(), disk_temp_handles};
+                }
+            }
+            cmx::ReadClassScope scheduling(prefetch_only, target.pool ? &target : nullptr);
             if (!cmx_perf::Level()) return read_batch();
             cmx_perf::ReadScope scope(trace_id, chunk_index, prefetch_only);
             return read_batch();

@@ -36,6 +36,20 @@ class PerfTest(unittest.TestCase):
         self.assertEqual(perf.analyze([row.replace('harvested=64', 'harvested=63')])
                          ['failed_or_incomplete_batches'], 1)
 
+    def test_direct_bytes_weighted_with_legacy_staging(self):
+        rows = [record(direct_objects=1, direct_bytes=3072), record(batch=2, copied=1024)]
+        group = perf.analyze(rows)['groups']['fg:small']
+        self.assertEqual(group['direct_objects'], 1)
+        self.assertEqual(group['direct_byte_ratio'], .75)
+        self.assertEqual(group['copied_bytes'], 1024)
+
+    def test_direct_save_separate_from_load(self):
+        rows = [record(type='put', direct_objects=1, direct_bytes=8192),
+                record(type='pf', batch=2, copied=8192)]
+        groups = perf.analyze(rows)['groups']
+        self.assertEqual(groups['put:small']['direct_byte_ratio'], 1)
+        self.assertEqual(groups['pf:small']['direct_byte_ratio'], 0)
+
     def test_wait_attribution(self):
         rows = [record('CHUNK', queued=5, start=20, end=30),
                 record('CHUNK', type='pf', batch=2, start=1, end=15),

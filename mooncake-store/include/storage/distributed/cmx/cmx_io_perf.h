@@ -69,6 +69,7 @@ struct ReadScope {
 
 // One record per chunk. The caller reads it only after future.get().
 struct Chunk {
+    uint64_t direct_objects = 0, direct_bytes = 0;
     uint64_t queued = 0, start = 0, end = 0, resumed = 0, cpu = 0;
     uint64_t ahead = 0, ops = 0, bytes = 0, span = 0;
     uint64_t attempts = 0, busy = 0, busy_wait = 0, submit = 0, polls = 0, empty = 0;
@@ -133,6 +134,7 @@ struct OwnerScope {
 };
 
 struct Totals {
+    uint64_t direct_objects = 0, direct_bytes = 0;
     uint64_t dispatches = 0, promoted = 0, yielded = 0, fallbacks = 0;
     uint64_t descriptors = 0, harvested = 0, object_peak = 0, object_area = 0;
     uint64_t chunks = 0, wait = 0, execute = 0, resume = 0, cpu = 0, ahead = 0;
@@ -142,6 +144,8 @@ struct Totals {
     uint64_t accepted = 0, completed = 0, errors = 0, tail = 0;
     void Add(const Chunk& c) {
         ++chunks;
+        direct_objects += c.direct_objects;
+        direct_bytes += c.direct_bytes;
         dispatches += c.dispatch;
         promoted += c.promoted;
         yielded += c.yielded;
@@ -188,6 +192,7 @@ inline std::ostream& operator<<(std::ostream& os, const Totals& t) {
               << " polls=" << t.polls << " empty=" << t.empty
               << " poll_ns=" << t.poll_time << " sleeps=" << t.sleeps
               << " sleep_ns=" << t.slept << " copies=" << t.copies
+              << " direct_objects=" << t.direct_objects << " direct_bytes=" << t.direct_bytes
               << " copied=" << t.copied << " copy_ns=" << t.copy_time
               << " peak=" << t.peak << " area_ns=" << t.area
               << " low_ns=" << t.low << " tail_ns=" << t.tail

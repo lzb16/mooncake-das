@@ -30,9 +30,15 @@ def summarize(rows):
     capacity = sum(r['depth'] * r['exec_ns'] for r in rows)
     objects = sum(r['ops'] for r in rows)
     attempts = sum(r['attempts'] for r in rows)
+    direct = sum(r['direct_bytes'] for r in rows)
+    copied = sum(r['copied'] for r in rows)
     submit = sum(r['submit_ns'] for r in rows)
     object_area = sum(r['object_area_ns'] for r in rows)
     return {
+        'direct_objects': sum(r['direct_objects'] for r in rows),
+        'direct_bytes': direct,
+        'copied_bytes': copied,
+        'direct_byte_ratio': direct / (direct + copied) if direct + copied else None,
         'dispatches': sum(r['dispatches'] for r in rows),
         'attempts': attempts,
         'submit_us_per_call': submit / attempts / 1000 if attempts else None,
@@ -107,7 +113,8 @@ def analyze(lines):
                                       ('harvested', 'completed'), ('object_peak', 'peak'),
                                       ('object_area_ns', 'area_ns')]:
                     r[name] = int(fields.get(name, r[default]))
-                for name in ('attempts', 'fallbacks', 'promoted', 'yielded'):
+                for name in ('attempts', 'fallbacks', 'promoted', 'yielded',
+                             'direct_objects', 'direct_bytes', 'copied'):
                     r[name] = int(fields.get(name, 0))
         except (KeyError, ValueError):
             bad += 1

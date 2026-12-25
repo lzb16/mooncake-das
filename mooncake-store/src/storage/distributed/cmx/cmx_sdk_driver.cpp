@@ -1,4 +1,5 @@
 #include "storage/distributed/cmx/cmx_sdk_driver.h"
+#include "client_buffer.h"
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -553,11 +554,15 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto batch = perf_id_ ? cmx_perf::NextId() : 0;
         const auto context = cmx_perf::Context{0, 0, "put"};
         cmx_perf::Totals totals;
-        const auto chunks = BuildStagingChunks(requests, valid_indices, effective_io_depth_);
+        auto chunks = BuildStagingChunks(requests, valid_indices, effective_io_depth_);
+        Leases leases;
+        const auto* source = config_.enable_direct_dram_io
+                                 ? cmx::unified_source : nullptr;
+        if (source) MarkOwnedRanges(*source, requests, chunks, leases, true);
         DispatchChunks(batch, context, totals, requests, results, chunks,
                        effective_io_depth_, ReadClass::Other, [&](const auto& chunk) {
                            ExecutePutChunkOnDataOwner(
-                               requests, chunk, results);
+                               requests, chunk, results, source, leases);
                        });
         if (perf_id_) {
             LogBatch(batch, context, started, requests.size(), chunks.size(), totals);
@@ -593,11 +598,17 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto batch = perf_id_ ? cmx_perf::NextId() : 0;
         const auto context = cmx_perf::caller;
         cmx_perf::Totals totals;
-        const auto chunks = BuildStagingChunks(requests, valid_indices, read_objects_);
+        // Capture before crossing threads. DispatchChunks joins every task;
+        // the L4 read scope owns all view references until BatchGet returns.
+        const auto* target = config_.enable_direct_dram_io
+                                 ? cmx::unified_target : nullptr;
+        Leases leases;
+        auto chunks = BuildStagingChunks(requests, valid_indices, read_objects_);
+        if (target) MarkOwnedRanges(*target, requests, chunks, leases, false);
         DispatchChunks(batch, context, totals, requests, results, chunks,
                        read_objects_, cmx::read_class, [&](const auto& chunk) {
                            ExecuteGetChunkOnDataOwner(
-                               requests, chunk, results, io_failed_indices);
+                               requests, chunk, results, io_failed_indices, target, leases);
                        });
 
         if (!io_failed_indices.empty() &&
@@ -653,9 +664,11 @@ class CmxClientSdkDriver final : public CmxDriver {
     }
 
    private:
+    using Leases = std::vector<std::shared_ptr<BufferHandle>>;
     struct ChunkItem {
         size_t req_index = 0;
         uint64_t staging_offset = 0;
+        bool direct_eligible = false;
     };
 
     bool IsValidIoRequest(const CmxIoRequest& req) const {
@@ -821,7 +834,8 @@ class CmxClientSdkDriver final : public CmxDriver {
                   << " submit_batch_size=" << submit_size_
                   << " max_inflight_batches=" << config_.max_inflight_batches
                   << " read_op_limit=" << read_ops_
-                  << " read_object_limit=" << read_objects_;
+                  << " read_object_limit=" << read_objects_
+                  << " enable_direct_dram_io=" << config_.enable_direct_dram_io;
 
         const std::string resolved_instance_key =
             ExpandRankPlaceholders(config_.instance_key);
@@ -921,9 +935,9 @@ class CmxClientSdkDriver final : public CmxDriver {
             return true;
         };
 
-        if (staging_handle_ != 0 && client != 0 &&
-            !quarantined_.load(std::memory_order_acquire)) {
-            int32_t rc = api_.mem_unregister(client, staging_handle_);
+        auto unregister = [&](uint64_t& handle) {
+            if (!handle || !client || quarantined_.load()) return;
+            int32_t rc = api_.mem_unregister(client, handle);
             while (rc == CMX_E_BUSY &&
                    !quarantined_.load(std::memory_order_acquire) &&
                    std::chrono::steady_clock::now() < close_deadline) {
@@ -932,16 +946,18 @@ class CmxClientSdkDriver final : public CmxDriver {
                     break;
                 }
                 if (std::chrono::steady_clock::now() >= close_deadline) break;
-                rc = api_.mem_unregister(client, staging_handle_);
+                rc = api_.mem_unregister(client, handle);
             }
             if (rc == CMX_OK) {
-                staging_handle_ = 0;
+                handle = 0;
             } else {
                 quarantined_.store(true, std::memory_order_release);
                 LOG(ERROR) << "cmx_mem_unregister failed (rc=" << rc
-                           << "); retaining staging buffer until process exit";
+                           << "); retaining registered buffer until process exit";
             }
-        }
+        };
+        unregister(unified_handle_);
+        unregister(staging_handle_);
 
         if (client != 0) {
             uint32_t close_ms =
@@ -967,6 +983,14 @@ class CmxClientSdkDriver final : public CmxDriver {
                               "buffers until process exit";
             }
         }
+        if (unified_handle_) {
+            // Mirror staging quarantine: registration may still reference DRAM.
+            LOG(ERROR) << "CMX retaining unified pool until process exit";
+            (void)unified_pool_.release();
+            unified_handle_ = 0;
+        }
+        unified_pool_.reset();
+        rejected_pool_.reset();
         if (!quarantined_.load(std::memory_order_acquire) &&
             client_.load(std::memory_order_acquire) == 0) {
             if (staging_ptr_ && staging_handle_ == 0) {
@@ -1159,9 +1183,66 @@ class CmxClientSdkDriver final : public CmxDriver {
         return CMX_E_CLIENT_QUARANTINED;
     }
 
+    // A registered pool is not a lease on all of its bytes. Validate each
+    // range against an actual live allocation, including after adapter filtering.
+    static void MarkOwnedRanges(const cmx::UnifiedIoTarget& target,
+                                std::span<const CmxIoRequest> requests,
+                                std::vector<std::vector<ChunkItem>>& chunks,
+                                Leases& leases, bool write) {
+        leases.assign(target.views.begin(), target.views.end());
+        std::vector<std::pair<uintptr_t, size_t>> ranges;
+        ranges.reserve(leases.size());
+        for (const auto& view : leases) {
+            if (view && target.Contains(view->ptr(), view->size())) {
+                ranges.emplace_back(reinterpret_cast<uintptr_t>(view->ptr()),
+                                    view->size());
+            }
+        }
+        std::sort(ranges.begin(), ranges.end());
+        for (auto& chunk : chunks) {
+            for (auto& item : chunk) {
+                const auto& req = requests[item.req_index];
+                const auto* ptr = req.slices.front().ptr;
+                if (!target.Contains(ptr, req.size)) continue;
+                const auto start = reinterpret_cast<uintptr_t>(ptr);
+                auto it = std::upper_bound(ranges.begin(), ranges.end(), start,
+                    [](uintptr_t addr, const auto& range) { return addr < range.first; });
+                if (it == ranges.begin()) continue;
+                --it;
+                if (req.size > it->second || start - it->first > it->second - req.size)
+                    continue;
+                // D2H packs multiple slices consecutively in the same write
+                // allocation. Never merge across gaps or distinct allocations.
+                if (!write && req.slices.size() != 1) continue;
+                size_t offset = 0;
+                for (const auto& slice : req.slices) {
+                    if (reinterpret_cast<uintptr_t>(slice.ptr) != start + offset) break;
+                    offset += slice.size;
+                }
+                item.direct_eligible = offset == req.size;
+            }
+        }
+    }
+
+    // Preserve the same quarantine guarantee on exceptional exits, e.g.
+    // failure to allocate an inflight record after an accepted submit.
+    struct DirectGuard {
+        CmxClientSdkDriver& driver;
+        Leases& leases;
+        bool armed;
+        ~DirectGuard() {
+            if (!armed) return;
+            driver.quarantined_.store(true, std::memory_order_release);
+            driver.unified_pool_->quarantined_views.swap(leases);
+            LOG(ERROR) << "CMX quarantined: retaining direct I/O arena views";
+        }
+    };
+
     void ExecutePutChunkOnDataOwner(std::span<const CmxIoRequest> requests,
                                     const std::vector<ChunkItem>& chunk,
-                                    CmxIoResults& results) {
+                                    CmxIoResults& results,
+                                    const cmx::UnifiedIoTarget* source,
+                                    Leases& leases) {
         const uint64_t client = client_.load(std::memory_order_acquire);
         if (quarantined_.load(std::memory_order_acquire) || client == 0) {
             for (const auto& item : chunk) {
@@ -1170,6 +1251,10 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
             return;
         }
+        const bool registered = source && std::any_of(chunk.begin(), chunk.end(),
+            [](const auto& item) { return item.direct_eligible; }) &&
+            PrepareDirectPool(client, *source);
+        DirectGuard guard{*this, leases, registered};
         Inflight inflight;
         auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
         const auto deadline = std::chrono::steady_clock::now() +
@@ -1178,6 +1263,10 @@ class CmxClientSdkDriver final : public CmxDriver {
         const Terminal on_terminal = [&](Group group, int32_t comp_rc) {
             const auto req_idx = group.front().req_index;
             if (comp_rc == CMX_OK) {
+                if (registered && group.front().direct_eligible && cmx_perf::current) {
+                    ++cmx_perf::current->direct_objects;
+                    cmx_perf::current->direct_bytes += requests[req_idx].size;
+                }
                 results[req_idx] = {};
             } else {
                 results[req_idx] =
@@ -1200,17 +1289,29 @@ class CmxClientSdkDriver final : public CmxDriver {
                     tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
                 continue;
             }
-            uint64_t slice_off = 0;
-            for (const auto& slice : req.slices) {
-                std::memcpy(staging_base + item.staging_offset + slice_off,
-                            slice.ptr, slice.size);
-                slice_off += slice.size;
-            }
-
             CmxKvbIoDescC desc{};
             desc.kvb = MakeCmxKvbId(req.provider_key);
-            desc.memory = staging_handle_;
-            desc.memory_offset = item.staging_offset;
+            if (registered && item.direct_eligible) {
+                desc.memory = unified_handle_;
+                desc.memory_offset = reinterpret_cast<uintptr_t>(req.slices.front().ptr)
+                                     - unified_pool_->base;
+            } else {
+                auto* perf = cmx_perf::current;
+                const auto begin = perf ? cmx_perf::Now() : 0;
+                uint64_t slice_off = 0;
+                for (const auto& slice : req.slices) {
+                    std::memcpy(staging_base + item.staging_offset + slice_off,
+                                slice.ptr, slice.size);
+                    slice_off += slice.size;
+                }
+                if (perf) {
+                    perf->copy_time += cmx_perf::Now() - begin;
+                    perf->copies += req.slices.size();
+                    perf->copied += req.size;
+                }
+                desc.memory = staging_handle_;
+                desc.memory_offset = item.staging_offset;
+            }
             desc.object_offset = 0;
             desc.length = req.size;
             desc.kvb_length = req.size;
@@ -1222,7 +1323,7 @@ class CmxClientSdkDriver final : public CmxDriver {
                 },
                 inflight, deadline, on_terminal, &op_id);
             if (rc != CMX_OK || op_id == 0) {
-                if (rc == CMX_E_CLIENT_QUARANTINED) {
+                if (rc == CMX_E_CLIENT_QUARANTINED || (registered && rc == CMX_OK)) {
                     quarantined_.store(true, std::memory_order_release);
                 }
                 results[item.req_index] = tl::make_unexpected(
@@ -1234,12 +1335,50 @@ class CmxClientSdkDriver final : public CmxDriver {
         }
 
         PollUntilSettled(inflight, deadline, on_terminal);
+        if (!quarantined_.load(std::memory_order_acquire)) guard.armed = false;
+    }
+
+    // Register at most one stable unified pool per Client. Keep the original
+    // chunk/window boundaries, including the staging budget, for safe fallback.
+    bool PrepareDirectPool(uint64_t client, const cmx::UnifiedIoTarget& target) {
+        if (target.views.empty() || !target.pool || !target.base ||
+            target.base % 4096 || !target.bytes || target.bytes % 4096 ||
+            target.bytes > std::numeric_limits<uintptr_t>::max() - target.base)
+            return false;
+        if (unified_handle_) {
+            return unified_pool_->owner == target.pool &&
+                   unified_pool_->base == target.base &&
+                   unified_pool_->bytes == target.bytes;
+        }
+        if (rejected_pool_.lock() == target.pool) return false;
+        auto pool = std::make_unique<RegisteredPool>();
+        pool->owner = target.pool;
+        pool->base = target.base;
+        pool->bytes = target.bytes;
+        CmxMemRegionC region{target.base, target.bytes};
+        uint64_t handle = 0;
+        const auto rc = api_.mem_register_dram_v1(client, &region, &handle);
+        if (rc != CMX_OK || !handle) {
+            if (rc == CMX_E_CLIENT_QUARANTINED || rc == CMX_OK) {
+                quarantined_.store(true, std::memory_order_release);
+                if (rc == CMX_OK) (void)pool.release();
+            }
+            if (rc != CMX_E_BUSY) rejected_pool_ = target.pool;
+            LOG_EVERY_N(WARNING, 100) << "CMX unified registration failed rc=" << rc;
+            return false;
+        }
+        unified_pool_ = std::move(pool);
+        unified_handle_ = handle;
+        LOG(INFO) << "CMX unified DRAM registered bytes=" << target.bytes;
+        return true;
     }
 
     void ExecuteGetChunkOnDataOwner(std::span<const CmxIoRequest> requests,
                                     const std::vector<ChunkItem>& chunk,
                                     CmxIoResults& results,
-                                    std::vector<size_t>& io_failed_indices) {
+                                    std::vector<size_t>& io_failed_indices,
+                                    const cmx::UnifiedIoTarget* target,
+                                    Leases& leases) {
         const uint64_t client = client_.load(std::memory_order_acquire);
         if (quarantined_.load(std::memory_order_acquire) || client == 0) {
             for (const auto& item : chunk) {
@@ -1248,6 +1387,10 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
             return;
         }
+        const bool direct = target && std::all_of(chunk.begin(), chunk.end(),
+            [](const auto& item) { return item.direct_eligible; }) &&
+            PrepareDirectPool(client, *target);
+        DirectGuard guard{*this, leases, direct};
         Inflight inflight;
         auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
         const auto deadline = std::chrono::steady_clock::now() +
@@ -1261,6 +1404,14 @@ class CmxClientSdkDriver final : public CmxDriver {
                 return;
             }
             const auto& req = requests[req_idx];
+            if (direct) {
+                if (auto* perf = cmx_perf::current) {
+                    ++perf->direct_objects;
+                    perf->direct_bytes += req.size;
+                }
+                results[req_idx] = {};
+                return;
+            }
             uint64_t slice_off = 0;
             for (const auto& slice : req.slices) {
                 auto* perf = cmx_perf::current;
@@ -1309,8 +1460,10 @@ class CmxClientSdkDriver final : public CmxDriver {
                 const auto& req = requests[item.req_index];
                 auto& desc = descs[i];
                 desc.kvb = MakeCmxKvbId(req.provider_key);
-                desc.memory = staging_handle_;
-                desc.memory_offset = item.staging_offset;
+                desc.memory = direct ? unified_handle_ : staging_handle_;
+                desc.memory_offset = direct
+                    ? reinterpret_cast<uintptr_t>(req.slices.front().ptr) - unified_pool_->base
+                    : item.staging_offset;
                 desc.object_offset = 0;
                 desc.length = req.size;
                 desc.kvb_length = req.size;
@@ -1343,6 +1496,9 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
         }
         if (!retry.empty()) PollUntilSettled(inflight, deadline, on_terminal);
+        // Unknown DMA completion keeps the guard armed. A pool reference
+        // alone would not stop the allocator from reusing the view slots.
+        if (!quarantined_.load(std::memory_order_acquire)) guard.armed = false;
     }
 
     void DisambiguateGetFailures(std::span<const CmxIoRequest> requests,
@@ -1418,6 +1574,18 @@ class CmxClientSdkDriver final : public CmxDriver {
     std::atomic<uint64_t> client_{0};
     void* staging_ptr_ = nullptr;
     uint64_t staging_handle_ = 0;
+    // Accessed only on the DataOwner thread.
+    struct RegisteredPool {
+        std::shared_ptr<void> owner;
+        uintptr_t base;
+        size_t bytes;
+        // Keep both the backing allocation and its occupied slots pinned if
+        // outstanding DMA cannot be ruled out. Never allocate on quarantine.
+        Leases quarantined_views;
+    };
+    std::unique_ptr<RegisteredPool> unified_pool_;
+    std::weak_ptr<void> rejected_pool_;
+    uint64_t unified_handle_ = 0;
     uint32_t effective_io_depth_ = 1;
     uint32_t submit_size_ = 1;
     uint32_t read_ops_ = 1;

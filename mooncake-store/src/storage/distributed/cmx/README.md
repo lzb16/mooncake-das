@@ -75,6 +75,7 @@ and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
   instance_key: app-0
   worker_id: worker-0
   io_depth: 16
+  enable_direct_dram_io: false
   enable_fg_priority: false
   max_consecutive_fg_chunks: 4
   chunks_per_dispatch: 1
@@ -114,9 +115,9 @@ and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
 
 ## Read scheduling and grouped LOAD
 
-The five optional YAML settings above also accept `MOONCAKE_CMX_` plus
+The six optional YAML settings above also accept `MOONCAKE_CMX_` plus
 an uppercase setting name in the environment. YAML takes precedence.
-Only `max_inflight_batches` can be zero. Defaults retain FIFO, one chunk per dispatch
+Of the numeric settings, only `max_inflight_batches` can be zero. Defaults retain FIFO, one chunk per dispatch
 and one descriptor per SDK call. SAVE always submits one object at a time.
 
 - `enable_fg_priority` lets L4 foreground reads pass prefetch reads, never
@@ -147,3 +148,33 @@ read latency, not just API time. In performance logs `ops` counts logical
 objects, `accepted`/`completed` count SDK operations, `descriptors`/`harvested`
 include accepted retries. `dispatch_id` is local to a batch. Only the first
 chunk of a round records queue wait and only the last records resume time.
+
+## Direct LOAD and SAVE using the unified DFS host pool
+
+`enable_direct_dram_io: true` (`MOONCAKE_CMX_ENABLE_DIRECT_DRAM_IO=true`)
+enables both direct LOAD for L4 prefetch and foreground reads and direct SAVE
+from completed L4 host staging allocations (default: off). Either direction can register first, including warmup writes.
+The DataOwner lazily registers the entire 4 KiB-aligned unified pool on the
+first eligible chunk and reuses that handle in both directions. Check registration capacity for the full pool per Client,
+not just `staging_buffer_bytes`. Only one such pool is cached per Client.
+
+Each direct I/O must fit in one live allocation held by the calling scope.
+For LOAD every request in a chunk must have a single slice inside the pool.
+Ordinary registration refusal, other pools, generic foreground allocations,
+non-L4 reads and unsupported chunks use the existing staging path. A quarantined
+Client stops serving I/O. Successful direct reads skip the driver memcpy;
+failed reads must not be consumed. If DMA drain cannot be confirmed the driver
+retains the pool and outstanding arena views until process exit to prevent reuse.
+Direct SAVE is selected per object. Contiguous source slices packed into
+one leased write allocation may share one descriptor. Non-contiguous slices,
+non-owned host buffers and other ineligible sources use the staging copy.
+SAVE still submits exactly one object per operation. A failed accepted SAVE
+is not replayed. D2H, Write admission, fixed LOAD windows, staging capacity
+limits and the GPU scatter are unchanged. The flag off is the baseline.
+
+For validation, compare identical workloads with this flag off/on, including
+mixed hits/misses. Check `CMX unified DRAM registered bytes=`, `direct_objects`,
+`direct_bytes`, `copied`, `copy_ns` and errors in CMX logs. The offline report's
+`direct_byte_ratio` is direct bytes / (direct + copied bytes) for successful
+I/O, reported separately by type (`put`, `pf`, `fg`). For PUT, `copied`
+measures driver-side staging, not the original D2H. Separate first-registration latency from steady-state throughput.

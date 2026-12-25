@@ -3,6 +3,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
+
+namespace mooncake { class BufferHandle; }
 
 namespace mooncake::cmx {
 
@@ -10,13 +14,51 @@ enum class ReadClass { Other, Foreground, Prefetch };
 
 // L4 and the adapter call BatchGet synchronously. Capture this before crossing
 // the Owner queue; direct calls and writes are ordering barriers by default.
+// Borrowed during the synchronous backend call on each worker. The allocator owns the
+// backing allocation; the view owners separately prevent suballocation reuse.
+struct UnifiedIoTarget {
+    std::shared_ptr<void> pool;
+    uintptr_t base = 0;
+    size_t bytes = 0;
+    std::span<const std::shared_ptr<BufferHandle>> views{};
+
+    bool Contains(const void* ptr, size_t length) const {
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
+        return pool && base && addr >= base && length && length <= bytes &&
+               addr - base <= bytes - length;
+    }
+};
+inline thread_local const UnifiedIoTarget* unified_target = nullptr;
+inline thread_local const UnifiedIoTarget* unified_source = nullptr;
+struct WriteScope {
+    const UnifiedIoTarget* previous = unified_source;
+    UnifiedIoTarget source;
+    template <class Pool>
+    WriteScope(const std::shared_ptr<Pool>& pool,
+               std::span<const std::shared_ptr<BufferHandle>> handles) {
+        unified_source = nullptr;
+        if (pool && !handles.empty()) {
+            source = {pool, reinterpret_cast<uintptr_t>(pool->getBase()),
+                      pool->size(), handles};
+            unified_source = &source;
+        }
+    }
+    ~WriteScope() { unified_source = previous; }
+    WriteScope(const WriteScope&) = delete;
+    WriteScope& operator=(const WriteScope&) = delete;
+};
 inline thread_local ReadClass read_class = ReadClass::Other;
 struct ReadClassScope {
     ReadClass saved = read_class;
-    explicit ReadClassScope(bool prefetch) {
+    const UnifiedIoTarget* previous = unified_target;
+    explicit ReadClassScope(bool prefetch, const UnifiedIoTarget* target = nullptr) {
+        unified_target = target;
         read_class = prefetch ? ReadClass::Prefetch : ReadClass::Foreground;
     }
-    ~ReadClassScope() { read_class = saved; }
+    ~ReadClassScope() {
+        unified_target = previous;
+        read_class = saved;
+    }
 };
 
 // Advance only after a full chunk has drained. A yielded round resumes at
