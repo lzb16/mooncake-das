@@ -7242,6 +7242,70 @@ TEST_F(MasterServiceTest,
     std::filesystem::remove_all(replacement_root, ec);
 }
 
+TEST_F(MasterServiceTest,
+       DfsRootRecoveryRetriesAfterReplacementAllocationFailure) {
+    const auto root = MakeDfsTestRoot("root_recovery_allocation_failure");
+    const auto first_old_root = root + "_first_old";
+    const auto second_old_root = root + "_second_old";
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    {
+        MasterService service;
+        MasterServiceTestPeer::StopEviction(service);
+        using AllocatorPeer = ImmutableBucketAllocatorTestPeer;
+        auto& first = MasterServiceTestPeer::BucketAllocator(service);
+        ASSERT_TRUE(first.IsInitialized());
+        ASSERT_GE(AllocatorPeer::IndexShardCapacity(first),
+                  kDefaultDfsHashStripeCount);
+        const UUID first_epoch = service.GetDfsMasterEpoch();
+
+        AllocatorPeer::SetBeforeReplacementAllocatorHook(
+            first, [] { throw std::bad_alloc(); });
+        std::filesystem::rename(root, first_old_root);
+        ASSERT_TRUE(std::filesystem::create_directory(root));
+
+        EXPECT_NO_THROW(MasterServiceTestPeer::ReconcileDfsRootFiles(service));
+        EXPECT_FALSE(MasterServiceTestPeer::IsDfsEnabled(service));
+        EXPECT_TRUE(MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service));
+        EXPECT_FALSE(
+            MasterServiceTestPeer::IsDfsRootRecoveryInProgress(service));
+        EXPECT_EQ(&MasterServiceTestPeer::BucketAllocator(service), &first);
+        EXPECT_TRUE(first.IsInitialized());
+        EXPECT_GE(AllocatorPeer::IndexShardCapacity(first),
+                  kDefaultDfsHashStripeCount);
+
+        AllocatorPeer::SetBeforeReplacementAllocatorHook(first, {});
+        MasterServiceTestPeer::ReconcileDfsRootFiles(service);
+        ASSERT_TRUE(MasterServiceTestPeer::IsDfsEnabled(service));
+        EXPECT_FALSE(MasterServiceTestPeer::IsDfsRootRecoveryNeeded(service));
+        EXPECT_FALSE(
+            MasterServiceTestPeer::IsDfsRootRecoveryInProgress(service));
+        const UUID second_epoch = service.GetDfsMasterEpoch();
+        EXPECT_NE(second_epoch, first_epoch);
+        auto& second = MasterServiceTestPeer::BucketAllocator(service);
+        ASSERT_NE(&second, &first);
+        EXPECT_FALSE(first.IsInitialized());
+        EXPECT_EQ(AllocatorPeer::IndexShardCapacity(first), 0u);
+        EXPECT_FALSE(first.GetBucketIdForKey("retired").has_value());
+
+        std::filesystem::rename(root, second_old_root);
+        ASSERT_TRUE(std::filesystem::create_directory(root));
+        MasterServiceTestPeer::ReconcileDfsRootFiles(service);
+        ASSERT_TRUE(MasterServiceTestPeer::IsDfsEnabled(service));
+        EXPECT_NE(service.GetDfsMasterEpoch(), second_epoch);
+        EXPECT_FALSE(second.IsInitialized());
+        EXPECT_EQ(AllocatorPeer::IndexShardCapacity(first), 0u);
+        EXPECT_EQ(AllocatorPeer::IndexShardCapacity(second), 0u);
+        EXPECT_GE(AllocatorPeer::IndexShardCapacity(
+                      MasterServiceTestPeer::BucketAllocator(service)),
+                  kDefaultDfsHashStripeCount);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::remove_all(first_old_root, ec);
+    std::filesystem::remove_all(second_old_root, ec);
+}
+
 TEST_F(MasterServiceTest, DfsRootRecoveryPreparationDoesNotBlockL3Requests) {
     const auto root = MakeDfsTestRoot("root_recovery_l3_available");
     const auto old_root = root + "_old";
