@@ -78,9 +78,46 @@ class ImmutableBucketAllocatorTestPeer {
         allocator.WaitForPendingAsyncDeletes();
     }
 
+    static void WaitForLegacyCleanup(ImmutableBucketAllocator& allocator) {
+        if (allocator.legacy_cleanup_worker_.joinable())
+            allocator.legacy_cleanup_worker_.join();
+    }
+
+    static auto InitWithAdapter(ImmutableBucketAllocator& allocator,
+                                const DistributedStorageConfig& config,
+                                std::unique_ptr<FileSystemAdapter> adapter) {
+        return allocator.InitImpl(config, false, std::move(adapter));
+    }
+
     static void SetAdapter(ImmutableBucketAllocator& allocator,
                            std::unique_ptr<FileSystemAdapter> adapter) {
+        std::unique_lock lock(allocator.metadata_io_root_mutex_);
         allocator.fs_adapter_ = std::move(adapter);
+    }
+
+    static void SetRecoveryCleanupUnsafe(ImmutableBucketAllocator& allocator,
+                                         bool unsafe) {
+        allocator.recovery_cleanup_unsafe_.store(unsafe, std::memory_order_release);
+    }
+
+    static void QueueRecoveryCleanup(ImmutableBucketAllocator& allocator,
+                                     int64_t id) {
+        allocator.QueueRecoveryCleanup(id);
+    }
+
+    static void SetRecoveryFlushRetryAt(
+        ImmutableBucketAllocator& allocator, int64_t id,
+        std::chrono::steady_clock::time_point retry_at) {
+        ImmutableBucketAllocator::BucketPtr bucket;
+        {
+            std::shared_lock<std::shared_mutex> buckets_lock(
+                allocator.buckets_mutex_);
+            const auto it = allocator.buckets_.find(id);
+            if (it == allocator.buckets_.end()) return;
+            bucket = it->second;
+        }
+        std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+        bucket->recovery_flush_retry_at = retry_at;
     }
 
     static auto RetryState(ImmutableBucketAllocator& allocator, int64_t id) {

@@ -48,9 +48,18 @@ struct DistributedStorageConfig {
     DfsAllocatorType allocator_type = DfsAllocatorType::SHARD;
     // BUCKET mode only: size of each append-only bucket data file.
     uint64_t bucket_capacity = 256ULL * 1024 * 1024;
-    // When false, retain old bucket files without recovering their replicas.
+    // When false, clean up old files asynchronously. Verify cleanup or use a
+    // fresh directory before enabling recovery again.
     // max_bucket_count then budgets only buckets created by this process.
     bool bucket_recovery_enabled = false;
+    // Budget from background recovery start, including allocator preparation.
+    // The deadline stops admission of new registration groups. Retries of the
+    // same allocator keep the original deadline.
+    int bucket_recovery_timeout_ms = 30 * 60 * 1000;
+    // Parallelism for reading, merging, and registering recovered replicas.
+    int bucket_recovery_read_threads = 8;
+    int bucket_recovery_merge_threads = 4;
+    int bucket_recovery_register_threads = 32;
     // BUCKET mode only: upper bound on live buckets. Also the fixed
     // denominator for eviction watermarks, so it must be > 0.
     int64_t max_bucket_count = 256;

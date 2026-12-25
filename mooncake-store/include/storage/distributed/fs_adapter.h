@@ -322,13 +322,16 @@ class FileSystemAdapter {
         return {};
     }
 
+    // Recovery must not publish after an unconfirmed unlink. Ordinary
+    // metadata writes retain the existing best-effort directory sync.
     virtual tl::expected<void, ErrorCode> SyncDirectory(
-        const std::string& dir) {
+        const std::string& dir, bool require_sync = false) {
         const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) {
             // Some filesystems refuse to open directories for fsync. Treat
             // that as "nothing further to flush" rather than a hard failure.
-            if (errno == EACCES || errno == EPERM || errno == EINVAL) {
+            if (!require_sync &&
+                (errno == EACCES || errno == EPERM || errno == EINVAL)) {
                 return {};
             }
             return tl::make_unexpected(errno == ENOENT
@@ -338,7 +341,7 @@ class FileSystemAdapter {
         const int rc = ::fsync(fd);
         const int saved_errno = errno;
         ::close(fd);
-        if (rc != 0 && saved_errno != EINVAL) {
+        if (rc != 0 && (require_sync || saved_errno != EINVAL)) {
             errno = saved_errno;
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }

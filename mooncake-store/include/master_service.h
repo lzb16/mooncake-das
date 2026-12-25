@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <list>
@@ -63,8 +64,8 @@
 
 namespace mooncake {
 
-// Atomically publishes a borrowed allocator pointer. Its unique_ptr owner is
-// kept stable for the lifetime of MasterService.
+// Atomically publishes a borrowed allocator pointer. Active and retired
+// owners keep the pointer valid through the lifetime of MasterService.
 template <typename T>
 class AtomicBorrowedPtr {
    public:
@@ -825,7 +826,7 @@ class MasterService {
     /**
      * @brief Remove all objects and their replicas across all tenants.
      * @param force If true, skip lease and replication task checks.
-     * @return return the number of objects removed
+     * @return Number of objects removed. A rejected request removes zero.
      */
     long RemoveAll(bool force = false);
 
@@ -833,9 +834,12 @@ class MasterService {
      * @brief Remove all objects and their replicas for a single tenant.
      * @param tenant_id The tenant whose objects should be removed.
      * @param force If true, skip lease and replication task checks.
-     * @return return the number of objects removed
+     * @return Number of objects removed. A rejected request removes zero.
      */
     long RemoveAll(const TenantId& tenant_id, bool force = false);
+    tl::expected<long, ErrorCode> RemoveAllWithStatus(bool force);
+    tl::expected<long, ErrorCode> RemoveAllWithStatus(const TenantId& tenant_id,
+                                                      bool force);
 
     // Update existing objects without transferring data. Results follow input
     // order; batches are not atomic. A zero TTL clears the soft pin.
@@ -1288,6 +1292,8 @@ class MasterService {
     // Tolerant legacy snapshot restore (#3760), one phase per method so each
     // stays single-purpose.
     struct LegacyRestoreContext;
+    bool ShouldDiscardStandbyDfsReplica(
+        const DistributedFSDescriptor& descriptor) const;
     void NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
                                     const StandbyObjectEntry& entry,
                                     const char* reason);
@@ -1746,10 +1752,10 @@ class MasterService {
         std::optional<int64_t> invalidated_bucket_id = std::nullopt,
         double low_utilization_threshold = -1.0,
         int low_utilization_eviction_limit = -1,
-        int low_utilization_attempt_limit = -1);
+        int low_utilization_attempt_limit = -1,
+        const ImmutableBucketAllocator* expected_allocator = nullptr,
+        bool respect_lease = false);
     bool TryRecoverDfsSpaceAfterAllocationFailure();
-    tl::expected<bool, ErrorCode> IsDfsBucketDataFilePresent(
-        int64_t bucket_id) const;
     // Shard-mode per-key eviction (unchanged behaviour).
     void RunShardDfsEviction();
     enum class DfsInitResult {
@@ -1758,12 +1764,41 @@ class MasterService {
         kRetryableFailure,
         kPermanentFailure,
     };
-    // Rebuilds allocator state from bucket metadata and, when
-    // `rebuild_metadata` is true, re-registers the recovered DFS replicas as
-    // COMPLETE so a restarted master can serve them. Recovery always runs,
-    // including retry initialization and snapshot mode, because allocator
-    // state is required before allocation, free, or eviction can proceed.
-    void RestoreRecoveredDfsReplicas(bool rebuild_metadata);
+    // DFS access depends on allocator preparation and, on non-HA startup,
+    // registration of recovered bucket replicas.
+    enum class DfsRecoveryPhase : uint8_t {
+        kInactive,
+        kPreparing,
+        kRegistering,
+        kComplete,
+        kReadOnly,
+        kUnavailable,
+    };
+    struct DfsBucketRecovery;
+    void SetDfsBucketRecoveryPhase(DfsRecoveryPhase phase);
+    void RecordDfsBucketRecoveryOutcome(ErrorCode error,
+                                        size_t skipped_at_deadline = 0);
+    void RetryDfsBucketRecovery();
+    void StartDfsBucketRecovery(
+        std::shared_ptr<ImmutableBucketAllocator> allocator,
+        bool rebuild_metadata, const DistributedStorageConfig& config,
+        bool reinitialize = false);
+    bool StopDfsBucketRecovery(bool drain_preparation = false);
+    void RunDfsBucketRecovery(
+        const std::shared_ptr<DfsBucketRecovery>& recovery,
+        std::stop_token stop, bool rebuild_metadata);
+    std::optional<size_t> RegisterRecoveredDfsReplicas(
+        DfsBucketRecovery& recovery, std::stop_token stop, bool rebuild_metadata);
+    bool DfsBucketMetadataRecoveryPending() const;
+    void RecordDfsRecoveryWrite(const ObjectIdentity& object_id);
+    bool MayHaveBeenWrittenDuringDfsRecovery(const std::string& key) const;
+    void ReleaseDfsRecoveryWritesIfFinished();
+    bool DfsRecoveryDiscardPending(const std::string& key) const;
+    bool DfsRecoveryDiscardsPending() const;
+    bool DfsRecoveryCleanupUnsafe() const;
+    uint8_t DfsAccessMask() const;
+    bool DfsReadAllowed() const { return (DfsAccessMask() & 1) != 0; }
+    bool DfsWriteAllowed() const { return (DfsAccessMask() & 2) != 0; }
     bool PrepareDfsRootForInitialization(
         const DistributedStorageConfig& dfs_config);
     bool ValidateDfsRootFilesystem(const std::string& root,
@@ -1792,6 +1827,7 @@ class MasterService {
     // Eviction thread function
     void EvictionThreadFunc();
     void DfsEvictionThreadFunc();
+    void FlushDfsMetadata();
     void NofHeartbeatThreadFunc();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -1908,7 +1944,12 @@ class MasterService {
         10;  // 10 ms sleep between eviction checks
 
     std::mutex invalidated_dfs_buckets_mutex_;
-    std::unordered_set<int64_t> invalidated_dfs_buckets_;
+    struct DfsBucketInvalidation {
+        const ImmutableBucketAllocator* allocator = nullptr;
+        uint8_t failures = 0;
+        std::chrono::steady_clock::time_point retry_at{};
+    };
+    std::unordered_map<int64_t, DfsBucketInvalidation> invalidated_dfs_buckets_;
 
     // Task cleanup thread related members
     std::thread task_cleanup_thread_;
@@ -1980,6 +2021,15 @@ class MasterService {
               ns_(service_->namespaces_.Lookup(tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
+
+        struct TryCreateKey {};
+        MetadataAccessorRW(MasterService* service, const TenantId& tenant_id,
+                           std::string_view key, TryCreateKey)
+            : service_(service),
+              ns_(&service_->namespaces_.GetOrCreate(tenant_id)),
+              guard_(ns_->objects.TryWriteKey(key)) {}
+
+        bool HoldsKey() const { return guard_.has_value(); }
 
         MetadataAccessorRW(const MetadataAccessorRW&) = delete;
         MetadataAccessorRW& operator=(const MetadataAccessorRW&) = delete;
@@ -2363,13 +2413,13 @@ class MasterService {
     // Chosen by configuration at startup: ShardAllocator (SHARD, the
     // default) or ImmutableBucketAllocator (BUCKET). The master only ever talks
     // to it through DfsAllocatorInterface.
-    std::unique_ptr<DfsAllocatorInterface> dfs_allocator_owner_;
+    std::shared_ptr<DfsAllocatorInterface> dfs_allocator_owner_;
     // Allocators replaced after a DFS root generation change remain alive
     // until service shutdown. Some maintenance paths borrow allocator pointers
     // without master_state_mutex_; retirement makes the old object inert, while
     // retaining ownership prevents those already-running paths from observing
     // a dangling pointer.
-    std::vector<std::unique_ptr<DfsAllocatorInterface>> retired_dfs_allocators_;
+    std::vector<std::shared_ptr<DfsAllocatorInterface>> retired_dfs_allocators_;
     AtomicBorrowedPtr<DfsAllocatorInterface> dfs_allocator_;
     // Non-owning downcast of dfs_allocator_, set only in BUCKET mode. Used for
     // the bucket-specific lifecycle calls (MarkCommitted, two-phase eviction,
@@ -2388,13 +2438,14 @@ class MasterService {
     std::thread dfs_retry_thread_;
     std::mutex dfs_retry_mutex_;
     std::condition_variable dfs_retry_cv_;
-    std::mutex dfs_root_guard_mutex_;
+    mutable std::mutex dfs_root_guard_mutex_;
     std::string dfs_root_guard_path_;
     std::string dfs_root_guard_identity_;
     uint64_t dfs_root_guard_device_{0};
     uint64_t dfs_root_guard_inode_{0};
     bool dfs_root_guard_ready_{false};
-    bool dfs_root_recovery_needed_{false};
+    // Writeback rechecks this after acquiring the allocator's I/O locks.
+    std::atomic<bool> dfs_root_recovery_needed_{false};
     bool dfs_root_identity_repair_pending_{false};
     bool dfs_root_replacement_lost_data_{false};
     std::atomic<bool> dfs_root_recovery_in_progress_{false};
@@ -2437,7 +2488,25 @@ class MasterService {
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
 
+    class MasterStateWriterWait {
+       public:
+        explicit MasterStateWriterWait(std::atomic<size_t>& waiting)
+            : waiting_(waiting) {
+            waiting_.fetch_add(1);
+        }
+        ~MasterStateWriterWait() { waiting_.fetch_sub(1); }
+
+        MasterStateWriterWait(const MasterStateWriterWait&) = delete;
+        MasterStateWriterWait& operator=(const MasterStateWriterWait&) = delete;
+
+       private:
+        std::atomic<size_t>& waiting_;
+    };
+
+    std::unique_lock<std::shared_mutex> LockMasterStateExclusively();
+
     mutable std::shared_mutex master_state_mutex_;
+    std::atomic<size_t> master_state_waiting_writers_{0};
 
     // Unmount and offboarding take this shared before master_state_mutex_
     // and hold it through UNMOUNT submission. Offboarding also holds it
@@ -2925,6 +2994,40 @@ class MasterService {
     };
 
     DfsEvictionWorkerPool dfs_eviction_worker_pool_;
+
+    // The preparation thread owns an allocator and its context. Only this
+    // coordinator and its joined registration workers can access the Master.
+    std::mutex dfs_recovery_lifecycle_mutex_;
+    std::mutex dfs_recovery_publish_mutex_;
+    std::atomic<DfsRecoveryPhase> dfs_recovery_phase_{
+        DfsRecoveryPhase::kInactive};
+    std::atomic<bool> dfs_recovery_rebuild_metadata_{false};
+    std::atomic<size_t> dfs_recovery_consecutive_failures_{0};
+    // Deadline cleanup serializes with Put admission and completion without
+    // waiting on individual object locks held by other requests.
+    std::shared_mutex dfs_deadline_discard_mutex_;
+    // The Bloom filter is allocated on the first recovery-period write and
+    // survives same-root retries. Keys outlive the object-table entries.
+    static constexpr size_t kDfsRecoveryWriteFilterBytes = 128u * 1024u * 1024u;
+    mutable std::shared_mutex dfs_recovery_writes_mutex_;
+    std::unique_ptr<uint64_t[], decltype(&std::free)>
+        dfs_recovery_write_filter_{nullptr, &std::free};
+    size_t dfs_recovery_write_filter_bits_set_ = 0;
+    std::atomic<bool> dfs_recovery_has_writes_{false};
+    // Owned by the DFS root guard thread.
+    std::chrono::steady_clock::time_point dfs_recovery_retry_at_{};
+    std::chrono::seconds dfs_recovery_retry_interval_{5};
+    std::shared_ptr<DfsBucketRecovery> dfs_bucket_recovery_;
+    std::function<void(std::chrono::steady_clock::time_point, std::string_view)>
+        dfs_registration_group_hook_for_testing_;
+    // The coordinator starts preparation. Stop joins the coordinator before
+    // touching this handle; root maintenance may poll, destruction must drain.
+    std::jthread dfs_bucket_prepare_thread_;
+    std::jthread dfs_bucket_recovery_thread_;
+    // Allocators notify this worker through a weak reference. Stop it before
+    // destroying the active and retired allocators it can borrow.
+    const std::shared_ptr<BackgroundWorker> dfs_metadata_flush_worker_ =
+        std::make_shared<BackgroundWorker>([this] { FlushDfsMetadata(); });
 };
 
 }  // namespace mooncake
