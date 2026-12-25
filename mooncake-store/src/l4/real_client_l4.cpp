@@ -71,6 +71,7 @@
 #endif
 
 #include "l4/dfs_h2d_stream_pool.h"
+#include "prepared_unified_buffer.h"
 #include "l4/real_client_read_internal.h"
 
 namespace mooncake {
@@ -362,8 +363,17 @@ class RealClient::DfsAsyncScatterContext {
         active_devices_.reserve(device_operations.size());
         for (const auto &[target, operation_indices] : device_operations) {
             ActiveDevice active;
+            const auto acquire_start =
+                collect_metrics_ ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
             active.lease =
                 stream_pool_.Acquire(target.device, target.device_id);
+            if (collect_metrics_) {
+                stream_acquire_us_ +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - acquire_start)
+                        .count();
+            }
             if (!active.lease) {
                 for (size_t operation_index : operation_indices) {
                     MarkFailed(operation_index);
@@ -492,6 +502,7 @@ class RealClient::DfsAsyncScatterContext {
     size_t host_copy_ranges() const { return host_copy_ranges_; }
     size_t device_copy_ranges() const { return device_copy_ranges_; }
     size_t h2d_ext_batches() const { return h2d_ext_batches_; }
+    uint64_t stream_acquire_us() const { return stream_acquire_us_; }
 
    private:
     static bool IsUsableRegion(const RealClient::WritableBufferRegion &region) {
@@ -578,6 +589,7 @@ class RealClient::DfsAsyncScatterContext {
     size_t host_copy_ranges_ = 0;
     size_t device_copy_ranges_ = 0;
     size_t h2d_ext_batches_ = 0;
+    uint64_t stream_acquire_us_ = 0;
 };
 
 
@@ -833,6 +845,44 @@ std::string RealClient::dfs_prefetch_arena_status() const {
     return prefetch_arena_available_.load(std::memory_order_acquire)
                ? "ready"
                : "disabled";
+}
+
+int RealClient::prepare_dfs_unified_buffer(int32_t device_id,
+                                           int64_t size_bytes) {
+    // The unified buffer is only worth preparing when this process will serve
+    // DFS. Everything here is best effort: a failure leaves the existing
+    // late-allocation path in place, so a caller can log and continue.
+    const int status = PrepareDfsUnifiedBuffer(device_id, size_bytes);
+    if (status != 0) return status;
+
+    (void)warmup_dfs_h2d(device_id);
+    return 0;
+}
+
+int RealClient::warmup_dfs_h2d(int32_t device_id) {
+    std::shared_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
+    if (dfs_read_shutting_down_) return -1;
+    if (!dfs_h2d_stream_pool_ || !file_storage_ ||
+        !file_storage_->HasPinnedRestoreArena()) {
+        return 0;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto *hip = device::GetAcceleratorRegistry().GetDevice(
+        device::AcceleratorVendor::kHip);
+    const auto *alias = file_storage_->UnifiedBufferDeviceAddress();
+    if (!hip || !alias || device_id < 0) return -1;
+    auto lease = dfs_h2d_stream_pool_->Acquire(hip, device_id);
+    if (!lease) return -1;
+    const bool warmed =
+        lease->Warmup(alias, file_storage_->UnifiedBufferCapacity());
+    LOG(INFO) << "DFS H2D thread warm-up: device=" << device_id
+              << " streams=" << lease->stream_count()
+              << " success=" << warmed
+              << " elapsed_us="
+              << std::chrono::duration_cast<std::chrono::microseconds>(
+                     std::chrono::steady_clock::now() - start)
+                     .count();
+    return warmed ? 0 : -1;
 }
 
 std::shared_ptr<BufferHandle> RealClient::AllocatePrefetchArenaRegion(
@@ -1844,6 +1894,8 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             << ", host_copy_ranges=" << async_scatter.host_copy_ranges()
             << ", device_copy_ranges=" << async_scatter.device_copy_ranges()
             << ", h2d_ext_batches=" << async_scatter.h2d_ext_batches()
+            << ", scatter_stream_acquire_us="
+            << async_scatter.stream_acquire_us()
             << ", scatter_plan_us=" << scatter_plan_us
             << ", scatter_submit_us=" << scatter_submit_us
             << ", scatter_sync_us=" << scatter_sync_us

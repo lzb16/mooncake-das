@@ -67,6 +67,11 @@ class RealClient::DfsH2dStreamPool {
             return state_->handle != nullptr ? state_->stream_count : 0;
         }
 
+        bool Warmup(const void *alias, size_t size) {
+            return ext::AheProvider::Instance().Warmup(
+                state_->handle, alias, size);
+        }
+
         bool Submit(const mooncake_ahe_copy_range *ranges, size_t range_count,
                     uint32_t stream_key) {
             if (state_->handle == nullptr) return false;
