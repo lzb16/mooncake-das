@@ -37,9 +37,11 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
 
     // Reject removed interface options instead of silently accepting old
     // profiles.
-    constexpr std::array<std::string_view, 19> keys{
+    constexpr std::array<std::string_view, 21> keys{
         "io_depth",
         "enable_direct_dram_io",
+        "enable_shared_window",
+        "max_active_batchgets",
         "enable_fg_priority",
         "max_consecutive_fg_chunks",
         "chunks_per_dispatch",
@@ -68,6 +70,8 @@ tl::expected<void, ErrorCode> OverlayFromYaml(const std::string& path,
 
     OverlayValue(root, "io_depth", config.io_depth);
     OverlayValue(root, "enable_direct_dram_io", config.enable_direct_dram_io);
+    OverlayValue(root, "enable_shared_window", config.enable_shared_window);
+    OverlayValue(root, "max_active_batchgets", config.max_active_batchgets);
     OverlayValue(root, "enable_fg_priority", config.enable_fg_priority);
     OverlayValue(root, "max_consecutive_fg_chunks", config.max_consecutive_fg_chunks);
     OverlayValue(root, "chunks_per_dispatch", config.chunks_per_dispatch);
@@ -105,7 +109,7 @@ bool CmxConfig::Validate() const {
         return false;
     }
     if (!io_depth || !max_consecutive_fg_chunks || !chunks_per_dispatch ||
-        !submit_batch_size) return false;
+        !submit_batch_size || !max_active_batchgets) return false;
     const uint64_t timeout_limit =
         static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1000000);
     if (operation_timeout_ms == 0 || operation_timeout_ms > timeout_limit) {
@@ -140,6 +144,10 @@ tl::expected<CmxConfig, ErrorCode> LoadCmxConfig(
         Variables::MOONCAKE_CMX_CHUNKS_PER_DISPATCH, config.chunks_per_dispatch);
     config.max_consecutive_fg_chunks = Environ::ReadOr(
         Variables::MOONCAKE_CMX_MAX_CONSECUTIVE_FG_CHUNKS, config.max_consecutive_fg_chunks);
+    config.enable_shared_window = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_ENABLE_SHARED_WINDOW, config.enable_shared_window);
+    config.max_active_batchgets = Environ::ReadOr(
+        Variables::MOONCAKE_CMX_MAX_ACTIVE_BATCHGETS, config.max_active_batchgets);
     config.enable_direct_dram_io = Environ::ReadOr(
         Variables::MOONCAKE_CMX_ENABLE_DIRECT_DRAM_IO,
         config.enable_direct_dram_io);

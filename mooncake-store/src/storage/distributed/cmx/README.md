@@ -76,6 +76,8 @@ and `DistributedStorageBackend` (`DistributedStorageMode::kObjectStorage`).
   worker_id: worker-0
   io_depth: 16
   enable_direct_dram_io: false
+  enable_shared_window: false
+  max_active_batchgets: 4
   enable_fg_priority: false
   max_consecutive_fg_chunks: 4
   chunks_per_dispatch: 1
@@ -193,3 +195,35 @@ With direct I/O disabled the advertised maximum remains capped by staging size.
 Detailed logs report `span=0` for direct chunks. `window_splits`, `path_splits`
 and `capacity_splits` count cuts due to the object window, a path change or
 staging capacity, in that precedence order. The final chunk is not a split.
+
+## Shared Direct LOAD window (opt-in)
+
+Set `MOONCAKE_CMX_ENABLE_DIRECT_DRAM_IO=true` and
+`MOONCAKE_CMX_ENABLE_SHARED_WINDOW=true` (default false). The shared path
+requires an entirely direct L4 FG or PF read. Mixed/staged batches, SAVE,
+registration, and control work remain ordered barriers. The owner finishes
+prior shared reads before running a barrier; later reads cannot bypass it.
+
+- `submit_batch_size` bounds descriptors per LOAD. `max_inflight_batches`
+  bounds outstanding public operations across *all* active reads, capped by
+  effective depth (zero uses effective depth). No fixed LOAD chunk drains.
+- `MOONCAKE_CMX_MAX_ACTIVE_BATCHGETS` (default 4, minimum 1) limits distinct
+  requests with outstanding operations. At capacity, a newly selected request
+  can cause refilling to pause until a request releases its last slot. Use 1
+  to exclude cross-request overlap. Same-class requests rotate after submit.
+- With FG priority, `max_consecutive_fg_chunks` counts accepted **operations**
+  on this path, not chunks. `chunks_per_dispatch` applies only to legacy work.
+- One `operation_timeout_ms` budget per shared request starts before enqueue.
+  Timeout stops refill and cancels that request. The caller waits for terminal
+  delivery or client quarantine after `close_timeout_ms`. Quarantine retains
+  participating view leases until process exit. Group I/O errors retry singles
+  within the same window/deadline after the group terminal is consumed.
+
+`CMX_PERF_BATCH shared=1` reports zero fixed chunks; `wait_ns` ends at first
+submit and `exec_ns` is request elapsed time after that, **not** exclusive CPU
+or Owner time. Use `CMX_PERF_WINDOW` for non-overlapping Owner intervals,
+including Poll, sleep, CPU, peak outstanding requests/operations/bytes and
+operation time integral. `cross` counts refills by a different request using
+FIFO completion credits. Offline results separate `:shared` groups and aggregate
+`shared_windows` by process and driver. Compare off/1/4 at the same depth,
+width, workload and logging level; repeat with prefetch enabled and disabled.

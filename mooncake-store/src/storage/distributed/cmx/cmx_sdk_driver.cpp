@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <future>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -77,6 +79,7 @@ class DedicatedWorkerThread {
         std::function<void()> run;
         ReadClass kind = ReadClass::Other;
         cmx_perf::Chunk* stats = nullptr;
+        bool admission = false;
     };
    public:
     DedicatedWorkerThread() = default;
@@ -156,6 +159,28 @@ class DedicatedWorkerThread {
         return future.get();
     }
 
+    // Admission and barriers share a FIFO. Only the Owner executes callbacks.
+    bool PostRead(std::function<void()> admit) {
+        {
+            std::lock_guard lock(mutex_);
+            if (!running_ || stop_) return false;
+            queue_.push_back({std::move(admit), ReadClass::Other, nullptr, true});
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    // Configured before Start. While active, the pump owns client_poll.
+    std::function<bool()> active;
+    std::function<void()> pump;
+
+    void WaitForRead(std::chrono::steady_clock::time_point until) {
+        std::unique_lock lock(mutex_);
+        cv_.wait_until(lock, until, [&] {
+            return !queue_.empty() && queue_.front().admission;
+        });
+    }
+
     void SetPriorityLimit(uint32_t limit) {
         std::lock_guard lock(mutex_);
         policy_ = cmx::ReadPolicy(limit);
@@ -185,10 +210,18 @@ class DedicatedWorkerThread {
 
    private:
     void RunLoop() {
+        size_t admissions = 0;
         while (true) {
             std::function<void()> task;
             {
                 std::unique_lock lock(mutex_);
+                if (active && active() && (queue_.empty() || !queue_.front().admission ||
+                                           admissions >= 8)) {
+                    admissions = 0;
+                    lock.unlock();
+                    pump();
+                    continue;
+                }
                 cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
                 if (stop_ && queue_.empty()) {
                     return;
@@ -196,6 +229,7 @@ class DedicatedWorkerThread {
                 auto next = policy_.Select(queue_.begin(), queue_.end());
                 if (next != queue_.begin() && next->kind == ReadClass::Foreground &&
                     next->stats) next->stats->promoted = true;
+                admissions = next->admission ? admissions + 1 : 0;
                 task = std::move(next->run);
                 queue_.erase(next);
             }
@@ -449,6 +483,10 @@ class CmxClientSdkDriver final : public CmxDriver {
             return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
         }
 
+        if (config_.enable_shared_window && config_.enable_direct_dram_io) {
+            data_owner_.active = [this] { return !reads_.empty(); };
+            data_owner_.pump = [this] { PumpReads(); };
+        }
         data_owner_.Start();
         meta_owner_.Start();
 
@@ -604,8 +642,13 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto* target = config_.enable_direct_dram_io
                                  ? cmx::unified_target : nullptr;
         Leases leases;
+        bool shared = false;
         auto chunks = PlanChunks(requests, items, results, target, leases,
-                                 read_objects_, false);
+                                 read_objects_, false, &shared);
+        if (shared) {
+            return SharedGet(requests, std::move(items), std::move(results),
+                             std::move(leases), *target, started, batch, context);
+        }
         DispatchChunks(batch, context, totals, requests, results, chunks,
                        read_objects_, cmx::read_class, [&](const auto& chunk) {
                            ExecuteGetChunkOnDataOwner(
@@ -674,6 +717,370 @@ class CmxClientSdkDriver final : public CmxDriver {
         Split split = Split::End;
     };
 
+    // Only the Owner touches the request list and operation map. The caller
+    // synchronously joins the promise, so its request span remains valid.
+    using Clock = std::chrono::steady_clock;
+    struct SharedRead {
+        std::span<const CmxIoRequest> requests;
+        std::vector<ChunkItem> items;
+        CmxIoResults results;
+        std::unique_ptr<Leases> leases;
+        std::vector<size_t> failed;
+        std::deque<size_t> retry;
+        ReadClass kind;
+        uint64_t id = 0;
+        Clock::time_point deadline, drain;
+        size_t next = 0, outstanding = 0;
+        bool cancelling = false;
+        cmx_perf::Chunk stats;
+        std::promise<void> done;
+
+        bool Ready() const {
+            return !cancelling && (next < items.size() || !retry.empty());
+        }
+        void Fail(ErrorCode error) {
+            for (const auto& i : items)
+                if (!results[i.req_index]) results[i.req_index] = tl::make_unexpected(error);
+        }
+        void FinishGroup(size_t first, size_t count, int32_t rc) {
+            if (cancelling) return;
+            if (rc == CMX_E_IO && count > 1) {
+                ++stats.fallbacks;
+                for (size_t i = first; i < first + count; ++i) retry.push_back(i);
+                return;
+            }
+            for (size_t i = first; i < first + count; ++i) {
+                const auto idx = items[i].req_index;
+                if (rc == CMX_OK) {
+                    results[idx] = {};
+                    ++stats.direct_objects;
+                    stats.direct_bytes += requests[idx].size;
+                } else {
+                    if (rc == CMX_E_IO) failed.push_back(idx);
+                    results[idx] = tl::make_unexpected(MapCmxResult(rc, false, true));
+                }
+            }
+        }
+    };
+    struct WindowOp {
+        SharedRead* read;
+        size_t first, count;
+        uint64_t bytes;
+    };
+    using Reads = std::list<std::shared_ptr<SharedRead>>;
+    Reads reads_;
+    std::unordered_map<uint64_t, WindowOp> window_;
+    std::vector<CmxKvbIoDescC> descriptors_;
+    std::array<CmxKvbCompletionC, 64> terminals_{};
+    uint32_t fg_streak_ = 0;
+    bool busy_ = false;
+    struct WindowStats {
+        uint64_t start = 0, last = 0, area = 0, peak = 0, active_peak = 0;
+        uint64_t bytes = 0, peak_bytes = 0, refill = 0, cross = 0;
+        uint64_t polls = 0, empty = 0, poll_ns = 0, sleep_ns = 0;
+        uint64_t cpu_start = 0;
+        std::deque<uint64_t> returned_slots;
+    } ws_;
+
+    CmxIoResults SharedGet(std::span<const CmxIoRequest> requests,
+                           std::vector<ChunkItem> items, CmxIoResults results,
+                           Leases leases, const cmx::UnifiedIoTarget& target,
+                           uint64_t started, uint64_t batch, cmx_perf::Context context) {
+        auto r = std::make_shared<SharedRead>();
+        r->requests = requests;
+        r->items = std::move(items);
+        r->results = std::move(results);
+        r->leases = std::make_unique<Leases>(std::move(leases));
+        r->kind = cmx::read_class;
+        r->deadline = Clock::now() + std::chrono::milliseconds(config_.operation_timeout_ms);
+        r->stats.queued = perf_id_ ? cmx_perf::Now() : 0;
+        r->stats.ops = r->items.size();
+        r->stats.depth = read_ops_;
+        r->stats.previous = r->stats.queued;
+        r->id = batch;
+        auto future = r->done.get_future();
+        if (!data_owner_.PostRead([this, r, &target] {
+                if (initialized_.load() && !quarantined_.load() &&
+                    unified_handle_ && MatchesPool(target)) {
+                    try {
+                        reads_.push_back(r);
+                        return;
+                    } catch (...) {
+                        r->done.set_exception(std::current_exception());
+                        return;
+                    }
+                }
+                r->Fail(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                r->done.set_value();
+            })) {
+            r->Fail(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        } else {
+            future.get();
+        }
+        if (!r->failed.empty() && !quarantined_.load() && !r->cancelling)
+            DisambiguateGetFailures(requests, r->failed, r->results);
+        if (perf_id_) {
+            auto& c = r->stats;
+            c.end = c.resumed = cmx_perf::Now();
+            c.start = c.first_submit ? c.first_submit : c.end;
+            for (size_t i = 0; i < requests.size(); ++i) {
+                c.bytes += requests[i].size;
+                if (!r->results[i]) ++c.errors;
+            }
+            cmx_perf::Totals totals;
+            totals.Add(c);
+            totals.chunks = 0;
+            LogBatch(batch, context, started, requests.size(), 0, totals);
+        }
+        return std::move(r->results);
+    }
+
+    // One list preserves arrival order when priority is off. The first
+    // runnable member of each class is the head of its logical queue.
+    Reads::iterator PickRead() {
+        auto fg = reads_.end(), pf = reads_.end();
+        size_t active = 0;
+        for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+            const auto& r = **it;
+            if (r.outstanding) ++active;
+            if (!r.Ready()) continue;
+            auto& head = r.kind == ReadClass::Foreground ? fg : pf;
+            if (head == reads_.end()) head = it;
+        }
+        if (perf_id_) ws_.active_peak = std::max<uint64_t>(ws_.active_peak, active);
+        auto chosen = fg;
+        if (!config_.enable_fg_priority) {
+            chosen = std::find_if(reads_.begin(), reads_.end(),
+                                  [](const auto& r) { return r->Ready(); });
+        } else if (fg == reads_.end() || (pf != reads_.end() &&
+                   fg_streak_ >= config_.max_consecutive_fg_chunks)) {
+            chosen = pf;
+        }
+        // At saturation leave returning slots free until the selected request
+        // can enter. This also admits an FG behind a full set of PF readers.
+        if (chosen != reads_.end() && !(**chosen).outstanding &&
+            active >= config_.max_active_batchgets) return reads_.end();
+        return chosen;
+    }
+
+    void WindowTick() {
+        if (!perf_id_) return;
+        const auto now = cmx_perf::Now();
+        if (!ws_.start) {
+            ws_.start = now;
+            ws_.cpu_start = cmx_perf::CpuNow();
+        }
+        ws_.area += (now - ws_.last) * window_.size();
+        ws_.last = now;
+        ws_.peak = std::max<uint64_t>(ws_.peak, window_.size());
+    }
+
+    void SubmitRead(Reads::iterator it) {
+        auto& r = **it;
+        const bool retry = !r.retry.empty();
+        const auto first = retry ? r.retry.front() : r.next;
+        const auto n = retry ? size_t{1} :
+            std::min<size_t>(submit_size_, r.items.size() - first);
+        descriptors_.resize(n);
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& req = r.requests[r.items[first + i].req_index];
+            descriptors_[i] = {MakeCmxKvbId(req.provider_key), unified_handle_,
+                reinterpret_cast<uintptr_t>(req.slices.front().ptr) - unified_pool_->base,
+                0, req.size, req.size};
+            bytes += req.size;
+        }
+        const auto ms = RemainingTimeoutMs(r.deadline);
+        if (!ms) return;
+        uint64_t id = 0;
+        auto& stats = r.stats;
+        const auto begin = perf_id_ ? cmx_perf::Now() : 0;
+        const auto rc = api_.kvb_load_v1(client_.load(), descriptors_.data(),
+                                         static_cast<uint32_t>(n), ms, &id);
+        if (perf_id_) {
+            if (!stats.attempts++) stats.first_submit = begin;
+            stats.last_submit = cmx_perf::Now();
+            stats.submit += stats.last_submit - begin;
+        }
+        if (rc == CMX_E_BUSY) {
+            reads_.splice(reads_.end(), reads_, it);
+            ++stats.busy;
+            busy_ = true;  // Poll before retrying; do not consume the cursor.
+            return;
+        }
+        if (retry) r.retry.pop_front();
+        else r.next += n;
+        reads_.splice(reads_.end(), reads_, it);
+        if (rc == CMX_E_CLIENT_QUARANTINED || (rc == CMX_OK && !id)) {
+            quarantined_.store(true);
+        } else if (rc != CMX_OK) {
+            r.FinishGroup(first, n, rc);
+        } else {
+            WindowTick();
+            if (!window_.emplace(id, WindowOp{&r, first, n, bytes}).second) {
+                quarantined_.store(true);
+                return;
+            }
+            ++r.outstanding;
+            if (r.kind == ReadClass::Prefetch) fg_streak_ = 0;
+            else if (fg_streak_ < config_.max_consecutive_fg_chunks) ++fg_streak_;
+            if (perf_id_) {
+                stats.Submitted(stats.last_submit, n);
+                ws_.bytes += bytes;
+                ws_.peak_bytes = std::max(ws_.peak_bytes, ws_.bytes);
+                if (!ws_.returned_slots.empty()) {
+                    ++ws_.refill;
+                    if (ws_.returned_slots.front() != r.id) ++ws_.cross;
+                    ws_.returned_slots.pop_front();
+                }
+            }
+        }
+    }
+
+    void AbortWindow() {
+        quarantined_.store(true, std::memory_order_release);
+        window_.clear();
+        ws_ = {};
+        for (auto& r : reads_) {
+            // Unknown DMA: keep every participating allocation until process
+            // exit, including an accepted op whose map insertion threw.
+            (void)r->leases.release();
+            r->Fail(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            r->done.set_value();
+        }
+        reads_.clear();
+        busy_ = false;
+        LOG(ERROR) << "CMX shared LOAD window quarantined; retaining arena views";
+    }
+
+    void ExpireReads() {
+        const auto now = Clock::now();
+        for (auto& r : reads_) {
+            if (r->cancelling) {
+                if (r->outstanding && now >= r->drain) quarantined_.store(true);
+                continue;
+            }
+            if (now < r->deadline && initialized_.load()) continue;
+            r->cancelling = true;
+            r->drain = now + std::chrono::milliseconds(config_.close_timeout_ms);
+            r->Fail(now >= r->deadline ? ErrorCode::RPC_TIMEOUT
+                                       : ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            for (const auto& [id, op] : window_) {
+                if (op.read == r.get() &&
+                    api_.kvb_cancel(client_.load(), id) == CMX_E_CLIENT_QUARANTINED) {
+                    quarantined_.store(true);
+                    return;
+                }
+            }
+        }
+    }
+
+    void RetireReads() {
+        for (auto it = reads_.begin(); it != reads_.end();) {
+            auto& r = **it;
+            if (r.outstanding || r.Ready()) {
+                ++it;
+                continue;
+            }
+            r.done.set_value();  // Last access to caller-owned state.
+            it = reads_.erase(it);
+        }
+    }
+
+    bool PollWindow() {
+        uint32_t count = 0;
+        const auto begin = perf_id_ ? cmx_perf::Now() : 0;
+        const auto rc = api_.client_poll(client_.load(), terminals_.data(),
+                                         terminals_.size(), &count);
+        if (perf_id_) {
+            ws_.poll_ns += cmx_perf::Now() - begin;
+            ++ws_.polls;
+            if (!count) ++ws_.empty;
+        }
+        if (rc != CMX_OK || count > terminals_.size()) {
+            quarantined_.store(true);
+            return false;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& done = terminals_[i];
+            auto it = window_.find(done.op_id);
+            if (it == window_.end() || done.result == CMX_E_CLIENT_QUARANTINED) {
+                quarantined_.store(true);
+                return false;
+            }
+            WindowTick();
+            const auto op = it->second;
+            window_.erase(it);
+            auto& r = *op.read;
+            --r.outstanding;
+            if (perf_id_) {
+                ws_.bytes -= op.bytes;
+                ws_.returned_slots.push_back(r.id);
+                r.stats.Completed(ws_.last, op.count);
+            }
+            if (Clock::now() >= r.deadline && !r.cancelling) {
+                for (size_t n = op.first; n < op.first + op.count; ++n)
+                    r.results[r.items[n].req_index] = tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+            } else {
+                r.FinishGroup(op.first, op.count, done.result);
+            }
+        }
+        return count != 0;
+    }
+
+    // One bounded turn, then check the FIFO again. No callback is run with
+    // the worker queue locked. Legacy tasks never poll a shared operation.
+    void PumpReads() noexcept {
+        try {
+            WindowTick();
+            if (!quarantined_.load()) ExpireReads();
+            if (quarantined_.load()) return AbortWindow();
+            RetireReads();
+            auto next = PickRead();
+            if (!busy_ && next != reads_.end() && window_.size() < read_ops_) {
+                SubmitRead(next);
+                if (quarantined_.load()) return AbortWindow();
+                return;
+            }
+            if (!reads_.empty()) {
+                const bool advanced = PollWindow();
+                if (quarantined_.load()) return AbortWindow();
+                busy_ = false;
+                ExpireReads();
+                if (quarantined_.load()) return AbortWindow();
+                RetireReads();
+                if (!advanced && !reads_.empty()) {
+                    auto until = Clock::now() + std::chrono::microseconds(config_.poll_interval_us);
+                    for (const auto& r : reads_)
+                        until = std::min(until, r->cancelling ? r->drain : r->deadline);
+                    const auto before = perf_id_ ? cmx_perf::Now() : 0;
+                    data_owner_.WaitForRead(until);
+                    if (perf_id_) ws_.sleep_ns += cmx_perf::Now() - before;
+                }
+            }
+            if (reads_.empty()) {
+                if (perf_id_) {
+                    WindowTick();
+                    LOG(INFO) << "CMX_PERF_WINDOW pid=" << getpid() << " driver=" << perf_id_
+                              << " duration_ns=" << ws_.last - ws_.start
+                              << " cpu_ns=" << cmx_perf::CpuNow() - ws_.cpu_start
+                              << " depth=" << read_ops_
+                              << " area_ns=" << ws_.area << " peak=" << ws_.peak
+                              << " active_peak=" << ws_.active_peak
+                              << " peak_bytes=" << ws_.peak_bytes
+                              << " refills=" << ws_.refill << " cross=" << ws_.cross
+                              << " polls=" << ws_.polls << " empty=" << ws_.empty
+                              << " poll_ns=" << ws_.poll_ns << " sleep_ns=" << ws_.sleep_ns;
+                    ws_ = {};
+                }
+                busy_ = false;
+                fg_streak_ = 0;
+            }
+        } catch (...) {
+            AbortWindow();
+        }
+    }
+
     bool IsValidIoRequest(const CmxIoRequest& req) const {
         if (!IsCmxKeyStringSafe(req.provider_key, config_.max_key_size) ||
             req.size == 0 || req.size > MaxValueSize() || req.slices.empty()) {
@@ -709,13 +1116,22 @@ class CmxClientSdkDriver final : public CmxDriver {
     std::vector<std::vector<ChunkItem>> PlanChunks(
         std::span<const CmxIoRequest> requests, std::vector<ChunkItem>& items,
         CmxIoResults& results, const cmx::UnifiedIoTarget* target, Leases& leases,
-        uint64_t max_items, bool write) {
+        uint64_t max_items, bool write, bool* shared = nullptr) {
         bool registered = false;
         if (target) {
             MarkOwnedRanges(*target, requests, items, leases, write);
             if (std::any_of(items.begin(), items.end(), [](const ChunkItem& i) {
                     return i.direct_eligible;
                 })) registered = EnsureDirectPool(*target);
+        }
+        // Mixed requests retain the legacy ordering and staging plan.
+        if (shared && registered && config_.enable_shared_window &&
+            cmx::read_class != ReadClass::Other &&
+            std::all_of(items.begin(), items.end(), [](const auto& item) {
+                return item.direct_eligible;
+            })) {
+            *shared = true;
+            return {};
         }
         // Preserve input order. A registration refusal makes the entire plan
         // staged before any offsets are assigned, never after submission.
@@ -850,6 +1266,7 @@ class CmxClientSdkDriver final : public CmxDriver {
                   << " caller=" << cmx_perf::Tid() << " owner=" << owner_tid_
                   << " depth=" << effective_io_depth_ << " requests=" << requests
                   << " adapter_ns=" << context.adapter_ns << " objects=" << context.objects
+                  << " shared=" << (planned == 0 && t.ops != 0)
                   << " planned=" << planned << " total_ns=" << elapsed << t;
     }
 
@@ -879,6 +1296,8 @@ class CmxClientSdkDriver final : public CmxDriver {
                   << " chunks_per_dispatch=" << config_.chunks_per_dispatch
                   << " submit_batch_size=" << submit_size_
                   << " max_inflight_batches=" << config_.max_inflight_batches
+                  << " enable_shared_window=" << config_.enable_shared_window
+                  << " max_active_batchgets=" << config_.max_active_batchgets
                   << " read_op_limit=" << read_ops_
                   << " read_object_limit=" << read_objects_
                   << " enable_direct_dram_io=" << config_.enable_direct_dram_io;

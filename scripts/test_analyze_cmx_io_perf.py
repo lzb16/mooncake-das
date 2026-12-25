@@ -58,6 +58,18 @@ class PerfTest(unittest.TestCase):
         self.assertEqual(group['capacity_splits'], 1)
         self.assertEqual(group['path_splits'], 3)
 
+    def test_shared_owner_time_not_summed_from_overlapping_reads(self):
+        window = ('CMX_PERF_WINDOW pid=1 driver=1 duration_ns=100 area_ns=150 '
+                  'depth=2 peak=2 active_peak=2 peak_bytes=4096 refills=2 cross=1 '
+                  'polls=4 empty=1 poll_ns=20 sleep_ns=10 cpu_ns=90')
+        result = perf.analyze([window, record(shared=1, planned=0, chunks=0),
+                               record(shared=1, planned=0, chunks=0, batch=2)])
+        self.assertEqual(result['groups']['fg:small:shared']['count'], 2)
+        stats = result['shared_windows']['1:1']
+        self.assertEqual(stats['utilization'], .75)
+        self.assertEqual(stats['avg_inflight'], 1.5)
+        self.assertEqual(stats['duration_ns'], 100)
+
     def test_wait_attribution(self):
         rows = [record('CHUNK', queued=5, start=20, end=30),
                 record('CHUNK', type='pf', batch=2, start=1, end=15),

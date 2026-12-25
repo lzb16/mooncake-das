@@ -88,6 +88,7 @@ def analyze(lines):
     expected = {}
     seen = collections.Counter()
     l4 = collections.defaultdict(list)
+    windows = collections.defaultdict(collections.Counter)
     bad = failed = 0
     for line in lines:
         if 'execute_session_dfs_range_reads: trace_id=' in line:
@@ -99,6 +100,23 @@ def analyze(lines):
                     l4[f'{kind}:{size}'].append(int(x['dfs_read_us']) / 1000)
             except (KeyError, ValueError):
                 bad += 1
+            continue
+        if 'CMX_PERF_WINDOW ' in line:
+            fields = dict(PAIR.findall(line.split('CMX_PERF_WINDOW ', 1)[1]))
+            try:
+                row = {k: int(fields[k]) for k in (
+                    'pid driver duration_ns area_ns depth peak active_peak peak_bytes '
+                    'refills cross polls empty poll_ns sleep_ns cpu_ns').split()}
+            except (KeyError, ValueError):
+                bad += 1
+                continue
+            w = windows[f"{row['pid']}:{row['driver']}"]
+            for name in ('peak', 'active_peak', 'peak_bytes'):
+                w[name] = max(w[name], row[name])
+            for name in ('duration_ns', 'area_ns', 'refills', 'cross', 'polls',
+                         'empty', 'poll_ns', 'sleep_ns', 'cpu_ns'):
+                w[name] += row[name]
+            w['capacity_ns'] += row['duration_ns'] * row['depth']
             continue
         m = MARK.search(line)
         if not m:
@@ -140,8 +158,15 @@ def analyze(lines):
             continue
         n = r['requests']
         size = '771' if n == 771 else ('small' if n < 771 else 'large')
-        groups[f"{r['type']}:{size}"].append(r)
+        mode = ':shared' if fields.get('shared') == '1' else ''
+        groups[f"{r['type']}:{size}{mode}"].append(r)
+    for w in windows.values():
+        if w['duration_ns']:
+            w['avg_inflight'] = w['area_ns'] / w['duration_ns']
+        if w['capacity_ns']:
+            w['utilization'] = w['area_ns'] / w['capacity_ns']
     return {'malformed': bad, 'failed_or_incomplete_batches': failed,
+            'shared_windows': dict(windows),
             'batch_records': len(expected),
             'detail_mismatches': sum(expected.get(k) != seen[k] for k in expected.keys() | seen.keys()) if seen else None,
             'l4_read_ms': {k: dict(count=len(v), **percentiles(v)) for k, v in l4.items()},

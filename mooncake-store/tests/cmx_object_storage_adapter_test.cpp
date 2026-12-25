@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -303,6 +304,8 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
             << "chunks_per_dispatch: 2\n"
             << "submit_batch_size: 8\n"
             << "max_inflight_batches: 4\n"
+            << "enable_shared_window: true\n"
+            << "max_active_batchgets: 3\n"
             << "key_prefix: cmx-l4/\n"
             << "max_value_size: 4194304\n"
             << "staging_buffer_bytes: 8388608\n";
@@ -320,6 +323,8 @@ TEST(CmxConfigTest, LoadsDefaultsAndOverlaysYaml) {
     EXPECT_EQ(loaded->chunks_per_dispatch, 2u);
     EXPECT_EQ(loaded->submit_batch_size, 8u);
     EXPECT_EQ(loaded->max_inflight_batches, 4u);
+    EXPECT_TRUE(loaded->enable_shared_window);
+    EXPECT_EQ(loaded->max_active_batchgets, 3u);
     EXPECT_EQ(loaded->key_prefix, "cmx-l4/");
     EXPECT_EQ(loaded->max_value_size, 4194304ULL);
     EXPECT_EQ(loaded->staging_buffer_bytes, 8388608ULL);
@@ -1426,8 +1431,11 @@ TEST(CmxConfigTest, SchedulingDefaultsAndBounds) {
     EXPECT_EQ(cfg.chunks_per_dispatch, 1u);
     EXPECT_EQ(cfg.submit_batch_size, 1u);
     EXPECT_EQ(cfg.max_inflight_batches, 0u);
+    EXPECT_FALSE(cfg.enable_shared_window);
+    EXPECT_EQ(cfg.max_active_batchgets, 4u);
     ASSERT_TRUE(cfg.Validate());
-    for (auto member : {&CmxConfig::chunks_per_dispatch,
+    for (auto member : {&CmxConfig::max_active_batchgets,
+                        &CmxConfig::chunks_per_dispatch,
                         &CmxConfig::max_consecutive_fg_chunks,
                         &CmxConfig::submit_batch_size}) {
         auto invalid = cfg;
@@ -1534,6 +1542,158 @@ TEST(CmxClientSdkDriverTest, DirectSavePollFailureRetainsWriteSlot) {
     }
     driver->Shutdown();
     EXPECT_FALSE(slot.expired());
+}
+
+TEST(CmxClientSdkDriverTest, SharedWindowRefillsBeforeDrainingAndRetriesBusy) {
+    auto state = std::make_shared<MockCmxClientState>();
+    auto [api, mem] = MakeMockCmxApiAndMemory(state);
+    auto cfg = MakeTestClientV1Config();
+    cfg.enable_direct_dram_io = cfg.enable_shared_window = true;
+    cfg.submit_batch_size = 2;
+    cfg.max_inflight_batches = 2;
+    cfg.max_active_batchgets = 1;
+    auto poll = api.client_poll;
+    api.client_poll = [poll](uint64_t client, CmxKvbCompletionC* out,
+                             uint32_t, uint32_t* count) {
+        return poll(client, out, 1, count);
+    };
+    std::vector<size_t> pending;
+    bool injected = false;
+    auto load = api.kvb_load_v1;
+    api.kvb_load_v1 = [&](uint64_t client, const CmxKvbIoDescC* descs,
+                          uint32_t n, uint32_t ms, uint64_t* op) -> int32_t {
+        pending.push_back(state->completions.size());
+        if (n == 1 && !injected) {
+            injected = true;
+            return CMX_E_BUSY;
+        }
+        return load(client, descs, n, ms, op);
+    };
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    void* raw = nullptr;
+    ASSERT_EQ(::posix_memalign(&raw, 4096, 4096), 0);
+    std::shared_ptr<void> pool(raw, std::free);
+    auto* data = static_cast<char*>(raw);
+    std::vector<std::shared_ptr<BufferHandle>> views{
+        std::make_shared<BufferHandle>(raw, 4096, [pool] {})};
+    cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(raw), 4096, views};
+    cmx::ReadClassScope scope(false, &target);
+    std::vector<CmxIoRequest> reads;
+    for (size_t i = 0; i < 6; ++i) {
+        data[i] = 'a' + i;
+        reads.push_back({"shared-" + std::to_string(i), {{data + i, 1}}, 1});
+    }
+    for (auto& r : driver->BatchPut(reads)) ASSERT_TRUE(r);
+    std::memset(data, '?', 6);
+    for (auto& r : driver->BatchGet(reads)) ASSERT_TRUE(r);
+    EXPECT_EQ(pending, (std::vector<size_t>{0, 1, 1}));
+    EXPECT_EQ(std::string(data, 6), "abcdef");
+    reads[1].provider_key = "missing";
+    std::memset(data, '?', 6);
+    auto results = driver->BatchGet(reads);
+    EXPECT_TRUE(injected);
+    ASSERT_FALSE(results[1]);
+    EXPECT_EQ(results[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(std::string(data, 6), "a?cdef");
+}
+
+TEST(CmxClientSdkDriverTest, SharedTimeoutCancelsAndDrainsBeforeWrite) {
+    auto state = std::make_shared<MockCmxClientState>();
+    auto [api, mem] = MakeMockCmxApiAndMemory(state);
+    auto cfg = MakeTestClientV1Config();
+    cfg.enable_direct_dram_io = cfg.enable_shared_window = true;
+    cfg.operation_timeout_ms = 50;
+    bool drained = false;
+    auto poll = api.client_poll;
+    api.client_poll = [&](uint64_t client, CmxKvbCompletionC* out,
+                          uint32_t cap, uint32_t* count) -> int32_t {
+        if (state->load_calls && !state->cancel_calls) {
+            *count = 0;
+            return CMX_OK;
+        }
+        const auto rc = poll(client, out, cap, count);
+        if (state->cancel_calls && *count) drained = true;
+        return rc;
+    };
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    void* raw = nullptr;
+    ASSERT_EQ(::posix_memalign(&raw, 4096, 4096), 0);
+    std::shared_ptr<void> pool(raw, std::free);
+    std::vector<std::shared_ptr<BufferHandle>> views{
+        std::make_shared<BufferHandle>(raw, 4096, [pool] {})};
+    cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(raw), 4096, views};
+    cmx::ReadClassScope scope(false, &target);
+    std::vector<CmxIoRequest> requests{{"timeout", {{raw, 1}}, 1}};
+    auto results = driver->BatchGet(requests);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::RPC_TIMEOUT);
+    EXPECT_EQ(state->cancel_calls, 1u);
+    EXPECT_TRUE(drained);
+    *static_cast<char*>(raw) = 'X';
+    EXPECT_TRUE(driver->BatchPut(requests)[0]);
+}
+
+TEST(CmxClientSdkDriverTest, SharedWindowRoutesConcurrentPrefetchAndForeground) {
+    auto state = std::make_shared<MockCmxClientState>();
+    state->delay_completion_until_poll = true;
+    auto [api, mem] = MakeMockCmxApiAndMemory(state);
+    auto cfg = MakeTestClientV1Config();
+    cfg.enable_direct_dram_io = cfg.enable_shared_window = true;
+    cfg.enable_fg_priority = true;
+    cfg.operation_timeout_ms = 2000;
+    std::promise<void> submitted;
+    auto ready = submitted.get_future();
+    bool notified = false, overlapped = false;
+    auto poll = api.client_poll;
+    api.client_poll = [&](uint64_t client, CmxKvbCompletionC* out,
+                          uint32_t cap, uint32_t* count) -> int32_t {
+        if (state->load_calls == 1 && state->cancel_calls == 0) {
+            if (!notified) {
+                notified = true;
+                submitted.set_value();
+            }
+            *count = 0;
+            return CMX_OK;
+        }
+        if (state->completions.size() == 2) overlapped = true;
+        return poll(client, out, cap, count);
+    };
+    auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem);
+    ASSERT_TRUE(created);
+    auto driver = std::move(*created);
+    ASSERT_TRUE(driver->Init());
+    void* raw = nullptr;
+    ASSERT_EQ(::posix_memalign(&raw, 4096, 8192), 0);
+    std::shared_ptr<void> pool(raw, std::free);
+    auto* data = static_cast<char*>(raw);
+    data[0] = 'A';
+    data[4096] = 'B';
+    std::vector<CmxIoRequest> writes{{"pf", {{data, 1}}, 1},
+                                     {"fg", {{data + 4096, 1}}, 1}};
+    for (auto& r : driver->BatchPut(writes)) ASSERT_TRUE(r);
+    data[0] = data[4096] = '?';
+    auto read = [&](size_t i) {
+        std::vector<std::shared_ptr<BufferHandle>> views{
+            std::make_shared<BufferHandle>(data + i * 4096, 4096, [pool] {})};
+        cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(raw), 8192, views};
+        cmx::ReadClassScope scope(i == 0, &target);
+        return driver->BatchGet(std::span<const CmxIoRequest>(&writes[i], 1));
+    };
+    auto pf = std::async(std::launch::async, read, 0);
+    ASSERT_EQ(ready.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    auto fg = read(1);
+    auto result = pf.get();
+    ASSERT_TRUE(result[0]);
+    ASSERT_TRUE(fg[0]);
+    EXPECT_TRUE(overlapped);
+    EXPECT_EQ(data[0], 'A');
+    EXPECT_EQ(data[4096], 'B');
 }
 
 TEST(CmxClientSdkDriverTest, UnifiedDramLoadUsesPoolAndPreservesFixedWindows) {
@@ -1738,6 +1898,7 @@ TEST(CmxClientSdkDriverTest, FailedDirectPollPinsViewAfterShutdown) {
     auto state = std::make_shared<MockCmxClientState>();
     auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
     auto cfg = MakeTestClientV1Config();
+    cfg.enable_shared_window = true;
     cfg.enable_direct_dram_io = true;
     auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
     ASSERT_TRUE(created);
