@@ -1298,6 +1298,93 @@ TEST(ImmutableBucketAllocatorTest, DestructorFlushesDeferredTombstones) {
     EXPECT_FALSE(recovered.GetBucketIdForKey("gone").has_value());
 }
 
+TEST(ImmutableBucketAllocatorTest, RolloverOnlyPersistsTheNewlySealedBucket) {
+    for (int ready : {0, 1}) {
+        TempDir root("pressure_rollover_" + std::to_string(ready));
+        auto config = MakeBucketConfig(root.path(), kBucketCapacity, 16);
+        config.ready_bucket_target = ready;
+        config.bucket_create_concurrency = 1;
+        {
+            ImmutableBucketAllocator alloc;
+            ASSERT_TRUE(alloc.Init(config));
+            std::vector<DistributedFSDescriptor> old;
+            for (int i = 0; i < 6; ++i) {
+                auto key = std::to_string(i);
+                auto desc = alloc.Allocate(key, kBucketCapacity);
+                ASSERT_TRUE(desc);
+                ASSERT_TRUE(alloc.MarkCommitted(key, *desc));
+                old.push_back(*desc);
+            }
+            auto cold = alloc.ColdBucketIds();
+            ASSERT_EQ(cold.size(), old.size());
+            EXPECT_EQ(cold.front(), old.front().shard_idx);
+            for (int i = 0; i < 5; ++i) alloc.Free(std::to_string(i), old[i]);
+            ASSERT_TRUE(alloc.Allocate("next", kBucketCapacity));
+            EXPECT_TRUE(std::filesystem::exists(
+                BucketMetaFile(root, old.back().shard_idx)));
+            EXPECT_EQ(alloc.FlushDirtyMetadata(2), 2u);
+            EXPECT_EQ(alloc.FlushDirtyMetadata(), 3u);
+        }
+        ImmutableBucketAllocator recovered;
+        ASSERT_TRUE(recovered.Init(config));
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_FALSE(recovered.GetBucketIdForKey(std::to_string(i)));
+        }
+        EXPECT_TRUE(recovered.GetBucketIdForKey("5"));
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     DrainPersistsTailCommitsAndDeletesAcross1024Buckets) {
+    TempDir root("pressure_drain");
+    auto config = MakeBucketConfig(root.path(), kBucketCapacity, 1032);
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+    constexpr int kSealed = 1030;
+    constexpr int kDirty = 120;
+    std::vector<int> dirty_indices;
+    for (int j = 0; j < kDirty; ++j) {
+        dirty_indices.push_back(j * (kSealed - 1) / (kDirty - 1));
+    }
+    std::vector<DistributedFSDescriptor> tails, deleted;
+    for (int i = 0; i <= kSealed; ++i) {
+        const auto suffix = std::to_string(i);
+        auto tail = allocator.Allocate("tail-" + suffix, kBucketCapacity / 2);
+        auto victim =
+            allocator.Allocate("deleted-" + suffix, kBucketCapacity / 2);
+        ASSERT_TRUE(tail);
+        ASSERT_TRUE(victim);
+        ASSERT_EQ(tail->shard_idx, victim->shard_idx);
+        ASSERT_TRUE(allocator.MarkCommitted("deleted-" + suffix, *victim));
+        if (!std::binary_search(dirty_indices.begin(), dirty_indices.end(),
+                                i)) {
+            ASSERT_TRUE(allocator.MarkCommitted("tail-" + suffix, *tail));
+        }
+        tails.push_back(*tail);
+        deleted.push_back(*victim);
+    }
+
+    // Spread the changes across the ID snapshot, including its last entries.
+    for (int i : dirty_indices) {
+        const auto suffix = std::to_string(i);
+        ASSERT_TRUE(allocator.MarkCommitted("tail-" + suffix, tails[i]));
+        allocator.Free("deleted-" + suffix, deleted[i]);
+    }
+    std::atomic<bool> running{true};
+    EXPECT_EQ(allocator.DrainDirtyMetadata(running), kDirty);
+    EXPECT_EQ(allocator.DrainDirtyMetadata(running), 0u);
+
+    // Keep the old allocator alive so its destructor cannot persist any
+    // missed dirty metadata before the recovery check.
+    ImmutableBucketAllocator recovered;
+    ASSERT_TRUE(recovered.Init(config));
+    for (int i : dirty_indices) {
+        const auto suffix = std::to_string(i);
+        EXPECT_TRUE(recovered.GetBucketIdForKey("tail-" + suffix));
+        EXPECT_FALSE(recovered.GetBucketIdForKey("deleted-" + suffix));
+    }
+}
+
 TEST(ImmutableBucketAllocatorTest, FlushDirtyMetadataIsIdempotent) {
     TempDir tmp("bucket_flush_idempotent");
     ImmutableBucketAllocator alloc;

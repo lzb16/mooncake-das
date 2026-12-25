@@ -13,6 +13,9 @@
 
 namespace mooncake {
 
+// A failed read leaves bytes untouched. Never reuse a previous scrape.
+bool ReadProcessRssBytes(uint64_t& bytes);
+
 /**
  * @brief Allocator counters sampled from jemalloc, in a library-friendly form.
  *

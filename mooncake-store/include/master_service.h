@@ -22,6 +22,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1186,6 +1187,7 @@ class MasterService {
      * activated on a service whose restore did not succeed.
      */
     void ActivateServing();
+    void StopKeyPressureEviction() { key_pressure_stopped_.store(true); }
 
     /**
      * @brief Query the status of a task
@@ -1780,6 +1782,7 @@ class MasterService {
     size_t DropDfsReplicasAfterRootReplacement();
     void ReconcileDfsRootFiles();
     void InitKvcsDfsEviction();
+    DfsUsageSnapshot DfsUsage(bool capacity_only) const;
     void RefreshKvcsDfsUsage();
     void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
     /**
@@ -1823,6 +1826,7 @@ class MasterService {
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
     BackgroundWorker kvcs_capacity_refresh_worker_;
+    BackgroundWorker bucket_flush_worker_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -1881,6 +1885,87 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
+
+    // Owned by the eviction thread. Only the pending KVCS key is shared
+    // with request handlers.
+    struct KeyPressureEviction {
+        using Clock = std::chrono::steady_clock;
+        enum class Pass { Exclusive, Mixed, SoftExclusive, SoftMixed };
+        struct Candidate {
+            route::ObjectRef ref;
+            std::chrono::system_clock::time_point deadline;
+
+            bool operator<(const Candidate& other) const {
+                return std::tie(deadline, ref.key, ref.generation) <
+                       std::tie(other.deadline, other.ref.key,
+                                other.ref.generation);
+            }
+        };
+
+        KeyPressureConfig config;
+        Clock::time_point next_check{};
+        uint64_t round = 0;
+        KeyPressureConfig::Quota plan{}, remaining{};
+        Pass pass = Pass::Exclusive;
+        std::vector<TenantId> tenants;
+        size_t tenant = 0;
+        route::ObjectRoute::SamplePosition position;
+        std::vector<Candidate> candidates;
+        size_t failed_deletes = 0;
+        size_t busy_deletes = 0;
+        bool retry_candidate = false;
+        size_t consecutive_failures = 0;
+        size_t first_stripe = 0;
+        size_t ready = 0;
+        std::vector<int64_t> buckets;
+        size_t bucket_index = 0, bin = 0, offset = 0;
+        bool route_done = false;
+        bool source_done = false;
+        bool truncated = false;
+        std::optional<Candidate> refill_after;
+        std::unordered_set<std::string> rejected_groups;
+        bool rss_only = false;
+        RssEvictionGuard rss_guard;
+        uint64_t rss_before = 0;
+        uint64_t cpu_bytes = 0, dfs_bytes = 0;
+        Clock::time_point started{};
+        bool (*read_rss)(uint64_t&) = nullptr;
+        struct Skips {
+            size_t pin = 0;
+            size_t lease = 0;
+            size_t in_flight = 0;
+            size_t unavailable = 0;
+            size_t other_medium = 0;
+            size_t group = 0;
+            size_t changed = 0;
+            size_t quota = 0;
+        } skipped;
+
+        void Tick(MasterService& service);
+        bool Start(MasterService& service);
+        bool Eligible(MasterService& service, const metadata::ObjectView& view,
+                      const route::ObjectState& state,
+                      KeyPressureConfig::Quota& available);
+        void Apply(MasterService& service, metadata::Namespace& ns,
+                   const route::ObjectRef& ref,
+                   std::shared_lock<std::shared_mutex>& state_lock);
+        void Erase(MasterService& service, metadata::Namespace& ns,
+                   const route::WriteGuard& hold);
+        void Finish();
+        void Sample(MasterService& service, metadata::Namespace& ns);
+        bool DeleteKvcs(MasterService& service, metadata::Namespace& ns,
+                        std::vector<route::WriteGuard>& holds,
+                        std::shared_lock<std::shared_mutex>& state_lock);
+
+        // KVCS names objects by logical key. Fence replacement writes until
+        // the synchronous provider call has returned, even if metadata goes.
+        std::mutex pending_mutex;
+        std::optional<std::string> pending_key;
+    };
+    KeyPressureEviction key_pressure_;
+    bool KvcsDeletePending(const TenantId& tenant, const std::string& key);
+    std::atomic<bool> key_pressure_stopped_{false};
+    std::thread key_pressure_thread_;
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the
@@ -2420,12 +2505,17 @@ class MasterService {
     bool dfs_health_probe_initial_scan_pending_{true};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
+    // Capacity refresh and its watermark pass take priority over pressure
+    // deletes. The refresh worker waits here before taking any Master locks.
+    std::mutex kvcs_maintenance_mutex_;
+    std::atomic<bool> kvcs_maintenance_waiting_{false};
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
     bool dfs_kvcs_eviction_enabled_{false};
     double dfs_kvcs_eviction_high_watermark_{0.9};
     double dfs_kvcs_eviction_low_watermark_{0.7};
     mutable std::mutex dfs_kvcs_usage_mutex_;
     DfsUsageSnapshot dfs_kvcs_usage_;
+    std::chrono::steady_clock::time_point dfs_kvcs_sample_time_{};
     ShardAllocator* shard_allocator_{nullptr};
     std::mutex dfs_bucket_recovery_mutex_;
 

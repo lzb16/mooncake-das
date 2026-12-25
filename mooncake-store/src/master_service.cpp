@@ -530,6 +530,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
           }
       }),
       kvcs_capacity_refresh_worker_([this] { RefreshKvcsDfsUsage(); }),
+      bucket_flush_worker_([this] {
+          if (auto* allocator = bucket_allocator_.get();
+              allocator && AdmitsBusinessWorkers() &&
+              !dfs_root_recovery_in_progress_.load()) {
+              allocator->DrainDirtyMetadata(eviction_running_);
+          }
+      }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
@@ -808,7 +815,25 @@ MasterService::MasterService(const MasterServiceConfig& config)
         DistributedStorageEnvironmentVariables::
             MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED,
         false);
+    if (config.key_pressure.Enabled()) {
+        const bool explicit_dfs =
+            DfsEnablementConfig::FromEnvironment().enabled;
+        if (config.key_pressure.ValidateDeployment(
+                explicit_dfs, enable_ha_, enable_oplog_,
+                explicit_dfs &&
+                    DistributedStorageConfig::FromEnvironment().UsesKvcs())) {
+            key_pressure_.config = config.key_pressure;
+        } else {
+            LOG(INFO) << "Key pressure eviction disabled: DFS was not "
+                         "explicitly enabled";
+        }
+    }
     InitDfsAllocatorFromEnvironment(config);
+    if (key_pressure_.config.Enabled() && use_kvcs_ &&
+        !dfs_kvcs_capacity_provider_) {
+        throw std::invalid_argument(
+            "KVCS key pressure eviction requires the capacity/delete provider");
+    }
     kv_event_publisher_ =
         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
     kv_track_tenant_epochs_ = KvEventsEnabled();
@@ -854,7 +879,17 @@ MasterService::MasterService(const MasterServiceConfig& config)
     VLOG(1) << "action=start_client_offboarding_worker";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
 
+    if (enable_dfs_bucket_recovery_) bucket_flush_worker_.Start();
     eviction_running_ = true;
+    if (key_pressure_.config.Enabled()) {
+        key_pressure_thread_ = std::thread([this] {
+            while (eviction_running_ && !key_pressure_stopped_) {
+                key_pressure_.Tick(*this);
+                std::this_thread::sleep_for(std::chrono::milliseconds(
+                    key_pressure_.remaining.Empty() ? 10 : 1));
+            }
+        });
+    }
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
     VLOG(1) << "action=start_eviction_thread";
     dfs_eviction_thread_ =
@@ -1129,7 +1164,10 @@ MasterService::~MasterService() {
     dfs_retry_cv_.notify_all();
     if (dfs_retry_thread_.joinable()) dfs_retry_thread_.join();
     // Stop and join the threads
+    StopKeyPressureEviction();
     eviction_running_ = false;
+    if (key_pressure_thread_.joinable()) key_pressure_thread_.join();
+    bucket_flush_worker_.Stop();
     client_monitor_running_ = false;
 
     task_cleanup_running_ = false;
@@ -1221,10 +1259,18 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     TieredStorageUsageSnapshot snapshot{
         .memory = segment_manager_.GetMemoryUsageSnapshot(),
         .nof = nof_segment_manager_.GetUsageSnapshot(),
-        .dfs = {},
+        .dfs = DfsUsage(false),
     };
+    return snapshot;
+}
+
+DfsUsageSnapshot MasterService::DfsUsage(bool capacity_only) const {
     if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
-        snapshot.dfs = {
+        if (capacity_only) {
+            return {.enabled = true,
+                    .capacity_bytes = dfs_allocator_->GetTotalCapacity()};
+        }
+        return {
             .enabled = true,
             .used_bytes = dfs_allocator_->GetUsedBytes(),
             .capacity_bytes = dfs_allocator_->GetTotalCapacity(),
@@ -1232,9 +1278,14 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         };
     } else if (enable_dfs_ && dfs_kvcs_capacity_provider_) {
         std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        snapshot.dfs = dfs_kvcs_usage_;
+        if (capacity_only &&
+            std::chrono::steady_clock::now() - dfs_kvcs_sample_time_ >
+                2 * dfs_kvcs_capacity_check_interval_) {
+            return {};
+        }
+        return dfs_kvcs_usage_;
     }
-    return snapshot;
+    return {};
 }
 
 auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
@@ -5797,6 +5848,9 @@ auto MasterService::PrepareWriteStart(
 auto MasterService::CleanupStaleBeforeWrite(const char* why,
                                             MetadataAccessorRW& accessor)
     -> tl::expected<void, ErrorCode> {
+    if (KvcsDeletePending(accessor.GetTenantId(), accessor.GetKey())) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     if (!accessor.IsPublished()) {
         return {};
     }
@@ -6118,6 +6172,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const ObjectIdentity object_id{normalized_tenant, key};
     MetadataAccessorRW accessor(this, object_id,
                                 MetadataAccessorRW::CreateKey{});
+    if (KvcsDeletePending(normalized_tenant, key)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     if (!accessor.IsPublished()) {
         accessor.Publish(
             client_id, std::chrono::system_clock::now(),
@@ -8710,11 +8767,15 @@ void MasterService::RunDfsEviction() {
 void MasterService::RefreshKvcsDfsUsage() {
     if (!dfs_kvcs_capacity_provider_) return;
 
+    kvcs_maintenance_waiting_ = true;
+    std::lock_guard maintenance(kvcs_maintenance_mutex_);
+    kvcs_maintenance_waiting_ = false;
     auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
     if (capacity) {
         {
             std::lock_guard lock(dfs_kvcs_usage_mutex_);
             dfs_kvcs_usage_ = *capacity;
+            dfs_kvcs_sample_time_ = std::chrono::steady_clock::now();
         }
         RunKvcsDfsEviction(*capacity);
     } else {
@@ -12849,7 +12910,7 @@ void MasterService::DfsEvictionThreadFunc() {
                 if (bucket_allocator_ != nullptr &&
                     !dfs_root_recovery_in_progress_.load(
                         std::memory_order_acquire)) {
-                    bucket_allocator_->FlushDirtyMetadata();
+                    bucket_flush_worker_.Schedule();
                 }
                 // A runtime interval update wakes the next maintenance
                 // decision promptly; the new value is used for its deadline.

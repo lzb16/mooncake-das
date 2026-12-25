@@ -20,6 +20,8 @@
 #include <ylt/easylog/record.hpp>
 
 #include "allocator_status.h"
+#include "config/dfs_enablement_config.h"
+#include "config/distributed_storage_config.h"
 #include "config/metrics_bootstrap_config_loader.h"
 #include "config/rpc_protocol_config.h"
 #include "default_config.h"
@@ -1521,6 +1523,20 @@ int main(int argc, char* argv[]) {
     if (master_config.enable_oplog &&
         !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
+        return 1;
+    }
+    try {
+        const auto pressure = mooncake::KeyPressureConfig::FromEnvironment();
+        if (pressure.Enabled() &&
+            mooncake::DfsEnablementConfig::FromEnvironment().enabled) {
+            pressure.ValidateDeployment(
+                true, master_config.enable_ha, master_config.enable_oplog,
+                mooncake::DistributedStorageConfig::FromEnvironment()
+                    .UsesKvcs());
+        }
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Invalid Master key pressure configuration: "
+                   << error.what();
         return 1;
     }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
