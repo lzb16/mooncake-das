@@ -128,7 +128,7 @@ and one descriptor per SDK call. SAVE always submits one object at a time.
 - `max_inflight_batches: 0` keeps the original `io_depth` object cap.
   A positive value enables fixed GET windows: each chunk holds up to
   `min(max_inflight_batches, effective_depth) * submit_batch_size` objects
-  subject to aligned staging space and descriptor limits. For example,
+  subject to descriptor limits and, for staged I/O only, aligned staging space. For example,
   depth 64, width 64 and window 4 allow 256 objects in four LOADs. The
   Owner drains each chunk before starting the next (not sliding refill).
   Both FG and PF share this rule. Larger windows lengthen the non-preemptible
@@ -159,7 +159,7 @@ first eligible chunk and reuses that handle in both directions. Check registrati
 not just `staging_buffer_bytes`. Only one such pool is cached per Client.
 
 Each direct I/O must fit in one live allocation held by the calling scope.
-For LOAD every request in a chunk must have a single slice inside the pool.
+For direct LOAD each request must have one slice inside the pool.
 Ordinary registration refusal, other pools, generic foreground allocations,
 non-L4 reads and unsupported chunks use the existing staging path. A quarantined
 Client stops serving I/O. Successful direct reads skip the driver memcpy;
@@ -169,8 +169,7 @@ Direct SAVE is selected per object. Contiguous source slices packed into
 one leased write allocation may share one descriptor. Non-contiguous slices,
 non-owned host buffers and other ineligible sources use the staging copy.
 SAVE still submits exactly one object per operation. A failed accepted SAVE
-is not replayed. D2H, Write admission, fixed LOAD windows, staging capacity
-limits and the GPU scatter are unchanged. The flag off is the baseline.
+is not replayed. D2H, write admission and GPU scatter are unchanged. The flag off is the baseline.
 
 For validation, compare identical workloads with this flag off/on, including
 mixed hits/misses. Check `CMX unified DRAM registered bytes=`, `direct_objects`,
@@ -178,3 +177,19 @@ mixed hits/misses. Check `CMX unified DRAM registered bytes=`, `direct_objects`,
 `direct_byte_ratio` is direct bytes / (direct + copied bytes) for successful
 I/O, reported separately by type (`put`, `pf`, `fg`). For PUT, `copied`
 measures driver-side staging, not the original D2H. Separate first-registration latency from steady-state throughput.
+
+### Chunk planning
+
+The first eligible read or write registers the unified pool on the DataOwner
+before planning I/O. A cached registration needs no extra dispatch. If registration
+is refused, plan against staging from the start. Preserve request order and split
+at transitions between direct and staged ranges. Direct LOAD uses the configured
+object window; direct SAVE uses effective depth. Neither consumes staging slots.
+`max_value_size` still limits each object. Staged I/O also requires each object
+and the aligned chunk span to fit `staging_buffer_bytes`; an oversized staged
+item returns `INVALID_PARAMS` without preventing eligible neighbors from running.
+With direct I/O disabled the advertised maximum remains capped by staging size.
+
+Detailed logs report `span=0` for direct chunks. `window_splits`, `path_splits`
+and `capacity_splits` count cuts due to the object window, a path change or
+staging capacity, in that precedence order. The final chunk is not a split.

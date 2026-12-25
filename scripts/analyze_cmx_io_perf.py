@@ -46,7 +46,8 @@ def summarize(rows):
         'avg_inflight_objects': object_area / duration if duration else None,
         'object_peak': max(r['object_peak'] for r in rows),
         **{k: sum(r[k] for r in rows) for k in
-           ('accepted', 'completed', 'descriptors', 'harvested', 'fallbacks', 'promoted', 'yielded')},
+           ('accepted', 'completed', 'descriptors', 'harvested', 'fallbacks', 'promoted', 'yielded',
+            'window_splits', 'capacity_splits', 'path_splits')},
         'count': len(rows),
         'ms': {t: percentiles(r[t+'_ns']/1e6 for r in rows) for t in TIMES},
         'avg_inflight': area / duration if duration else None,
@@ -114,7 +115,8 @@ def analyze(lines):
                                       ('object_area_ns', 'area_ns')]:
                     r[name] = int(fields.get(name, r[default]))
                 for name in ('attempts', 'fallbacks', 'promoted', 'yielded',
-                             'direct_objects', 'direct_bytes', 'copied'):
+                             'direct_objects', 'direct_bytes', 'copied',
+                             'window_splits', 'capacity_splits', 'path_splits'):
                     r[name] = int(fields.get(name, 0))
         except (KeyError, ValueError):
             bad += 1

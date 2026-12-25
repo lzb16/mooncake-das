@@ -522,6 +522,7 @@ class CmxClientSdkDriver final : public CmxDriver {
     }
 
     uint64_t MaxValueSize() const override {
+        if (config_.enable_direct_dram_io) return config_.max_value_size;
         return std::min(config_.max_value_size, config_.staging_buffer_bytes);
     }
     uint32_t MaxKeySize() const override { return config_.max_key_size; }
@@ -538,27 +539,27 @@ class CmxClientSdkDriver final : public CmxDriver {
                 tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
         }
 
-        std::vector<size_t> valid_indices;
-        valid_indices.reserve(requests.size());
+        std::vector<ChunkItem> items;
+        items.reserve(requests.size());
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto& req = requests[i];
             if (!IsValidIoRequest(req)) {
                 results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
-            valid_indices.push_back(i);
+            items.push_back({i});
         }
-        if (valid_indices.empty()) return results;
+        if (items.empty()) return results;
 
         const auto started = perf_id_ ? cmx_perf::Now() : 0;
         const auto batch = perf_id_ ? cmx_perf::NextId() : 0;
         const auto context = cmx_perf::Context{0, 0, "put"};
         cmx_perf::Totals totals;
-        auto chunks = BuildStagingChunks(requests, valid_indices, effective_io_depth_);
         Leases leases;
         const auto* source = config_.enable_direct_dram_io
                                  ? cmx::unified_source : nullptr;
-        if (source) MarkOwnedRanges(*source, requests, chunks, leases, true);
+        auto chunks = PlanChunks(requests, items, results, source, leases,
+                                 effective_io_depth_, true);
         DispatchChunks(batch, context, totals, requests, results, chunks,
                        effective_io_depth_, ReadClass::Other, [&](const auto& chunk) {
                            ExecutePutChunkOnDataOwner(
@@ -581,17 +582,17 @@ class CmxClientSdkDriver final : public CmxDriver {
                 tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
         }
 
-        std::vector<size_t> valid_indices;
-        valid_indices.reserve(requests.size());
+        std::vector<ChunkItem> items;
+        items.reserve(requests.size());
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto& req = requests[i];
             if (!IsValidIoRequest(req)) {
                 results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
-            valid_indices.push_back(i);
+            items.push_back({i});
         }
-        if (valid_indices.empty()) return results;
+        if (items.empty()) return results;
 
         std::vector<size_t> io_failed_indices;
         const auto started = perf_id_ ? cmx_perf::Now() : 0;
@@ -603,8 +604,8 @@ class CmxClientSdkDriver final : public CmxDriver {
         const auto* target = config_.enable_direct_dram_io
                                  ? cmx::unified_target : nullptr;
         Leases leases;
-        auto chunks = BuildStagingChunks(requests, valid_indices, read_objects_);
-        if (target) MarkOwnedRanges(*target, requests, chunks, leases, false);
+        auto chunks = PlanChunks(requests, items, results, target, leases,
+                                 read_objects_, false);
         DispatchChunks(batch, context, totals, requests, results, chunks,
                        read_objects_, cmx::read_class, [&](const auto& chunk) {
                            ExecuteGetChunkOnDataOwner(
@@ -665,16 +666,17 @@ class CmxClientSdkDriver final : public CmxDriver {
 
    private:
     using Leases = std::vector<std::shared_ptr<BufferHandle>>;
+    enum class Split { End, Window, Capacity, Path };
     struct ChunkItem {
         size_t req_index = 0;
         uint64_t staging_offset = 0;
         bool direct_eligible = false;
+        Split split = Split::End;
     };
 
     bool IsValidIoRequest(const CmxIoRequest& req) const {
         if (!IsCmxKeyStringSafe(req.provider_key, config_.max_key_size) ||
-            req.size == 0 || req.size > config_.max_value_size ||
-            req.size > config_.staging_buffer_bytes || req.slices.empty()) {
+            req.size == 0 || req.size > MaxValueSize() || req.slices.empty()) {
             return false;
         }
         uint64_t total = 0;
@@ -688,30 +690,70 @@ class CmxClientSdkDriver final : public CmxDriver {
         return total == req.size;
     }
 
-    std::vector<std::vector<ChunkItem>> BuildStagingChunks(
-        std::span<const CmxIoRequest> requests,
-        const std::vector<size_t>& valid_indices, uint64_t max_items) const {
-        std::vector<std::vector<ChunkItem>> chunks;
-        std::vector<ChunkItem> current;
-        uint64_t offset = 0;
-        for (size_t idx : valid_indices) {
-            const uint64_t sz = requests[idx].size;
-            const uint64_t aligned_offset = (offset + 4095) & ~uint64_t{4095};
-            if (!current.empty() &&
-                (current.size() >= max_items ||
-                 aligned_offset > config_.staging_buffer_bytes ||
-                 sz > config_.staging_buffer_bytes - aligned_offset)) {
-                chunks.push_back(std::move(current));
-                current.clear();
-                offset = 0;
-            } else {
-                offset = aligned_offset;
-            }
-            current.push_back({idx, offset});
-            offset += sz;
+    // Only the first eligible batch needs an Owner round trip. Never hold
+    // pool_mutex_ while dispatching: registration and teardown also take it.
+    bool EnsureDirectPool(const cmx::UnifiedIoTarget& target) {
+        {
+            std::lock_guard lock(pool_mutex_);
+            if (unified_pool_) return MatchesPool(target);
+            if (rejected_pool_.lock() == target.pool) return false;
         }
-        if (!current.empty()) {
-            chunks.push_back(std::move(current));
+        return data_owner_.DispatchOr([&] {
+            const auto client = client_.load();
+            if (!client || !initialized_.load() || quarantined_.load()) return false;
+            std::lock_guard lock(pool_mutex_);
+            return PrepareDirectPool(client, target);
+        }, false);
+    }
+
+    std::vector<std::vector<ChunkItem>> PlanChunks(
+        std::span<const CmxIoRequest> requests, std::vector<ChunkItem>& items,
+        CmxIoResults& results, const cmx::UnifiedIoTarget* target, Leases& leases,
+        uint64_t max_items, bool write) {
+        bool registered = false;
+        if (target) {
+            MarkOwnedRanges(*target, requests, items, leases, write);
+            if (std::any_of(items.begin(), items.end(), [](const ChunkItem& i) {
+                    return i.direct_eligible;
+                })) registered = EnsureDirectPool(*target);
+        }
+        // Preserve input order. A registration refusal makes the entire plan
+        // staged before any offsets are assigned, never after submission.
+        std::vector<std::vector<ChunkItem>> chunks;
+        uint64_t used = 0;
+        const auto capacity = config_.staging_buffer_bytes;
+        for (auto item : items) {
+            item.direct_eligible = registered && item.direct_eligible;
+            const auto size = requests[item.req_index].size;
+            if (!item.direct_eligible && size > capacity) {
+                results[item.req_index] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            Split split = Split::End;
+            const uint64_t padding = (4096 - used % 4096) % 4096;
+            if (!chunks.empty()) {
+                const auto& current = chunks.back();
+                if (current.size() >= max_items) {
+                    split = Split::Window;
+                } else if (current.front().direct_eligible != item.direct_eligible) {
+                    split = Split::Path;
+                } else if (!item.direct_eligible &&
+                           (padding > capacity - used || size > capacity - used - padding)) {
+                    split = Split::Capacity;
+                }
+            }
+            if (chunks.empty() || split != Split::End) {
+                if (!chunks.empty()) chunks.back().back().split = split;
+                chunks.emplace_back();
+                used = 0;
+            } else if (!item.direct_eligible) {
+                used += padding;
+            }
+            if (!item.direct_eligible) {
+                item.staging_offset = used;
+                used += size;
+            }
+            chunks.back().push_back(item);
         }
         return chunks;
     }
@@ -772,10 +814,14 @@ class CmxClientSdkDriver final : public CmxDriver {
                      cmx_perf::Totals& totals, std::span<const CmxIoRequest> requests,
                      const CmxIoResults& results, const std::vector<ChunkItem>& chunk,
                      cmx_perf::Chunk& c) {
+        c.window_splits = chunk.back().split == Split::Window;
+        c.capacity_splits = chunk.back().split == Split::Capacity;
+        c.path_splits = chunk.back().split == Split::Path;
         for (const auto& item : chunk) {
             if (!results[item.req_index]) ++c.errors;
             c.bytes += requests[item.req_index].size;
-            c.span = item.staging_offset + requests[item.req_index].size;
+            if (!item.direct_eligible)
+                c.span = item.staging_offset + requests[item.req_index].size;
         }
         totals.Add(c);
         if (cmx_perf::Level() == 2) {
@@ -983,14 +1029,17 @@ class CmxClientSdkDriver final : public CmxDriver {
                               "buffers until process exit";
             }
         }
-        if (unified_handle_) {
-            // Mirror staging quarantine: registration may still reference DRAM.
-            LOG(ERROR) << "CMX retaining unified pool until process exit";
-            (void)unified_pool_.release();
-            unified_handle_ = 0;
+        {
+            std::lock_guard lock(pool_mutex_);
+            if (unified_handle_) {
+                // Mirror staging quarantine: registration may still reference DRAM.
+                LOG(ERROR) << "CMX retaining unified pool until process exit";
+                (void)unified_pool_.release();
+                unified_handle_ = 0;
+            }
+            unified_pool_.reset();
+            rejected_pool_.reset();
         }
-        unified_pool_.reset();
-        rejected_pool_.reset();
         if (!quarantined_.load(std::memory_order_acquire) &&
             client_.load(std::memory_order_acquire) == 0) {
             if (staging_ptr_ && staging_handle_ == 0) {
@@ -1187,7 +1236,7 @@ class CmxClientSdkDriver final : public CmxDriver {
     // range against an actual live allocation, including after adapter filtering.
     static void MarkOwnedRanges(const cmx::UnifiedIoTarget& target,
                                 std::span<const CmxIoRequest> requests,
-                                std::vector<std::vector<ChunkItem>>& chunks,
+                                std::vector<ChunkItem>& items,
                                 Leases& leases, bool write) {
         leases.assign(target.views.begin(), target.views.end());
         std::vector<std::pair<uintptr_t, size_t>> ranges;
@@ -1199,28 +1248,26 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
         }
         std::sort(ranges.begin(), ranges.end());
-        for (auto& chunk : chunks) {
-            for (auto& item : chunk) {
-                const auto& req = requests[item.req_index];
-                const auto* ptr = req.slices.front().ptr;
-                if (!target.Contains(ptr, req.size)) continue;
-                const auto start = reinterpret_cast<uintptr_t>(ptr);
-                auto it = std::upper_bound(ranges.begin(), ranges.end(), start,
-                    [](uintptr_t addr, const auto& range) { return addr < range.first; });
-                if (it == ranges.begin()) continue;
-                --it;
-                if (req.size > it->second || start - it->first > it->second - req.size)
-                    continue;
-                // D2H packs multiple slices consecutively in the same write
-                // allocation. Never merge across gaps or distinct allocations.
-                if (!write && req.slices.size() != 1) continue;
-                size_t offset = 0;
-                for (const auto& slice : req.slices) {
-                    if (reinterpret_cast<uintptr_t>(slice.ptr) != start + offset) break;
-                    offset += slice.size;
-                }
-                item.direct_eligible = offset == req.size;
+        for (auto& item : items) {
+            const auto& req = requests[item.req_index];
+            const auto* ptr = req.slices.front().ptr;
+            if (!target.Contains(ptr, req.size)) continue;
+            const auto start = reinterpret_cast<uintptr_t>(ptr);
+            auto it = std::upper_bound(ranges.begin(), ranges.end(), start,
+                [](uintptr_t addr, const auto& range) { return addr < range.first; });
+            if (it == ranges.begin()) continue;
+            --it;
+            if (req.size > it->second || start - it->first > it->second - req.size)
+                continue;
+            // D2H packs multiple slices consecutively in the same write
+            // allocation. Never merge across gaps or distinct allocations.
+            if (!write && req.slices.size() != 1) continue;
+            size_t offset = 0;
+            for (const auto& slice : req.slices) {
+                if (reinterpret_cast<uintptr_t>(slice.ptr) != start + offset) break;
+                offset += slice.size;
             }
+            item.direct_eligible = offset == req.size;
         }
     }
 
@@ -1251,9 +1298,14 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
             return;
         }
-        const bool registered = source && std::any_of(chunk.begin(), chunk.end(),
-            [](const auto& item) { return item.direct_eligible; }) &&
-            PrepareDirectPool(client, *source);
+        const bool registered = chunk.front().direct_eligible;
+        // A direct plan has no staging slots. Never silently change its path.
+        if (registered && (!source || !unified_handle_ || !MatchesPool(*source))) {
+            for (const auto& item : chunk)
+                results[item.req_index] = tl::make_unexpected(
+                    ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            return;
+        }
         DirectGuard guard{*this, leases, registered};
         Inflight inflight;
         auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
@@ -1338,18 +1390,18 @@ class CmxClientSdkDriver final : public CmxDriver {
         if (!quarantined_.load(std::memory_order_acquire)) guard.armed = false;
     }
 
-    // Register at most one stable unified pool per Client. Keep the original
-    // chunk/window boundaries, including the staging budget, for safe fallback.
+    bool MatchesPool(const cmx::UnifiedIoTarget& target) const {
+        return unified_pool_ && unified_pool_->owner == target.pool &&
+               unified_pool_->base == target.base && unified_pool_->bytes == target.bytes;
+    }
+
+    // Register at most one stable unified pool per Client on the DataOwner.
     bool PrepareDirectPool(uint64_t client, const cmx::UnifiedIoTarget& target) {
         if (target.views.empty() || !target.pool || !target.base ||
             target.base % 4096 || !target.bytes || target.bytes % 4096 ||
             target.bytes > std::numeric_limits<uintptr_t>::max() - target.base)
             return false;
-        if (unified_handle_) {
-            return unified_pool_->owner == target.pool &&
-                   unified_pool_->base == target.base &&
-                   unified_pool_->bytes == target.bytes;
-        }
+        if (unified_handle_) return MatchesPool(target);
         if (rejected_pool_.lock() == target.pool) return false;
         auto pool = std::make_unique<RegisteredPool>();
         pool->owner = target.pool;
@@ -1387,9 +1439,14 @@ class CmxClientSdkDriver final : public CmxDriver {
             }
             return;
         }
-        const bool direct = target && std::all_of(chunk.begin(), chunk.end(),
-            [](const auto& item) { return item.direct_eligible; }) &&
-            PrepareDirectPool(client, *target);
+        const bool direct = chunk.front().direct_eligible;
+        // A direct plan has no staging slots. Never silently change its path.
+        if (direct && (!target || !unified_handle_ || !MatchesPool(*target))) {
+            for (const auto& item : chunk)
+                results[item.req_index] = tl::make_unexpected(
+                    ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            return;
+        }
         DirectGuard guard{*this, leases, direct};
         Inflight inflight;
         auto* staging_base = static_cast<uint8_t*>(staging_ptr_);
@@ -1583,6 +1640,7 @@ class CmxClientSdkDriver final : public CmxDriver {
         // outstanding DMA cannot be ruled out. Never allocate on quarantine.
         Leases quarantined_views;
     };
+    std::mutex pool_mutex_;  // Protect publication to caller-side planners.
     std::unique_ptr<RegisteredPool> unified_pool_;
     std::weak_ptr<void> rejected_pool_;
     uint64_t unified_handle_ = 0;

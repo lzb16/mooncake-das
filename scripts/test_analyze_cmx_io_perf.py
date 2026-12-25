@@ -50,6 +50,14 @@ class PerfTest(unittest.TestCase):
         self.assertEqual(groups['put:small']['direct_byte_ratio'], 1)
         self.assertEqual(groups['pf:small']['direct_byte_ratio'], 0)
 
+    def test_chunk_split_reasons_and_legacy_defaults(self):
+        rows = [record(window_splits=2, capacity_splits=1, path_splits=3,
+                       chunks=7, planned=7), record(batch=2)]
+        group = perf.analyze(rows)['groups']['fg:small']
+        self.assertEqual(group['window_splits'], 2)
+        self.assertEqual(group['capacity_splits'], 1)
+        self.assertEqual(group['path_splits'], 3)
+
     def test_wait_attribution(self):
         rows = [record('CHUNK', queued=5, start=20, end=30),
                 record('CHUNK', type='pf', batch=2, start=1, end=15),

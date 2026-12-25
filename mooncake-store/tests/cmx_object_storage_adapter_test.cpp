@@ -1613,6 +1613,90 @@ TEST(CmxClientSdkDriverTest, UnifiedDramLoadUsesPoolAndPreservesFixedWindows) {
     }
 }
 
+TEST(CmxClientSdkDriverTest, DirectWindowsIgnoreStagingAndRefusalReplans) {
+    // Three 4 KiB objects and one 8 KiB object. A staged plan can fit
+    // only one small object at a time and must reject the large one.
+    for (bool refuse : {false, true}) {
+        SCOPED_TRACE(refuse);
+        auto state = std::make_shared<MockCmxClientState>();
+        auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
+        const auto reg = api.mem_register_dram_v1;
+        constexpr size_t capacity = 64 * 1024;
+        api.mem_register_dram_v1 = [=](uint64_t client, const CmxMemRegionC* region,
+                                       uint64_t* handle) -> int32_t {
+            if (refuse && region->length == capacity) return CMX_E_UNSUPPORTED;
+            return reg(client, region, handle);
+        };
+        auto cfg = MakeTestClientV1Config();
+        cfg.enable_direct_dram_io = true;
+        cfg.io_depth = 2;
+        cfg.submit_batch_size = 2;
+        cfg.max_inflight_batches = 2;
+        cfg.staging_buffer_bytes = 4096;
+        auto created = CreateCmxClientDriverWithApiForTesting(cfg, api, mem_ops);
+        ASSERT_TRUE(created);
+        auto driver = std::move(*created);
+        ASSERT_TRUE(driver->Init());
+        EXPECT_EQ(driver->MaxValueSize(), cfg.max_value_size);
+        void* raw = nullptr;
+        ASSERT_EQ(::posix_memalign(&raw, 4096, capacity), 0);
+        std::shared_ptr<void> backing(raw, std::free);
+        auto pool = ClientBufferAllocator::create(raw, capacity, "", nullptr, backing);
+        std::vector<std::shared_ptr<BufferHandle>> views{
+            std::make_shared<BufferHandle>(raw, capacity, [backing] {})};
+        auto* base = static_cast<char*>(raw);
+        std::vector<CmxIoRequest> requests;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t length = i == 1 ? 8192 : 4096;
+            auto* ptr = base + i * 8192;
+            std::memset(ptr, 'a' + i, length);
+            requests.push_back({"size-" + std::to_string(i), {{ptr, length}}, length});
+        }
+        {
+            cmx::WriteScope write(pool, views);
+            auto before = state->poll_calls;
+            auto results = driver->BatchPut(requests);
+            ASSERT_EQ(results.size(), 4u);
+            for (size_t i = 0; i < 4; ++i)
+                EXPECT_EQ(bool(results[i]), !refuse || i != 1);
+            EXPECT_EQ(state->poll_calls - before, refuse ? 3u : 2u);
+        }
+        std::memset(raw, '?', capacity);
+        cmx::UnifiedIoTarget target{pool, reinterpret_cast<uintptr_t>(raw), capacity, views};
+        cmx::ReadClassScope read(true, &target);
+        auto before = state->poll_calls;
+        const auto loads = state->load_calls;
+        auto results = driver->BatchGet(requests);
+        ASSERT_EQ(results.size(), 4u);
+        EXPECT_EQ(state->poll_calls - before, refuse ? 3u : 1u);
+        EXPECT_EQ(state->load_calls - loads, refuse ? 3u : 2u);
+        for (size_t i = 0; i < 4; ++i) {
+            const bool rejected = refuse && i == 1;
+            EXPECT_EQ(bool(results[i]), !rejected);
+            if (rejected) {
+                ASSERT_FALSE(results[i]);
+                EXPECT_EQ(results[i].error(), ErrorCode::INVALID_PARAMS);
+            }
+            EXPECT_EQ(std::string(base + i * 8192, requests[i].size),
+                      std::string(requests[i].size, rejected ? '?' : 'a' + i));
+        }
+        if (!refuse) {
+            // Direct / staged / direct: one unowned destination must not
+            // force its oversized neighbor through the small staging pool.
+            std::string outside(4096, '?');
+            requests[2].slices.front().ptr = outside.data();
+            std::memset(raw, '?', capacity);
+            before = state->poll_calls;
+            for (const auto& r : driver->BatchGet(requests)) ASSERT_TRUE(r);
+            EXPECT_EQ(state->poll_calls - before, 3u);
+            EXPECT_EQ(outside, std::string(4096, 'c'));
+            EXPECT_EQ(base[8192], 'b');
+            EXPECT_EQ(base[16384], '?');
+            EXPECT_EQ(base[24576], 'd');
+        }
+    }
+}
+
 TEST(CmxClientSdkDriverTest, UnifiedRegistrationRefusalFallsBackToStaging) {
     auto state = std::make_shared<MockCmxClientState>();
     auto [api, mem_ops] = MakeMockCmxApiAndMemory(state);
