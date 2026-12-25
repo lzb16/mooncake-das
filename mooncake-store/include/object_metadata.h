@@ -115,6 +115,8 @@ struct ObjectMetadata {
     struct Attributes {
         std::shared_ptr<NamedGroupLease> group_lease;
         HeapOptional<Labels> labels;
+        bool counted_in_group_memory = false;
+        bool counted_in_group_dfs = false;
     };
     HeapOptional<Attributes> attributes_;
     Attributes& EnsureAttributes() {
@@ -220,7 +222,10 @@ struct ObjectMetadata {
     void BindGroupLease(std::shared_ptr<NamedGroupLease> lease) noexcept {
         assert(attributes_ && lease && lease->group_id == GroupId());
         auto& attrs = *attributes_;
-        attrs.group_lease = std::move(lease);
+        if (attrs.group_lease != lease) {
+            ClearGroupReplicaCounts();
+            attrs.group_lease = std::move(lease);
+        }
         local_lease_.reset();
         if (attrs.labels) {
             if (attrs.labels->session.empty() &&
@@ -231,6 +236,45 @@ struct ObjectMetadata {
             }
         }
     }
+    // The route calls these while the key is write-locked. Counts are a
+    // prefilter for pressure eviction, which still validates the whole group
+    // against live metadata before deleting any replica.
+    void SyncGroupReplicaCounts() {
+        if (!attributes_ || !attributes_->group_lease) return;
+        bool has_memory = false;
+        bool has_dfs = false;
+        for (const auto& replica : GetAllReplicas()) {
+            has_memory |= replica.is_memory_replica();
+            has_dfs |= replica.is_dfs_replica();
+            if (has_memory && has_dfs) break;
+        }
+        UpdateGroupReplicaCounts(has_memory, has_dfs);
+    }
+
+    void ClearGroupReplicaCounts() {
+        if (attributes_ && attributes_->group_lease) {
+            UpdateGroupReplicaCounts(false, false);
+        }
+    }
+
+    void UpdateGroupReplicaCounts(bool has_memory, bool has_dfs) {
+        auto update = [](std::atomic<size_t>& count, bool& counted,
+                         bool present) {
+            if (counted == present) return;
+            if (present) {
+                count.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                count.fetch_sub(1, std::memory_order_relaxed);
+            }
+            counted = present;
+        };
+        auto& attrs = *attributes_;
+        update(attrs.group_lease->memory_members, attrs.counted_in_group_memory,
+               has_memory);
+        update(attrs.group_lease->dfs_members, attrs.counted_in_group_dfs,
+               has_dfs);
+    }
+
     Lease& ActiveLease() const {
         if (attributes_ && attributes_->group_lease) {
             return *attributes_->group_lease;

@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -127,6 +129,63 @@ void RunDfsEvictionCase(
 }
 
 }  // namespace
+
+TEST(MasterServiceDfsScenarioTest,
+     KeyPressureReclaimsPureDfsUntilTheThreshold) {
+    using namespace std::chrono_literals;
+    const ScopedDfsEnvironment dfs("master_key_pressure_pure_dfs", "1048576");
+    ScopedEnvVar allocator("MOONCAKE_DFS_ALLOCATOR_TYPE", "shard");
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 1;
+    config.key_pressure.key_threshold = 9;
+    MasterService service(config);
+
+    ReplicateConfig replicas;
+    replicas.replica_num = 0;
+    replicas.dfs_replica_num = 1;
+    const UUID client_id = generate_uuid();
+    for (size_t i = 0; i < 10; ++i) {
+        const std::string key = "key_pressure_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client_id, key, TenantId::Default(), 64,
+                                     replicas));
+        ASSERT_TRUE(service.PutEnd(client_id, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (service.GetKeyCount() > 9 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_EQ(service.GetKeyCount(), 9u);
+
+    // At least one more evaluation occurs with the count at the threshold.
+    std::this_thread::sleep_for(1100ms);
+    EXPECT_EQ(service.GetKeyCount(), 9u);
+}
+
+TEST_F(MasterServiceTest, KeyPressureRequiresExplicitDfsEnablement) {
+    using namespace std::chrono_literals;
+    ScopedEnvVar disable_dfs("MOONCAKE_ENABLE_DFS", "0");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 1;
+    config.key_pressure.key_threshold = 1;
+    config.key_pressure.rss_threshold_bytes = 1;
+    MasterService service(config);
+    const auto memory = PrepareSimpleSegment(service);
+    ReplicateConfig replicas;
+    replicas.replica_num = 1;
+    for (const auto& key : {"pressure_disabled_a", "pressure_disabled_b"}) {
+        ASSERT_TRUE(service.PutStart(memory.client_id, key, TenantId::Default(),
+                                     64, replicas));
+        ASSERT_TRUE(service.PutEnd(memory.client_id, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+
+    std::this_thread::sleep_for(1100ms);
+    EXPECT_EQ(service.GetKeyCount(), 2u);
+}
 
 TEST(MasterServiceDfsScenarioTest, PutEndAllAndMismatchedUpsertAreAtomic) {
     const ScopedDfsEnvironment dfs("master_dfs_scenario_atomic", "1048576");

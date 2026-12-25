@@ -298,6 +298,26 @@ class MasterServiceTestPeer {
 
     void RefreshKvcsDfsUsageForTesting();
 
+    using KeyPressureScanStats = MasterService::KeyPressureScanStats;
+
+    std::pair<uint64_t, uint64_t> RunKeyPressureRoundForTesting(
+        uint64_t cpu_quota, uint64_t dfs_quota,
+        KeyPressureScanStats* cpu_stats = nullptr) {
+        return service_.RunKeyPressureRoundForTesting(cpu_quota, dfs_quota,
+                                                      cpu_stats);
+    }
+
+    DfsUsageSnapshot ReadDfsPressureSampleForTesting() const {
+        return service_.ReadDfsUsage(/*capacity_only=*/true);
+    }
+
+    void ExpireKvcsPressureSampleForTesting() {
+        std::lock_guard lock(service_.dfs_kvcs_usage_mutex_);
+        service_.dfs_kvcs_usage_sampled_at_ =
+            std::chrono::steady_clock::now() -
+            2 * service_.dfs_kvcs_capacity_check_interval_;
+    }
+
     // Queue one segment through the private HTTP metadata cleanup path, as the
     // client monitor does when a client times out.
     void CleanupHttpMetadataForTesting(const std::string& segment_name);

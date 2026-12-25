@@ -1186,6 +1186,8 @@ class MasterService {
      * activated on a service whose restore did not succeed.
      */
     void ActivateServing();
+    void RequestKeyPressureStop();
+    void StopKeyPressureEviction();
 
     /**
      * @brief Query the status of a task
@@ -1792,6 +1794,18 @@ class MasterService {
     // Eviction thread function
     void EvictionThreadFunc();
     void DfsEvictionThreadFunc();
+    void KeyPressureEvictionThreadFunc();
+    bool KeyPressureRunning() const;
+    struct KeyPressureScanStats {
+        size_t visited = 0;
+        size_t group_over_quota = 0;
+        size_t group_member_lock_attempts = 0;
+    };
+    std::pair<uint64_t, uint64_t> RunKeyPressureRoundForTesting(
+        uint64_t cpu_quota, uint64_t dfs_quota,
+        KeyPressureScanStats* cpu_stats = nullptr);
+    DfsUsageSnapshot ReadDfsUsage(bool capacity_only) const;
+    bool IsKvcsPressureDeletePending(const std::string& key);
     void NofHeartbeatThreadFunc();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -1823,6 +1837,7 @@ class MasterService {
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
     BackgroundWorker kvcs_capacity_refresh_worker_;
+    BackgroundWorker dfs_metadata_flush_worker_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -1890,6 +1905,13 @@ class MasterService {
     std::unique_ptr<MemoryEviction> memory_eviction_;
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
+    struct KeyPressureRound;
+    KeyPressureEvictionConfig key_pressure_config_;
+    std::thread key_pressure_thread_;
+    std::atomic<bool> key_pressure_stop_requested_{false};
+    std::mutex key_pressure_mutex_;
+    std::mutex bucket_eviction_commit_mutex_;
+    std::condition_variable key_pressure_cv_;
 
     std::mutex dfs_runtime_tuning_mutex_;
     static thread_local std::string dfs_last_tuning_error_;
@@ -2425,7 +2447,9 @@ class MasterService {
     double dfs_kvcs_eviction_high_watermark_{0.9};
     double dfs_kvcs_eviction_low_watermark_{0.7};
     mutable std::mutex dfs_kvcs_usage_mutex_;
+    std::chrono::steady_clock::time_point dfs_kvcs_usage_sampled_at_{};
     DfsUsageSnapshot dfs_kvcs_usage_;
+    DfsUsageSnapshot dfs_kvcs_pressure_sample_;
     ShardAllocator* shard_allocator_{nullptr};
     std::mutex dfs_bucket_recovery_mutex_;
 

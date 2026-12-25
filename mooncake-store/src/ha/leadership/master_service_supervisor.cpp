@@ -766,9 +766,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // already stopped.
         auto stop_term_resources =
             [&](std::unique_ptr<LeadershipMonitorHandle>& monitor) {
+                wrapped_master_service->RequestKeyPressureStop();
                 drain_workers();
                 StopLeadershipMonitor(monitor);
                 wrapped_master_service->StopBatchOpLogWriter();
+                wrapped_master_service->StopKeyPressureEviction();
                 DeactivateServingState(admin_server, label_reconciler);
                 // Local cleanup requests finish or time out before the lease
                 // release; a server that accepted a request whose reply was
@@ -891,9 +893,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                      worker_pool.get(), epoch_pool.get());
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
-            *leadership_session, [&server, &admin_server, &serving_state,
-                                  &label_reconciler](auto reason) {
+            *leadership_session,
+            [&server, &admin_server, &serving_state, &label_reconciler,
+             &wrapped_master_service](auto reason) {
                 serving_state.RequestShutdown([&]() {
+                    wrapped_master_service->RequestKeyPressureStop();
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
@@ -926,6 +930,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         ServingShutdownTrigger shutdown_trigger(shutdown_requested, [&]() {
             serving_state.RequestShutdown([&]() {
+                wrapped_master_service->RequestKeyPressureStop();
                 admin_server.SetServiceAvailable(false);
                 label_reconciler.SetLeader(false);
                 SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
@@ -1028,6 +1033,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
 
         auto server_err = std::move(ec.value()).get();
+        wrapped_master_service->RequestKeyPressureStop();
         shutdown_trigger.Stop();
         // Finish the calls the workers still hold before the term's OpLog
         // writer and leadership go, as inline handlers would have.
@@ -1036,6 +1042,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         StopLeadershipMonitor(leadership_monitor_handle);
         wrapped_master_service->StopBatchOpLogWriter();
+        wrapped_master_service->StopKeyPressureEviction();
         DeactivateServingState(admin_server, label_reconciler);
         wrapped_master_service->StopHttpMetadataCleanup();
         auto err = release_term("serving");

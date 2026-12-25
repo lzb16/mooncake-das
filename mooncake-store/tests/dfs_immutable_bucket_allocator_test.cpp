@@ -1074,9 +1074,19 @@ TEST(ImmutableBucketAllocatorTest, MarkCommittedValidatesDescriptorIdentity) {
     EXPECT_FALSE(alloc.MarkCommitted("k", wrong));
     EXPECT_FALSE(alloc.MarkCommitted("other_key", *desc));
 
+    const auto& query = alloc;
+    EXPECT_FALSE(query.HasCommittedEntry("k", *desc));
     EXPECT_TRUE(alloc.MarkCommitted("k", *desc));
+    EXPECT_TRUE(query.HasCommittedEntry("k", *desc));
+    EXPECT_FALSE(query.HasCommittedEntry("k", wrong));
+    auto stale_generation = *desc;
+    stale_generation.allocation_generation = desc->AllocationGeneration() + 1;
+    EXPECT_FALSE(query.HasCommittedEntry("k", stale_generation));
+
     // Idempotent: a duplicate PutEnd for the same generation still succeeds.
     EXPECT_TRUE(alloc.MarkCommitted("k", *desc));
+    alloc.Free("k", *desc);
+    EXPECT_FALSE(query.HasCommittedEntry("k", *desc));
 }
 
 // ---------------------------------------------------------------------------

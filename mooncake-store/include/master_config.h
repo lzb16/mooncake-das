@@ -92,6 +92,16 @@ inline std::string ResolveConfiguredHABackendConnstring(
 }
 
 // The configuration for the master server
+struct KeyPressureEvictionConfig {
+    // Decimal fixed point with up to 18 fractional digits.
+    static constexpr uint64_t kRatioScale = 1'000'000'000'000'000'000;
+    uint64_t key_threshold = 0;
+    uint64_t rss_threshold_bytes = 0;
+    uint64_t ratio = kRatioScale / 10;
+
+    bool enabled() const { return key_threshold || rss_threshold_bytes; }
+};
+
 struct MasterConfig {
     MetricsBootstrapConfig metrics;
     uint32_t rpc_port;
@@ -106,6 +116,7 @@ struct MasterConfig {
     uint64_t default_kv_soft_pin_ttl;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     bool allow_evict_soft_pinned_objects;
+    KeyPressureEvictionConfig key_pressure;
     double eviction_ratio;
     double eviction_high_watermark_ratio;
     double tenant_eviction_high_watermark_ratio;
@@ -223,6 +234,7 @@ struct MasterConfig {
 
 class MasterServiceSupervisorConfig {
    public:
+    KeyPressureEvictionConfig key_pressure;
     // no default values (required parameters) - using RequiredParam
     RequiredParam<MetricsBootstrapConfig> metrics{"metrics"};
     RequiredParam<int64_t> default_kv_lease_ttl{"default_kv_lease_ttl"};
@@ -346,6 +358,7 @@ class MasterServiceSupervisorConfig {
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
+        key_pressure = config.key_pressure;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
@@ -540,6 +553,7 @@ class WrappedMasterServiceConfig {
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     bool enable_metric_reporting = true;
     uint16_t http_port = 9003;
+    KeyPressureEvictionConfig key_pressure;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
@@ -635,6 +649,7 @@ class WrappedMasterServiceConfig {
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = config.metrics.enabled;
         http_port = static_cast<uint16_t>(config.metrics.port);
+        key_pressure = config.key_pressure;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
@@ -760,6 +775,7 @@ class WrappedMasterServiceConfig {
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = metrics.enabled;
         http_port = static_cast<uint16_t>(metrics.port);
+        key_pressure = config.key_pressure;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
@@ -1211,6 +1227,7 @@ class MasterServiceConfig {
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
+    KeyPressureEvictionConfig key_pressure;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
@@ -1306,6 +1323,7 @@ class MasterServiceConfig {
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
+        key_pressure = config.key_pressure;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =

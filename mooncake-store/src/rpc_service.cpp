@@ -174,6 +174,14 @@ void WrappedMasterService::StopBatchOpLogWriter() {
     master_service_.StopBatchOpLogWriter();
 }
 
+void WrappedMasterService::RequestKeyPressureStop() {
+    master_service_.RequestKeyPressureStop();
+}
+
+void WrappedMasterService::StopKeyPressureEviction() {
+    master_service_.StopKeyPressureEviction();
+}
+
 void WrappedMasterService::StopHttpMetadataCleanup() {
     master_service_.StopHttpMetadataCleanup();
 }

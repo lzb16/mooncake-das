@@ -7,6 +7,8 @@
 
 #include <algorithm>  // For std::max, std::min
 #include <atomic>  // For std::atomic
+#include <charconv>
+#include <string_view>
 #include <chrono>  // For std::chrono
 #include <csignal>
 #include <cstdlib>  // For std::getenv
@@ -20,6 +22,7 @@
 #include <ylt/easylog/record.hpp>
 
 #include "allocator_status.h"
+#include "config/dfs_enablement_config.h"
 #include "config/metrics_bootstrap_config_loader.h"
 #include "config/rpc_protocol_config.h"
 #include "default_config.h"
@@ -128,6 +131,54 @@ std::string ResolveMetadataServerForCleanup() {
     }
 
     return {};
+}
+
+bool LoadKeyPressureConfig(mooncake::KeyPressureEvictionConfig& config) {
+    auto read = [](const char* name, uint64_t& value) {
+        const char* env = std::getenv(name);
+        if (!env) return true;
+        const std::string_view input(env);
+        auto [end, error] =
+            std::from_chars(input.data(), input.data() + input.size(), value);
+        if (error == std::errc{} && end == input.data() + input.size()) {
+            return true;
+        }
+        LOG(ERROR) << "Invalid unsigned integer for " << name;
+        return false;
+    };
+    if (!read("MOONCAKE_MASTER_KEY_EVICT_THRESHOLD", config.key_threshold) ||
+        !read("MOONCAKE_MASTER_RSS_EVICT_THRESHOLD_BYTES",
+              config.rss_threshold_bytes)) {
+        return false;
+    }
+
+    constexpr char kRatio[] = "MOONCAKE_MASTER_KEY_EVICT_RATIO";
+    if (const char* env = std::getenv(kRatio)) {
+        constexpr auto scale = mooncake::KeyPressureEvictionConfig::kRatioScale;
+        std::string_view ratio(env);
+        const auto dot = ratio.find('.');
+        const auto whole = ratio.substr(0, dot);
+        const auto fraction =
+            dot == ratio.npos ? std::string_view{} : ratio.substr(dot + 1);
+        if ((whole.empty() || whole == "0" || whole == "1") &&
+            fraction.size() <= 18 &&
+            fraction.find_first_not_of("0123456789") == ratio.npos) {
+            uint64_t units = whole == "1" ? scale : 0;
+            uint64_t place = scale;
+            for (char digit : fraction) {
+                place /= 10;
+                units += static_cast<uint64_t>(digit - '0') * place;
+            }
+            if (units > 0 && units <= scale) {
+                config.ratio = units;
+                return true;
+            }
+        }
+        LOG(ERROR) << kRatio << " must be a decimal in (0, 1] with at most "
+                   << "18 fractional digits";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -1478,6 +1529,14 @@ int main(int argc, char* argv[]) {
         loaded_default_config = &default_config;
     }
     LoadConfigFromCmdline(master_config, !conf_path.empty());
+    if (!LoadKeyPressureConfig(master_config.key_pressure)) return 1;
+    if (master_config.key_pressure.enabled() &&
+        mooncake::DfsEnablementConfig::FromEnvironment().enabled &&
+        master_config.enable_oplog) {
+        LOG(ERROR)
+            << "Key pressure eviction is incompatible with OpLog recovery";
+        return 1;
+    }
     try {
         master_config.metrics = mooncake::ResolveMetricsBootstrapConfig(
             loaded_default_config, GetMetricsBootstrapCommandLineOverrides());

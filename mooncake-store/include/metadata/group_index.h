@@ -60,7 +60,10 @@ class StripedGroupIndex {
         std::unique_lock<std::shared_mutex> lock(stripe.mutex);
         if (const auto it = stripe.groups.find(group_id);
             it != stripe.groups.end()) {
-            it->second.member_keys.emplace(member_key);
+            if (it->second.member_keys.emplace(member_key).second) {
+                it->second.lease->membership_version.fetch_add(
+                    1, std::memory_order_release);
+            }
             return it->second.lease;
         }
         GroupState group;
@@ -91,6 +94,8 @@ class StripedGroupIndex {
             return false;
         }
         it->second.member_keys.erase(member);
+        it->second.lease->membership_version.fetch_add(
+            1, std::memory_order_release);
         if (it->second.Empty()) {
             stripe.groups.erase(it);
             group_count_.fetch_sub(1, std::memory_order_relaxed);

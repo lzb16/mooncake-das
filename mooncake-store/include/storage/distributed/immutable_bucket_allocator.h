@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -483,6 +484,19 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      */
     size_t FlushDirtyMetadata();
 
+    // Snapshot the order of the bucket sources and visit committed entries in
+    // bounded batches. The cursor contains no iterators or bucket locks.
+    struct PressureScanPosition {
+        size_t bucket_count = 0;
+        size_t slot = 0;
+        size_t offset = 0;
+    };
+    std::vector<int64_t> PressureBuckets() const;
+    bool SamplePressureBucket(int64_t id, PressureScanPosition& position,
+                              std::vector<EvictionCandidate>& samples) const;
+    bool HasCommittedEntry(const std::string& key,
+                           const DistributedFSDescriptor& descriptor) const;
+
     // True when this allocator can refresh sealed bucket mtimes. Flushing is
     // already gated on bucket recovery, so this only encodes whether the
     // private provider is present and the write-context switch is on.
@@ -644,7 +658,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Seals the currently active bucket - it stops accepting allocations - and
     // marks it for persistence. Requires `pool_mutex_`, without `buckets_mutex_`
     // or any `BucketState::mutex`.
-    void SealActiveBucketLocked();
+    BucketPtr SealActiveBucketLocked();
+    size_t FlushBucketMetadata(std::span<const BucketPtr> buckets);
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
     // Reserves identity under `pool_mutex_`, preallocates outside it, then
@@ -658,7 +673,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void RollbackBucketPublicationLocked(int64_t bucket_id,
                                          const BucketPtr& bucket);
     size_t EffectiveReadyTargetLocked() const;
-    BucketPtr PromoteReadyBucketLocked();
+    BucketPtr PromoteReadyBucketLocked(BucketPtr& sealed_bucket);
     bool ActiveBucketHasSpaceLocked(uint64_t required,
                                     BucketPtr* bucket = nullptr,
                                     uint64_t allocation_alignment = 0) const;
@@ -737,7 +752,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // `shared_lock(bucket.mutex)` (or `unique_lock`). Returns nullptr when stale.
     BucketEntry* FindMatchingEntryInBucketLocked(
         BucketState& bucket, const std::string& key,
-        const DistributedFSDescriptor& desc, bool verify_key_index = true);
+        const DistributedFSDescriptor& desc,
+        bool verify_key_index = true) const;
 
     tl::expected<void, ErrorCode> RecoverFromDisk(bool recover_metadata);
 
