@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -632,51 +633,61 @@ bool MasterService::RecoverDfsRootAfterReplacement(
                        << root;
             return false;
         }
-        // Read and validate the static configuration before retiring the old
-        // allocator. Retire itself does not take the runtime tuning mutex.
-        auto config = DistributedStorageConfig::FromEnvironment();
-        if (config.allocator_type != DfsAllocatorType::BUCKET ||
-            config.fsdir != root) {
-            LOG(ERROR) << "DFS configuration changed during root recovery, "
-                          "root="
-                       << root << ", config={" << config.FormatStr() << "}";
-            return false;
-        }
-        replacement_allocator =
-            bucket_allocator_->RetireAndCreateReplacementAllocator();
+        try {
+            // Read and validate the static configuration before retiring the
+            // old allocator. Retire itself does not take the runtime tuning
+            // mutex.
+            auto config = DistributedStorageConfig::FromEnvironment();
+            if (config.allocator_type != DfsAllocatorType::BUCKET ||
+                config.fsdir != root) {
+                LOG(ERROR) << "DFS configuration changed during root recovery, "
+                              "root="
+                           << root << ", config={" << config.FormatStr() << "}";
+                return false;
+            }
+            retired_dfs_allocators_.reserve(retired_dfs_allocators_.size() + 1);
+            replacement_allocator =
+                bucket_allocator_->RetireAndCreateReplacementAllocator();
 
-        // Retire marks the old allocator uninitialized. A PUT arriving after
-        // this point therefore returns 409; a PUT completed before Retire is
-        // visible in this short snapshot critical section.
-        std::optional<DfsBucketTuning> runtime_tuning;
-        std::optional<int64_t> runtime_max_bucket_count;
-        {
-            std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
-            runtime_tuning = dfs_runtime_tuning_;
-            runtime_max_bucket_count = dfs_runtime_max_bucket_count_;
-        }
-        if (runtime_max_bucket_count && *runtime_max_bucket_count > 0) {
-            config.max_bucket_count = *runtime_max_bucket_count;
-        }
-        if (runtime_tuning) {
-            config.ready_bucket_target = runtime_tuning->ready_bucket_count;
-            config.bucket_allocation_timeout_ms =
-                runtime_tuning->bucket_allocation_timeout_ms;
-            config.eviction_high_watermark =
-                runtime_tuning->eviction_high_watermark;
-            config.eviction_low_watermark = runtime_tuning->eviction_low_watermark;
-            config.eviction_check_interval = std::chrono::seconds(
-                runtime_tuning->eviction_check_interval_seconds);
-        }
-        auto initialized = replacement_allocator->Init(config);
-        if (!initialized) {
-            LOG(ERROR) << "Failed to rebuild DFS bucket allocator after root "
+            // Retire marks the old allocator uninitialized. A PUT arriving
+            // after this point therefore returns 409; a PUT completed before
+            // Retire is visible in this short snapshot critical section.
+            std::optional<DfsBucketTuning> runtime_tuning;
+            std::optional<int64_t> runtime_max_bucket_count;
+            {
+                std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
+                runtime_tuning = dfs_runtime_tuning_;
+                runtime_max_bucket_count = dfs_runtime_max_bucket_count_;
+            }
+            if (runtime_max_bucket_count && *runtime_max_bucket_count > 0) {
+                config.max_bucket_count = *runtime_max_bucket_count;
+            }
+            if (runtime_tuning) {
+                config.ready_bucket_target = runtime_tuning->ready_bucket_count;
+                config.bucket_allocation_timeout_ms =
+                    runtime_tuning->bucket_allocation_timeout_ms;
+                config.eviction_high_watermark =
+                    runtime_tuning->eviction_high_watermark;
+                config.eviction_low_watermark =
+                    runtime_tuning->eviction_low_watermark;
+                config.eviction_check_interval = std::chrono::seconds(
+                    runtime_tuning->eviction_check_interval_seconds);
+            }
+            auto initialized = replacement_allocator->Init(config);
+            if (!initialized) {
+                LOG(ERROR)
+                    << "Failed to rebuild DFS bucket allocator after root "
+                       "replacement, root="
+                    << root << ", error=" << initialized.error();
+                return false;
+            }
+            (void)replacement_allocator->TakeRecoveredReplicas();
+        } catch (const std::exception& error) {
+            LOG(ERROR) << "Failed to prepare DFS bucket allocator for root "
                           "replacement, root="
-                       << root << ", error=" << initialized.error();
+                       << root << ", error=" << error.what();
             return false;
         }
-        (void)replacement_allocator->TakeRecoveredReplicas();
-        retired_dfs_allocators_.reserve(retired_dfs_allocators_.size() + 1);
     }
 
     if (!InitializeDfsRootGuard(root, identity)) {

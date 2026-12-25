@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -235,31 +236,39 @@ ImmutableBucketAllocator::~ImmutableBucketAllocator() {
     initialized_.store(false, std::memory_order_release);
     StopBucketWorkers();
 
-    // A clean shutdown must not leave a sealed bucket's metadata unwritten.
-    // The still-active bucket is deliberately left unpersisted: its data is
-    // discarded on the next start, which is the accepted trade-off for keeping
-    // the hot path free of metadata I/O.
-    FlushDirtyMetadata();
+    try {
+        // A clean shutdown must not leave a sealed bucket's metadata unwritten.
+        // The still-active bucket is deliberately left unpersisted: its data is
+        // discarded on the next start, which is the accepted trade-off for
+        // keeping the hot path free of metadata I/O.
+        FlushDirtyMetadata();
 
-    std::vector<int64_t> ready_bucket_ids;
-    {
-        std::lock_guard<std::mutex> pool_lock(pool_mutex_);
+        std::vector<int64_t> ready_bucket_ids;
         {
-            std::shared_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
-            for (const auto& [id, state] : buckets_) {
-                if (state->evicting.load(std::memory_order_acquire)) {
-                    MasterMetricManager::instance()
-                        .add_dfs_bucket_pending_deletion(
-                            -1, -static_cast<int64_t>(state->append_offset.load(
+            std::lock_guard<std::mutex> pool_lock(pool_mutex_);
+            {
+                std::shared_lock<std::shared_mutex> buckets_lock(
+                    buckets_mutex_);
+                for (const auto& [id, state] : buckets_) {
+                    if (state->evicting.load(std::memory_order_acquire)) {
+                        MasterMetricManager::instance()
+                            .add_dfs_bucket_pending_deletion(
+                                -1,
+                                -static_cast<int64_t>(state->append_offset.load(
                                     std::memory_order_relaxed)));
+                    }
                 }
             }
+            ready_bucket_ids = DetachReadyBucketsLocked();
+            UpdateBucketPoolMetricsLocked();
         }
-        ready_bucket_ids = DetachReadyBucketsLocked();
-        UpdateBucketPoolMetricsLocked();
-    }
-    for (const int64_t bucket_id : ready_bucket_ids) {
-        DeleteBucketFiles(bucket_id);
+        for (const int64_t bucket_id : ready_bucket_ids) {
+            DeleteBucketFiles(bucket_id);
+        }
+    } catch (const std::bad_alloc&) {
+        // A failed replacement Init can unwind here under memory pressure.
+        LOG(ERROR) << "Unable to finish DFS bucket allocator cleanup due to "
+                      "memory allocation failure";
     }
     if (fs_adapter_) fs_adapter_->Shutdown();
 }
@@ -547,19 +556,22 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
 
 std::unique_ptr<ImmutableBucketAllocator>
 ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
-    initialized_.store(false, std::memory_order_release);
-    StopBucketWorkers();
-
+    if (before_replacement_allocator_hook_for_testing_) {
+        before_replacement_allocator_hook_for_testing_();
+    }
     auto replacement = std::make_unique<ImmutableBucketAllocator>();
+    auto empty_snapshot = std::make_shared<BucketIdSnapshot>();
 
     // Swap out heavy containers under locks and destroy them outside all locks.
     // Declare `retired_buckets` before `retired_key_shards` so the non-owning
     // `string_view` keys in `retired_key_shards` are destroyed first.
     std::unordered_map<int64_t, BucketPtr> retired_buckets;
-    std::array<ShardedKeyIndex::ShardMap, ShardedKeyIndex::kShards>
-        retired_key_shards;
+    std::vector<ShardedKeyIndex::Shard> retired_key_shards;
     std::deque<EvictedBucket> retired_delete_queue;
     std::vector<RecoveredReplica> retired_recovered;
+
+    initialized_.store(false, std::memory_order_release);
+    StopBucketWorkers();
 
     // No bucket from the old directory is valid in the replacement root. Do
     // not run normal eviction cleanup here: an fd may still name an unlinked
@@ -587,10 +599,10 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
 
         ready_bucket_ids_.clear();
         retired_delete_queue.swap(delete_queue_);
-        key_index_.SwapOut(retired_key_shards);
+        retired_key_shards = key_index_.ReleaseShards();
         retired_buckets.swap(buckets_);
         SyncBucketCountLocked();
-        PublishBucketIdSnapshotLocked();
+        PublishBucketIdSnapshotLocked(std::move(empty_snapshot));
         retired_recovered.swap(recovered_replicas_);
 
         {
@@ -631,14 +643,6 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
                         state->append_offset.load(std::memory_order_relaxed)));
         }
     }
-    // Explicitly tear down key views before the owning BucketState maps.
-    retired_delete_queue.clear();
-    for (auto& shard : retired_key_shards) {
-        shard.clear();
-    }
-    retired_buckets.clear();
-    retired_recovered.clear();
-
     // Keep the adapter alive with the retired allocator. A maintenance path
     // may already be inside an adapter call using a borrowed pointer, and a
     // synchronous creation may still own a reservation while outside
@@ -2911,8 +2915,8 @@ bool ImmutableBucketAllocator::DiscardMissingBucketIfEmpty(int64_t bucket_id) {
     return true;
 }
 
-void ImmutableBucketAllocator::PublishBucketIdSnapshotLocked() {
-    auto snapshot = std::make_shared<BucketIdSnapshot>();
+void ImmutableBucketAllocator::PublishBucketIdSnapshotLocked(
+    std::shared_ptr<BucketIdSnapshot> snapshot) {
     snapshot->version = bucket_snapshot_version_.load(
                             std::memory_order_relaxed) +
                         1;

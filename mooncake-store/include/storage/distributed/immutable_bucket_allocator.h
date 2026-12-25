@@ -21,6 +21,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "common/dfs_hash_stripe_count.h"
 #include "common/shrink_buckets.h"
 #include "common/transparent_string_hash.h"
 #include "storage/distributed/bucket_entry_layout.h"
@@ -142,8 +143,8 @@ enum class BucketEntryState : int32_t {
  *      take `shared_lock`, copy `BucketPtr`, and unlock immediately)
  *   4. `BucketState::mutex` (per-bucket `std::shared_mutex`, guards `entries`
  *      map structure and non-atomic per-bucket fields)
- *   5. `ShardedKeyIndex::Shard::lock` (1024 independent `std::shared_mutex`
- *      shards; multi-key operations sort by shard index `0..1023` ascending)
+ *   5. `ShardedKeyIndex::Shard::lock` (one `std::shared_mutex` per shard;
+ *      multi-key operations sort by shard index ascending)
  *   6. `lru_mutex_` (leaf lock for `lru_list_` / `low_utilization_buckets_`;
  *      acquires no other lock)
  *
@@ -529,7 +530,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     friend class PendingEviction;
     friend class test::ImmutableBucketAllocatorTestPeer;
 
-    void PublishBucketIdSnapshotLocked();
+    void PublishBucketIdSnapshotLocked(
+        std::shared_ptr<BucketIdSnapshot> snapshot =
+            std::make_shared<BucketIdSnapshot>());
 
     // Shared implementation for watermark-driven and allocation-failure-driven
     // eviction. The latter bypasses only the watermark gate and still observes
@@ -805,16 +808,16 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // recovery is disabled. Joined by StopBucketWorkers().
     std::thread legacy_cleanup_worker_;
     std::function<void()> before_bucket_preallocate_hook_for_testing_;
-    // Level 5: 1024-shard key index with per-shard shared_mutex. Keeps
-    // TransparentStringHash without per-node hash caching (~800MB saved at
-    // 100M keys) because 1024 shards cap single-shard rehashes to ms-scale.
+    std::function<void()> before_replacement_allocator_hook_for_testing_;
+    // Level 5: Key index with a shared_mutex per shard. It uses the same
+    // build-time shard count as the master metadata route.
     class ShardedKeyIndex {
         friend class test::ImmutableBucketAllocatorTestPeer;
 
        public:
-        static constexpr size_t kShards = 1024;
-        static_assert((kShards & (kShards - 1)) == 0,
-                      "kShards must be a power of two");
+        static constexpr size_t kShards = kDefaultDfsHashStripeCount;
+        static_assert(kShards > 0 && (kShards & (kShards - 1)) == 0,
+                      "kShards must be a positive power of two");
 
         using ShardMap = std::unordered_map<std::string_view, int64_t,
                                             TransparentStringHash,
@@ -831,6 +834,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                                     Apply&& apply) {
             // The caller holds the bucket lock; apply must not acquire LRU or
             // any earlier-level lock, and must not perform I/O.
+            std::shared_lock table_lock(shard_table_mutex_);
+            if (shards_.empty()) return false;
             auto& shard = shards_[ShardIndex(key)];
             std::unique_lock<std::shared_mutex> lock(shard.lock);
             auto it = shard.map.find(key);
@@ -843,6 +848,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         }
 
         void ShrinkPending() {
+            std::shared_lock table_lock(shard_table_mutex_);
+            if (shards_.empty()) return;
             size_t processed = 0;
             for (size_t scanned = 0; scanned < kShards && processed < 8;
                  ++scanned) {
@@ -859,20 +866,23 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         }
 
         void Clear() {
+            std::shared_lock table_lock(shard_table_mutex_);
             for (auto& shard : shards_) {
                 std::unique_lock<std::shared_mutex> lock(shard.lock);
                 shard.map.clear();
             }
         }
 
-        void SwapOut(std::array<ShardMap, kShards>& out) {
-            for (size_t i = 0; i < kShards; ++i) {
-                std::unique_lock<std::shared_mutex> lock(shards_[i].lock);
-                out[i].swap(shards_[i].map);
-            }
+        std::vector<Shard> ReleaseShards() {
+            std::vector<Shard> retired;
+            std::unique_lock table_lock(shard_table_mutex_);
+            retired.swap(shards_);
+            return retired;
         }
 
         std::optional<int64_t> FindBucket(std::string_view key) const {
+            std::shared_lock table_lock(shard_table_mutex_);
+            if (shards_.empty()) return std::nullopt;
             const auto& shard = shards_[ShardIndex(key)];
             std::shared_lock<std::shared_mutex> lock(shard.lock);
             auto it = shard.map.find(key);
@@ -881,12 +891,12 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         }
 
         bool Contains(std::string_view key) const {
-            const auto& shard = shards_[ShardIndex(key)];
-            std::shared_lock<std::shared_mutex> lock(shard.lock);
-            return shard.map.find(key) != shard.map.end();
+            return FindBucket(key).has_value();
         }
 
         void InsertOrAssign(std::string_view key, int64_t bucket_id) {
+            std::shared_lock table_lock(shard_table_mutex_);
+            if (shards_.empty()) return;
             auto& shard = shards_[ShardIndex(key)];
             std::unique_lock<std::shared_mutex> lock(shard.lock);
             shard.map.insert_or_assign(key, bucket_id);
@@ -894,9 +904,12 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
         // Atomically claims `key` for `bucket_id` only if absent from the
         // index. Returns std::nullopt when claimed, or the existing owner's
-        // bucket_id without overwriting when already present.
+        // bucket_id when already present. On a retired index, reject the claim
+        // with the caller's bucket ID.
         std::optional<int64_t> TryClaim(std::string_view key,
                                         int64_t bucket_id) {
+            std::shared_lock table_lock(shard_table_mutex_);
+            if (shards_.empty()) return bucket_id;
             auto& shard = shards_[ShardIndex(key)];
             std::unique_lock<std::shared_mutex> lock(shard.lock);
             auto [it, inserted] = shard.map.try_emplace(key, bucket_id);
@@ -905,6 +918,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         }
 
         bool EraseIfMatches(std::string_view key, int64_t bucket_id) {
+            std::shared_lock table_lock(shard_table_mutex_);
+            if (shards_.empty()) return false;
             auto& shard = shards_[ShardIndex(key)];
             std::unique_lock<std::shared_mutex> lock(shard.lock);
             auto it = shard.map.find(key);
@@ -930,6 +945,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                       [](const auto& lhs, const auto& rhs) {
                           return lhs.first < rhs.first;
                       });
+            std::shared_lock table_lock(shard_table_mutex_);
+            if (shards_.empty()) return;
             size_t pos = 0;
             while (pos < grouped.size()) {
                 const size_t shard_idx = grouped[pos].first;
@@ -965,7 +982,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
             return TransparentStringHash{}(key) & (kShards - 1);
         }
 
-        std::array<Shard, kShards> shards_;
+        // Take this after any bucket lock and before the individual shard lock.
+        // Retirement takes it exclusively to drain active index operations.
+        mutable std::shared_mutex shard_table_mutex_;
+        std::vector<Shard> shards_ = std::vector<Shard>(kShards);
         std::atomic<size_t> shrink_cursor_{0};
     };
 

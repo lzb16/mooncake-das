@@ -51,10 +51,24 @@ class ImmutableBucketAllocatorTestPeer {
     static size_t IndexCapacity(ImmutableBucketAllocator& allocator,
                                 const std::string& key, size_t reserve = 0) {
         auto& index = allocator.key_index_;
+        std::shared_lock table_lock(index.shard_table_mutex_);
         auto& shard = index.shards_[index.ShardIndex(key)];
         std::unique_lock<std::shared_mutex> lock(shard.lock);
         if (reserve) shard.map.rehash(reserve);
         return shard.map.bucket_count();
+    }
+
+    static size_t IndexShardCapacity(
+        const ImmutableBucketAllocator& allocator) {
+        const auto& index = allocator.key_index_;
+        std::shared_lock table_lock(index.shard_table_mutex_);
+        return index.shards_.capacity();
+    }
+
+    static void SetBeforeReplacementAllocatorHook(
+        ImmutableBucketAllocator& allocator, std::function<void()> hook) {
+        allocator.before_replacement_allocator_hook_for_testing_ =
+            std::move(hook);
     }
 
     static auto PoolWaitState(ImmutableBucketAllocator& allocator) {
