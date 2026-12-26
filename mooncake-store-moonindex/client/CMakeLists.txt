@@ -111,6 +111,11 @@ if(BUILD_UNIT_TESTS)
                                   "MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=1")
   add_test(NAME moonindex_unified_buffer COMMAND moonindex_io_test prefetch)
   add_test(NAME moonindex_routed_sessions COMMAND moonindex_io_test routed)
+  add_test(NAME moonindex_read_shutdown COMMAND moonindex_io_test shutdown)
+  add_test(NAME moonindex_window_reads COMMAND moonindex_io_test windows)
+  set_tests_properties(
+    moonindex_read_shutdown moonindex_window_reads
+    PROPERTIES TIMEOUT 90 ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0")
   set_tests_properties(
     moonindex_bucket_paths moonindex_write_outcomes moonindex_read_protection
     moonindex_unified_buffer moonindex_routed_sessions

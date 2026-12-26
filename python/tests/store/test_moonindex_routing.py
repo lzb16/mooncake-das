@@ -429,6 +429,40 @@ def check_namespace(first, second, peers):
     pytest.fail("routing namespace was ignored")
 
 
+def check_partial_read(reader, peers):
+    # Three windows with a genuine miss alongside the healthy tail.
+    # K3 and K5 were both published on the first server.
+    left, right = pick_heads(reader, peers)
+    keys = ["K3", "K130", "K5", "not-written"]
+    hints = [(left, 0, 1), (right, 1, 2), (left, 2, 4)]
+    options = ExistOptions(False, 2)
+    exists = reader.batch_is_exist
+    assert exists(keys, options, route_hints=hints) == [1, 1, 1, 0]
+    peers[1].stop()
+    failed = -900
+    missed = -704
+    assert exists(keys, options, route_hints=hints) == [1, failed, 1, 0]
+    codes, sources = reader.batch_get_session_start_with_policy(
+        keys, 2, route_hints=hints
+    )
+    assert codes == [0, failed, 0, missed]
+    assert sources == ["dfs", "unknown", "dfs", "unknown"]
+    assert reader.batch_get_session_end(keys) == 0
+
+    out = ctypes.create_string_buffer(b"?" * 12, 12)
+    base = ctypes.addressof(out)
+    assert reader.register_buffer(base, 12) == 0
+    try:
+        dst = [[base + 3 * i] for i in range(len(keys))]
+        lengths = reader.batch_get_into_multi_buffers(
+            keys, dst, [[3]] * len(keys), route_hints=hints
+        )
+        assert lengths == [3, failed, 3, missed]
+        assert out.raw == b"abc???abc???"
+    finally:
+        reader.unregister_buffer(base)
+
+
 @pytest.mark.skipif(
     not Store.supports_moonindex_routing() or not ETCD,
     reason="requires MoonIndex, the test extension and a local etcd binary",
@@ -486,6 +520,7 @@ def test_two_servers(tmp_path):
                 assert reader.batch_is_exist(["K131"]) == [1]
             finally:
                 probe.close()
+            check_partial_read(reader, peers)
             assert not rpc.failed()
         finally:
             reader.close()

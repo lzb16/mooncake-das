@@ -110,8 +110,8 @@ constexpr size_t kMaxIovPerSyscall = 1024;
 
 using IoClock = std::chrono::steady_clock;
 
-// IoBatch completes its callbacks synchronously. All chunks in one
-// submission share the same deadline, including work queued by DFE.
+// IoBatch completes its callbacks synchronously. Only writes carry the
+// writer's deadline. BatchRead owns admission and the DFS read timeout.
 struct BatchIoContext {
     FileSystemAdapter* adapter;
     bool immutable;
@@ -1423,10 +1423,6 @@ DistributedStorageBackend::PrepareReadTasks(
     BucketOpenBatch batch{requests.front().descriptor.MasterEpoch()};
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
-        if (request.Expired()) {
-            results[i] = tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-            continue;
-        }
         auto target = ResolveTarget(
             request.descriptor, request.key, batch, /*for_read=*/true,
             /*prefer_direct=*/!IsBucketMode() ||
@@ -1492,9 +1488,6 @@ void DistributedStorageBackend::ExecuteReadTask(
 tl::expected<DistributedStorageBackend::ResolvedTarget, ErrorCode>
 DistributedStorageBackend::ResolveBufferedReadFallback(
     const DfsReadRequest& request) {
-    if (request.Expired()) {
-        return tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-    }
     // This EFAULT retry runs outside the serial batch preparation loop.
     BucketOpenBatch batch{request.descriptor.MasterEpoch()};
     auto target = ResolveTarget(request.descriptor, request.key, batch,
@@ -1523,9 +1516,6 @@ tl::expected<size_t, ErrorCode> DistributedStorageBackend::ReadTaskAt(
     // Let the kernel validate the same destination on the buffered path.
     auto target = ResolveBufferedReadFallback(request);
     if (!target) return tl::make_unexpected(target.error());
-    if (request.Expired()) {
-        return tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-    }
     return fs_adapter_->ReadAt(target->fd, iov, iovcnt, offset);
 }
 
@@ -1573,10 +1563,6 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
 
     const BatchIoContext io{fs_adapter_.get(), bool(bucket_resolver_)};
     while (done < read_size && index < iovs.size()) {
-        if (request.Expired()) {
-            error = ErrorCode::BATCH_GET_LEASE_EXPIRED;
-            break;
-        }
         std::vector<iovec> pending;
         pending.push_back({static_cast<char*>(iovs[index].iov_base) + consumed,
                            iovs[index].iov_len - consumed});
@@ -1653,7 +1639,6 @@ void DistributedStorageBackend::ExecuteReadTasks(
     std::vector<mooncake_ext_io_request> io_requests;
     std::vector<size_t> task_indices;
     BatchIoContext io{fs_adapter_.get(), bool(bucket_resolver_)};
-    if (io.immutable) io.deadline = requests.front().read_deadline;
     io_requests.reserve(tasks.size());
     task_indices.reserve(tasks.size());
 
@@ -1661,11 +1646,6 @@ void DistributedStorageBackend::ExecuteReadTasks(
         const auto& task = tasks[task_index];
         if (task.entries.empty()) continue;
         const auto& request = requests[task.entries.front().request_index];
-        if (request.Expired()) {
-            results[task.entries.front().request_index] =
-                tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-            continue;
-        }
         auto& iovs = iov_storage[task_index];
         uint64_t collected = 0;
         iovs.reserve(request.slices.size() + 1);
@@ -1745,11 +1725,6 @@ void DistributedStorageBackend::ExecuteReadTasks(
             continue;
         }
         const auto& result = io_results[i];
-        if (result.error_code == ETIMEDOUT && io.Expired()) {
-            results[task.entries.front().request_index] =
-                tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
-            continue;
-        }
         if (task.direct_read &&
             ((result.status == MOONCAKE_EXT_STATUS_IO_ERROR &&
               result.error_code == EFAULT) ||

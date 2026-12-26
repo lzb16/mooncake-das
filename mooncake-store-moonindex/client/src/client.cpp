@@ -6,7 +6,6 @@
 #include <unordered_set>
 #include <glog/logging.h>
 
-#include "moonindex/config.h"
 #include "moonindex/route_plan.h"
 #include "rpc_batch_methods.h"
 #include "storage/distributed/bucket_entry_layout.h"
@@ -75,7 +74,7 @@ mi::BatchReply<T> BindLocations(mi::ServerRouter& router,
     if (!reply) return reply;
     UUID owner{};
     for (size_t i = 0; i < reply->size(); ++i) {
-        auto& item = (*reply)[i];
+        const auto& item = (*reply)[i];
         if (item && !check(*item, i, owner)) {
             return tl::unexpected(mi::RpcFailure::InvalidResponse);
         }
@@ -107,7 +106,17 @@ mi::Batch<T> RouteBatch(
     // reply and the caller scatters them after the join.
     std::vector<mi::BatchReply<T>> replies(
         plan->size(), tl::unexpected(mi::RpcFailure::InvalidResponse));
-    auto run = [&](size_t i, mi::Reply<void> admission) {
+    std::vector<size_t> pending;
+    pending.reserve(plan->size());
+    for (size_t i = 0; i < plan->size(); ++i) {
+        if (auto failure = router.Blocked((*plan)[i].target)) {
+            replies[i] = tl::unexpected(*failure);
+        } else {
+            pending.push_back(i);
+        }
+    }
+    auto run = [&](size_t index, mi::Reply<void> admission) {
+        const auto i = pending[index];
         if (!admission) {
             replies[i] = tl::unexpected(admission.error());
             return;
@@ -115,7 +124,7 @@ mi::Batch<T> RouteBatch(
         const auto& group = (*plan)[i];
         replies[i] = send(group, Gather(keys, group.slots));
     };
-    router.RunGroups(plan->size(), deadline, run);
+    router.RunGroups(pending.size(), deadline, run);
     auto results = Errors<T>(keys.size(), ErrorCode::RPC_FAIL);
     for (size_t i = 0; i < plan->size(); ++i) {
         const auto& slots = (*plan)[i].slots;
@@ -279,16 +288,9 @@ MoonIndexClient::Results<mi::QueryResponse> MoonIndexClient::GetOnSnapshot(
         auto reply = router_->CallBatch<&mi::Channel::BatchGetReplicaList>(
             group.target, subset.size(), deadline, context_, subset, "default",
             policy);
-        auto check = [&](Response& item, size_t, UUID& owner) {
-            if (!item.lease_ttl_ms || item.lease_ttl_ms > UINT32_MAX) {
-                return false;
-            }
-            // Store anchors this duration before lookup. A remote window
-            // may shorten, but never extend, the local protection budget.
-            constexpr uint64_t limit =
-                mi::ServerConfig{}.read_protection_window_ms;
-            item.lease_ttl_ms = std::min(item.lease_ttl_ms, limit);
-            return ValidLocation(item.replicas, ReplicaStatus::COMPLETE,
+        auto check = [&](const Response& item, size_t, UUID& owner) {
+            return item.lease_ttl_ms && item.lease_ttl_ms <= UINT32_MAX &&
+                   ValidLocation(item.replicas, ReplicaStatus::COMPLETE,
                                  context_.layout, owner);
         };
         return BindLocations(*router_, group, std::move(reply), check);

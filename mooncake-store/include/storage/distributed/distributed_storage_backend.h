@@ -72,12 +72,6 @@ struct DfsReadRequest {
     // value_offset. Otherwise slices must cover the whole object.
     uint64_t value_offset = 0;
     bool range_read = false;
-    using Clock = std::chrono::steady_clock;
-    Clock::time_point read_deadline = Clock::time_point::max();
-    bool Expired() const {
-        return read_deadline != Clock::time_point::max() &&
-               Clock::now() >= read_deadline;
-    }
 };
 
 /**

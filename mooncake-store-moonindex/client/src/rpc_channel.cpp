@@ -119,19 +119,6 @@ class RpcChannel final : public Channel {
         }
     }
 
-    bool Probe() override {
-        RpcDrainGuard::ScopedCall call(drain_);
-        if (!call.ok()) return false;
-        auto config = pool_->get_pool_config().client_config;
-        const auto limit = detail::BatchBudget(
-            std::chrono::steady_clock::now() + std::chrono::seconds(1),
-            config.connect_timeout_duration);
-        // Probe a fresh connection. An idle pooled socket may be stale.
-        coro_rpc::coro_rpc_client probe(
-            GetStoreRpcClientIoContextPool().get_executor(), config);
-        return !async_simple::coro::syncAwait(probe.connect(address_, limit));
-    }
-
     BatchReply<Replicas> BatchPutStart(Deadline deadline,
                                        const ChannelContext& client,
                                        const Keys& keys,
@@ -175,8 +162,8 @@ class RpcChannel final : public Channel {
             return Errors<QueryResponse>(count, reply->status);
         }
         if (reply->items.size() != count) return Malformed();
-        // The reader measures from before lookup. Never treat absolute
-        // server Unix seconds as the client's remaining lease duration.
+        // Preserve the wire field for interoperability. It does not set
+        // the immutable bucket's DFS I/O deadline.
         const auto ttl = reply->read_protection_window_ms;
         Batch<QueryResponse> results;
         results.reserve(count);
@@ -260,7 +247,7 @@ class RpcChannel final : public Channel {
         if (epoch == UUID{} || tenant != "default") return results;
         BatchInvalidateDfsBucketsRequest request;
         request.client_id = UuidToString(client.client_id);
-        request.reason = "dfs_read_missing_before_lease_deadline";
+        request.reason = "dfs_read_missing";
         const auto owner = ServerEpochBytes(epoch);
         std::vector<size_t> indices;
         for (size_t i = 0; i < reports.size(); ++i) {

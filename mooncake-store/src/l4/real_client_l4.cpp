@@ -655,10 +655,10 @@ int RealClient::set_service_endpoint(const std::string& endpoint) {
 
 std::vector<int> RealClient::batch_get_session_refresh(
     const std::vector<std::string> &keys, ReadSourcePolicy policy) {
-    std::shared_lock lifecycle(dfs_read_lifecycle_mutex_);
+    auto lifecycle = AcquireReadLock();
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!client_ || closed_.load() || dfs_read_shutting_down_) {
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return results;
     }
@@ -906,7 +906,8 @@ std::vector<int> RealClient::PrefetchSessionKeys(
     const std::vector<size_t> *request_ids) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!client_) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return results;
     }
@@ -980,9 +981,7 @@ std::vector<int> RealClient::PrefetchSessionKeys(
         const uint64_t trace_id =
             dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
         if constexpr (Grouped) {
-            std::shared_lock lock(dfs_read_lifecycle_mutex_);
-            if (closed_.load(std::memory_order_acquire) ||
-                dfs_read_shutting_down_ || !dfs_h2d_stream_pool_) {
+            if (!dfs_h2d_stream_pool_) {
                 for (const auto *entry : dfs_entries) {
                     results[entry->original_idx] =
                         toInt(ErrorCode::TRANSFER_FAIL);

@@ -103,7 +103,7 @@ stateDiagram-v2
 ### 4.2 阶段二：Server Write Pool、Lane 调度与本机内存占位
 
 1. **入口守门**：`RpcDispatcher` 在 I/O 线程核验本机处于 `READY`、未超 12 秒本地租约安全截止点及报文合法性。随后检查两道本地过载保护：
-   - 若单机双口径内存达到 **95% 硬上限（默认 190 GB）**，立即返回 `NO_AVAILABLE_HANDLE` 快速失败防 OOM（不返回 `UNAVAILABLE_IN_CURRENT_STATUS`，避免触发 Client 将该节点从 HRW 候选摘除而误伤读路径与 `BatchPutEnd`）；
+   - 若单机双口径内存达到 **95% 硬上限（默认 190 GB）**，立即返回 `NO_AVAILABLE_HANDLE` 快速失败防 OOM，不影响 Client 的选址与网络状态；
    - 所有 Lane 队列饱和返回 -1010。按请求中的 rpc_timeout_ms 检查排队预算，出队过期返回 -1600。
 2. **最短排队 Lane 调度**：整个目标子批交给**当前排队最短的 1 条 Allocation Lane**（Least-Queued，相同时轮询兜底），确保同子批连续对象顺序落入同一 `ACTIVE` 桶的连续偏移；不同 Lane 并行执行，通过 `ObjectIndex` 的 key 条带锁协调同 key 互斥。
 3. **排重、空间布局与切桶**：
@@ -208,7 +208,7 @@ flowchart LR
 | | 4 | Buffer 耗尽或 D2H 拷贝失败 | 暂存等待超时 / 拷贝错 | 保留已暂存前缀，失败及未暂存项标 `REVOKE` | 守住 I1 |
 | | 5 | Client 崩溃或无法入队 | 无显式通知 / 队列满 | 释放未用 Buffer；未提交占位满 30 秒可覆盖或随整桶回收 | 守住 I1、I7 |
 | **网络与路由** | 6 | 无可用 `READY` 候选 | `ServerRouter` 候选为空 | 立即返回 `DFS_SERVICE_UNAVAILABLE`，不阻塞等 etcd | 保护前台延迟 |
-| | 7 | `BatchPutStart` 断连、超时或返回 `UNAVAILABLE_IN_CURRENT_STATUS` | RPC 结果 | 触发 Client 本地 `Exclude` 摘除；当次直接失败不重试 | 守住 I6，防重试风暴 |
+| | 7 | `BatchPutStart` 断连、超时或返回 `UNAVAILABLE_IN_CURRENT_STATUS` | RPC 结果 | 当次直返不重试，仅断连或网络超时触发限流，End 和 Revoke 仍向原进程尝试一次 | 守住 I6，防重试风暴 |
 | | 8 | `BatchPutEnd` 目标已崩溃、断连或重启换代 | RPC 失败或服务端代际拒收 | 不重试、不改投其他节点；崩溃节点旧目录 30 秒后整批清理 | 守住 I6、I8 |
 | | 9 | `BatchPutEnd` 超时（结果未知） | RPC 超时 | 不重发、不补发 `REVOKE`；已翻转项生效，未翻转项满 30 秒可覆盖 | 守住 I6 |
 | **Server 与内存防线** | 10 | 两条 Lane 并发写同 key | `key 条带锁` 互斥 | 本机最多一个有效占位，后到项返回 `-705` | 守住 I4 |
@@ -252,6 +252,6 @@ flowchart LR
 3. **30 秒覆盖边界与迟到 `End`（I4、I8）**：占位 29 秒新写返 `-705`，满 30 秒新写换新偏移后注入旧 `End` 和旧 `Revoke`，验证均被安全跳过不改变新占位。
 4. **切桶、封存提交与预建池耗尽（I2、I5）**：切桶时让已发放在途 `End` 落到 `SEALED` 桶验证发布成功；注入 `ENOSPC` 耗尽预建池验证前桶前缀可读、后续截断返 `NO_AVAILABLE_HANDLE`。
 5. **同址重启与代际拒收（I8）**：`BatchPutStart` 后重启同址 Server，验证旧代提交和撤销均被新进程以 `INVALID_WRITE` 逐项拒绝，绝不污染新代际索引。
-6. **95% 内存硬上限与不误摘节点**：构造 95% 内存水位，验证新 `BatchPutStart` 快速返回 `NO_AVAILABLE_HANDLE` 且 Client 不触发 `Exclude`，同时该节点在途 `BatchPutEnd` 与 `BatchGet` 保持正常。
+6. **95% 内存硬上限与不误摘节点**：构造 95% 内存水位，验证新 `BatchPutStart` 快速返回 `NO_AVAILABLE_HANDLE` 且 Client 不限流、不调整选址，同时该节点在途 `BatchPutEnd` 与 `BatchGet` 保持正常。
 7. **退役并发与可选 CRC-32C**：在 `BatchPutEnd` 到达瞬间将目标桶置 `RETIRING`，验证跳过不发布且无死锁/UAF；分别验证 `MOONCAKE_STORE_CHECKSUM` 开启（含 `crc32c == 0` 边界）与关闭场景。
 8. **100 ms 写基线压测**：模拟 4,000 Client 并发混合读写回填，分别验收 `BatchPutStart`、`BatchPutEnd` 均值 ≤ 100 ms 及 P99/P99.9，并与 Client 异步写 DFS 耗时分开统计。
