@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -541,7 +542,8 @@ DistributedStorageBackend::BatchWrite(
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWriteBlocking(
     const std::vector<DfsWriteRequest>& requests,
-    DfsWriteStageTimings* timings) {
+    DfsWriteStageTimings* const timings,
+    std::chrono::steady_clock::time_point deadline) {
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
     if (timings != nullptr) {
         *timings = DfsWriteStageTimings{};
@@ -649,7 +651,7 @@ DistributedStorageBackend::BatchWriteBlocking(
         if (timings != nullptr) {
             timings->epoch_validate_us = stage_us();
         }
-        return BatchWriteBucket(requests, timings);
+        return BatchWriteBucket(requests, timings, deadline);
     }
     auto validated = ValidateRootIdentity();
     if (!validated) {
@@ -1036,6 +1038,42 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     const std::vector<DfsReadRequest>& requests) {
     if (UsesObjectStorage()) return BatchReadBlocking(requests);
     if (requests.empty()) return {};
+    // Admission and timed workers share one deadline per submission. A
+    // MoonIndex session may reuse positions from several lookups. Keep
+    // their budgets independent and service the earliest window first.
+    // The usual single-window batch needs no grouping or request copies.
+    if (bucket_resolver_ &&
+        std::any_of(requests.begin() + 1, requests.end(), [&](const auto& r) {
+            return r.read_deadline != requests.front().read_deadline;
+        })) {
+        using Clock = DfsReadRequest::Clock;
+        std::map<Clock::time_point, std::vector<size_t>> groups;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            groups[requests[i].read_deadline].push_back(i);
+        }
+        std::vector<tl::expected<void, ErrorCode>> results(
+            requests.size(), tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        for (const auto& [deadline, slots] : groups) {
+            if (Clock::now() >= deadline) {
+                for (auto i : slots) {
+                    results[i] =
+                        tl::unexpected(ErrorCode::BATCH_GET_LEASE_EXPIRED);
+                }
+                continue;
+            }
+            std::vector<DfsReadRequest> batch;
+            batch.reserve(slots.size());
+            for (auto i : slots) batch.push_back(requests[i]);
+            // All members now have the same deadline, so this goes
+            // directly through the normal admission and I/O path.
+            auto part = BatchRead(batch);
+            if (part.size() != slots.size()) continue;
+            for (size_t i = 0; i < part.size(); ++i) {
+                results[slots[i]] = std::move(part[i]);
+            }
+        }
+        return results;
+    }
     const auto request_start = std::chrono::steady_clock::now();
     uint64_t total_bytes = 0;
     uint64_t inflight_bytes = 0;

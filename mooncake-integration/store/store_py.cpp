@@ -50,37 +50,39 @@ constexpr bool kMoonIndexRouting = true;
 constexpr bool kMoonIndexRouting = false;
 #endif
 
-// Copy all Python values while holding the GIL. The shared Store validator
-// checks coverage and conflicting keys before either tier can be written.
+size_t RouteIndex(py::handle value) {
+    if (!PyLong_Check(value.ptr()) || PyBool_Check(value.ptr())) {
+        throw py::type_error("route index must be an integer");
+    }
+    const auto index = PyLong_AsSize_t(value.ptr());
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        throw py::value_error("route index outside size_t range");
+    }
+    return index;
+}
+
+// Copy under the GIL. Store validates ranges and duplicate keys before I/O.
 BatchRouteHints ParseRouteHints(py::handle value) {
     BatchRouteHints hints;
     if (value.is_none()) return hints;
     if (!PyList_Check(value.ptr()) && !PyTuple_Check(value.ptr())) {
-        throw py::type_error("route_hints must be a list or tuple of pairs");
+        throw py::type_error("route_hints must be a list or tuple of triples");
     }
-    const auto runs = py::reinterpret_borrow<py::sequence>(value);
-    hints.reserve(runs.size());
-    for (auto item : runs) {
-        if (!PyTuple_Check(item.ptr()) || PyTuple_GET_SIZE(item.ptr()) != 2) {
-            throw py::type_error("expected (count, head_key) in route_hints");
+    const auto ranges = py::reinterpret_borrow<py::sequence>(value);
+    hints.reserve(ranges.size());
+    for (auto item : ranges) {
+        if (!PyTuple_Check(item.ptr()) || PyTuple_GET_SIZE(item.ptr()) != 3) {
+            throw py::type_error(
+                "expected (key, start_idx, end_idx) in route_hints");
         }
-        const auto pair = py::reinterpret_borrow<py::tuple>(item);
-        auto count = pair[0];
-        auto head = pair[1];
-        if (!PyLong_Check(count.ptr()) || PyBool_Check(count.ptr())) {
-            throw py::type_error("route count must be an integer");
+        const auto range = py::reinterpret_borrow<py::tuple>(item);
+        const auto key = range[0];
+        if (!PyUnicode_Check(key.ptr()) && !PyBytes_Check(key.ptr())) {
+            throw py::type_error("route key must be str or bytes");
         }
-        const auto n = PyLong_AsUnsignedLongLong(count.ptr());
-        if (PyErr_Occurred() || n > UINT32_MAX) {
-            PyErr_Clear();
-            throw py::value_error("route count outside uint32 range");
-        }
-        if (!head.is_none() && !PyUnicode_Check(head.ptr()) &&
-            !PyBytes_Check(head.ptr())) {
-            throw py::type_error("route head must be str, bytes or None");
-        }
-        hints.push_back({static_cast<uint32_t>(n),
-                         head.cast<std::optional<std::string>>()});
+        hints.push_back({key.cast<std::string>(), RouteIndex(range[1]),
+                         RouteIndex(range[2])});
     }
     return hints;
 }
@@ -2849,8 +2851,9 @@ PYBIND11_MODULE(_store, m) {
                     "Whether this extension supports MoonIndex route_hints.")
         .def("moonindex_enabled", &MooncakeStorePyWrapper::moonindex_enabled,
              "Whether this client accepts nonempty route_hints. Pass "
-             "(count, head_key) pairs in key order. Use None for a missing "
-             "head, or omit the keyword to route each full key.")
+             "(key, start_idx, end_idx) in sorted, non-overlapping "
+             "zero-based [start_idx, end_idx) ranges. Gaps route by full "
+             "object key.")
         .def(
             "get_capabilities",
             [](const MooncakeStorePyWrapper &self) {

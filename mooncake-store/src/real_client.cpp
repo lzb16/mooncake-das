@@ -7683,16 +7683,15 @@ GetSessionStartResult RealClient::StartGetSessions(
         detached_prefetch_buffers.reserve(keys.size());
     }
     auto window = hints.begin();
-    size_t end = 0;
     std::shared_ptr<const std::string> head;
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (i == end && window != hints.end()) {
-            end += window->count;
-            head = window->head_key
-                       ? std::make_shared<const std::string>(*window->head_key)
-                       : nullptr;
+        if (window != hints.end() && i == window->end_idx) {
+            head.reset();
             ++window;
+        }
+        if (window != hints.end() && i == window->start_idx) {
+            head = std::make_shared<const std::string>(window->key);
         }
         if (record_access) {
             get_session_access_records_.erase(keys[i]);

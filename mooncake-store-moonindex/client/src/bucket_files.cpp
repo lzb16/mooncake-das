@@ -1,4 +1,5 @@
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/posix_fs_adapter.h"
 
 #include <list>
 
@@ -82,6 +83,10 @@ bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
         *effective = EffectiveDfsConfig{config, root->identity, config.fsdir};
     }
     auto files = std::make_shared<BucketFiles>(backend);
+    if (auto* posix =
+            dynamic_cast<PosixFsAdapter*>(backend.fs_adapter_.get())) {
+        posix->EnableImmutableBucketReads();
+    }
     backend.bucket_resolver_ = [files](const auto& desc, bool read,
                                        bool direct) {
         return files->Resolve(desc, read, direct);
@@ -119,7 +124,12 @@ MoonIndexClient::BucketFiles::Open(const std::string& name, bool read,
                   : direct
                       ? backend.fs_adapter_->OpenFileDirect(opened->path)
                       : backend.fs_adapter_->OpenFileReadOnly(opened->path);
-        if (!fd) return tl::unexpected(fd.error());
+        if (!fd) {
+            if (read && direct && fd.error() == ErrorCode::NOT_SUPPORTED) {
+                return Open(name, true, false);
+            }
+            return tl::unexpected(fd.error());
+        }
         opened->fd = *fd;
         opened->direct_write = !read;
         handle = Get(key, std::move(opened));

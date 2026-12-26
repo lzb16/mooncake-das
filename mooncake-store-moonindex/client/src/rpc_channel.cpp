@@ -220,11 +220,12 @@ class RpcChannel final : public Channel {
         Batch<bool> results;
         results.reserve(count);
         for (size_t i = 0; i < count; ++i) {
+            // The byte must be well formed even for a per-key error.
+            if (reply->exists[i] > 1) return Malformed();
             if (codes && (*codes)[i] != ErrorCode::OK) {
                 results.emplace_back(
                     tl::unexpected(static_cast<StoreError>((*codes)[i])));
             } else {
-                if (reply->exists[i] > 1) return Malformed();
                 results.emplace_back(reply->exists[i] != 0);
             }
         }

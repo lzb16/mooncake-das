@@ -1,10 +1,12 @@
 #include "client_service.h"
+#include "bool_parser.h"
 #include "common/client_buffer_allocation.h"
 #include "common/network.h"
 #include "crc32c.h"
 #include "dfs_buffer_usage.h"
 #include "device/accelerator_registry.h"
 #include "embedded_master.h"
+#include "ext/dfe_loader.h"
 #include "file_storage.h"
 #include "l4/real_client_read_internal.h"
 #include "moonindex/bucket_file.h"
@@ -18,15 +20,18 @@
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 namespace {
@@ -111,6 +116,8 @@ class BucketServer : public mi::Channel {
     size_t missing_index = 1;
     size_t stride = 4096;
     std::atomic<int> starts{0};
+    std::atomic<uint64_t> read_ms{25000};
+    std::atomic<int> feedback{0};
     struct Report {
         UUID client;
         UUID owner;
@@ -185,7 +192,8 @@ class BucketServer : public mi::Channel {
                 mi::test::Location(file, 1, 0, 3, ReplicaStatus::COMPLETE);
             auto sum =
                 other ? std::optional<uint32_t>{Crc32cValue("xyz", 3)} : crc;
-            result.emplace_back(tl::in_place, std::move(replicas), 25000, sum);
+            result.emplace_back(tl::in_place, std::move(replicas),
+                                read_ms.load(), sum);
         }
         return result;
     }
@@ -202,6 +210,7 @@ class BucketServer : public mi::Channel {
         mi::Deadline, const mi::ChannelContext& client,
         const mi::Reports& reports, const std::string&,
         const UUID& epoch) override {
+        ++feedback;
         reported.set_value({client.client_id, epoch, reports});
         return mi::Batch<mi::Verify>(reports.size(),
                                      mi::Verify::MARKED_CLEANING);
@@ -253,7 +262,8 @@ struct Directory {
 
 ClientOptions Setup(const Directory& dir,
                     const std::shared_ptr<mi::ServerRouter>& router,
-                    std::unique_ptr<TestFs> fs = std::make_unique<TestFs>()) {
+                    std::unique_ptr<TestFs> fs = std::make_unique<TestFs>(),
+                    bool direct = false, size_t inflight = 8) {
     DistributedStorageConfig config;
     config.fsdir = dir.root.string();
     config.fs_adapter_type = "posix";
@@ -262,7 +272,8 @@ ClientOptions Setup(const Directory& dir,
     config.bucket_capacity = dir.capacity;
     config.max_bucket_count = 16;
     config.direct_write_enabled = true;
-    config.direct_read_enabled = false;
+    config.direct_read_enabled = direct;
+    config.batch_get_max_inflight_batches = inflight;
     auto storage = std::make_shared<DistributedStorageBackend>(
         FileStorageConfig{}, config, std::move(fs), dir.identity);
     Check(storage->Init().has_value(), "storage init");
@@ -309,7 +320,9 @@ struct BadLocationServer {
         item.shard_idx = key == "bucket" ? 0 : 1;
         if (key == "negative") item.shard_idx = INT32_MIN;
         item.object_size = key == "empty" ? 0 : 3;
+        if (key == "oversized") item.object_size = uint64_t{1} << 32;
         item.aligned_size = 4096;
+        if (key == "bad-alignment") item.aligned_size = 8192;
         if (key == "unaligned") item.offset = 1;
         if (key == "range") item.offset = kCapacity;
         if (key == "overflow") item.offset = UINT64_MAX - 4095;
@@ -339,6 +352,11 @@ struct BadLocationServer {
             mi::GetReplicaListResponse item;
             item.status = mi::ErrorCode::OK;
             SetLocation(key, item);
+            if (key == "zero-ttl") response.read_protection_window_ms = 0;
+            if (key == "long-ttl") {
+                response.read_protection_window_ms = uint64_t{1} << 32;
+            }
+            if (key == "extra") response.items.push_back(item);
             response.items.push_back(std::move(item));
         }
         return response;
@@ -362,8 +380,9 @@ void CheckRejectedLocations(Client& client, BadLocationServer& server,
     config.dfs_replica_num = 1;
     const auto opens = fs.opens.load();
     int cases = 0;
-    for (const auto* bad : {"short", "empty", "uuid", "epoch", "range",
-                            "overflow", "bucket", "negative", "unaligned"}) {
+    for (const auto* bad :
+         {"short", "empty", "uuid", "epoch", "range", "overflow", "bucket",
+          "negative", "unaligned", "oversized", "bad-alignment"}) {
         mi::Keys keys{"prefix", bad};
         char a[4] = "abc", b[4] = "def";
         std::vector<std::vector<Slice>> input{{{a, 3}}, {{b, 3}}};
@@ -383,6 +402,19 @@ void CheckRejectedLocations(Client& client, BadLocationServer& server,
         Check(fs.opens == opens && !fs.reads && !fs.writes, "unexpected DFS");
         std::cout << "BadLocation " << bad
                   << " Start=1 Get=1 opens=0 reads=0 writes=0\n";
+    }
+    for (const auto* bad : {"zero-ttl", "long-ttl", "extra"}) {
+        char data[] = "???", tail[] = "???";
+        std::unordered_map<std::string, std::vector<Slice>> output{
+            {"prefix", {{data, 3}}}, {bad, {{tail, 3}}}};
+        const auto read = client.BatchGet({"prefix", bad}, output);
+        ++cases;
+        Check(read.size() == 2 && !read[0] && !read[1] &&
+                  read[0].error() == ErrorCode::RPC_FAIL &&
+                  read[1].error() == ErrorCode::RPC_FAIL &&
+                  server.queries == cases && fs.opens == opens && !fs.reads &&
+                  std::string_view(data) == "???",
+              bad);
     }
     char data[4]{};
     std::vector<Slice> slices{{data, 3}};
@@ -418,7 +450,7 @@ void CheckRouting() {
     auto client = connect(ports[1], Setup(dir, router));
     Check(segment && provider->MountSegment(segment.get(), size), "mount");
     const auto unsupported = provider->BatchQueryWithRouting(
-        {"legacy"}, ReadSourcePolicy::DEFAULT, {{1, "head"}});
+        {"legacy"}, ReadSourcePolicy::DEFAULT, {{"head", 0, 1}});
     Check(!unsupported.at(0) &&
               unsupported.at(0).error() == ErrorCode::NOT_SUPPORTED,
           "plain Master silently accepted hints");
@@ -444,9 +476,16 @@ void CheckRouting() {
           "default client must use Master");
     Check(client->IsExist("a").value_or(false), "single-key L4 fallback");
     Select(router, true);
+    server->read_ms = 60000;
+    const auto before = std::chrono::steady_clock::now();
     auto fallback = client->Query("other");
     Check(fallback && fallback->replicas.front().is_dfs_replica(),
           "single-key DFS query");
+    const auto limit = std::chrono::steady_clock::now() + 25s;
+    Check(fallback->lease_timeout >= before + 25s &&
+              fallback->lease_timeout <= limit,
+          "single query exceeded local protection");
+    server->read_ms = 25000;
 
     Select(router, false);
     auto completion = server->completed.get_future();
@@ -688,6 +727,351 @@ T Await(std::promise<T>& event) {
     return ready.get();
 }
 
+// Observe the Store adapter boundary. The POSIX adapter can perform more
+// than one syscall per range, and read workers need not finish in order.
+constexpr size_t kBlock = 4096;
+constexpr size_t kMaxVectors = 1024;
+
+class BatchFs final : public TestFs {
+   public:
+    struct Range {
+        int fd;
+        size_t offset;
+        size_t bytes;
+        int vectors;
+    };
+    bool fail_middle = false;
+
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int count,
+                                           int64_t offset) override {
+        if (Record(fd, iov, count, offset)) {
+            return tl::unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        return TestFs::ReadAt(fd, iov, count, offset);
+    }
+    tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
+                                                  int count,
+                                                  int64_t offset) override {
+        if (Record(fd, iov, count, offset)) {
+            return tl::unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        return TestFs::DirectWriteAt(fd, iov, count, offset);
+    }
+
+    std::vector<Range> Take() {
+        std::lock_guard lock(mutex_);
+        std::vector<Range> result;
+        result.swap(ranges_);
+        std::sort(result.begin(), result.end(),
+                  [](auto& a, auto& b) { return a.offset < b.offset; });
+        for (const auto& range : result) {
+            Check(range.bytes && range.vectors > 0 &&
+                      range.vectors <= static_cast<int>(kMaxVectors),
+                  "invalid adapter vector count");
+        }
+        return result;
+    }
+
+   private:
+    bool Record(int fd, const iovec* iov, int count, int64_t offset) {
+        size_t bytes = 0;
+        for (int i = 0; i < count; ++i) bytes += iov[i].iov_len;
+        const auto start = static_cast<size_t>(offset);
+        std::lock_guard lock(mutex_);
+        ranges_.push_back({fd, start, bytes, count});
+        return fail_middle && start < 5 * kBlock && start + bytes > 3 * kBlock;
+    }
+
+    std::mutex mutex_;
+    std::vector<Range> ranges_;
+};
+
+QueryResult ReadSlot(const Directory& dir, const char* epoch, int bucket,
+                     size_t offset, size_t size,
+                     std::chrono::steady_clock::time_point deadline) {
+    const auto gen =
+        mi::EncodeDfsGeneration({dir.capacity, kBlock}, bucket, offset);
+    auto replicas = mi::test::Location(
+        epoch, bucket, offset, size, ReplicaStatus::COMPLETE, {}, gen.value());
+    return QueryResult(std::move(replicas), deadline);
+}
+
+void CheckContiguousBatch(uint32_t count, size_t bytes, bool merge_reads) {
+    Directory dir("xyz", count * bytes);
+    WritePeers peers;
+    peers.a->missing_index = count;
+    peers.a->stride = bytes;
+    auto fs = std::make_unique<BatchFs>();
+    auto* io = fs.get();
+    TestClient client(Setup(dir, peers.router, std::move(fs)));
+    const auto& dfe = ext::DfeProvider::Instance();
+    const auto check_ranges = [&](bool merge) {
+        const auto ranges = io->Take();
+        size_t next = 0;
+        bool combined = false;
+        for (auto& range : ranges) {
+            Check(range.fd == ranges.front().fd && range.offset == next &&
+                      range.bytes == bytes * range.vectors,
+                  "noncontiguous adapter ranges");
+            combined |= range.vectors > 1;
+            next += range.bytes;
+        }
+        Check(next == count * bytes && combined == merge,
+              "wrong batch coverage or unexpected fallback");
+    };
+
+    mi::Keys keys;
+    std::vector<std::string> values(count, std::string(bytes, 0));
+    std::vector<std::vector<Slice>> inputs;
+    for (size_t i = 0; i < count; ++i) {
+        keys.push_back(std::to_string(i));
+        std::memset(values[i].data(), 'a' + i % 26, bytes);
+        std::memcpy(values[i].data(), &i, sizeof(i));
+        inputs.push_back({{values[i].data(), bytes}});
+    }
+    const auto put = client.BatchPutWithRouting(keys, inputs, peers.dfs,
+                                                {{"K1", 0, keys.size()}});
+    Check(put.size() == count, "short write result");
+    for (auto& item : put) Check(item.has_value(), "batch enqueue");
+    const auto end = Await(peers.a->completed);
+    Check(end.size() == count && peers.a->ends == 1 && !peers.a->revokes,
+          "unexpected contiguous write completion");
+    check_ranges(dfe.available());
+
+    std::reverse(keys.begin(), keys.end());
+    // Positions from one lookup have one clock origin.
+    const auto until = std::chrono::steady_clock::now() + 25s;
+    std::vector<QueryResult> locations;
+    std::vector<std::string> out(count, std::string(bytes + 1, '!'));
+    std::vector<std::vector<Slice>> buffers;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t slot = count - i - 1;
+        Check(
+            end[slot].key == keys[i] &&
+                end[slot].dfs_generation == kBucketOne + slot * bytes / kBlock,
+            "write results out of order");
+        locations.push_back(
+            ReadSlot(dir, kEpoch, 1, slot * bytes, bytes, until));
+        buffers.push_back({{out[i].data(), bytes}});
+    }
+    const auto get = client.BatchGet(keys, locations, buffers);
+    Check(get.size() == count, "short reverse read result");
+    for (size_t i = 0; i < count; ++i) {
+        Check(get[i] && out[i].back() == '!' &&
+                  out[i].compare(0, bytes, values[count - i - 1]) == 0,
+              "wrong reverse scatter or buffer overrun");
+    }
+    check_ranges(merge_reads);
+    std::cout << "Reverse read: " << count << " x " << bytes << " OK\n";
+}
+
+void CheckSeparatedRanges(bool merge_reads) {
+    // Slots 0,1 and 3,4 are consecutive in A/1. Slot 2 belongs to A/2.
+    // Slot 5 is skipped on write and comes from B/1 on read.
+    Directory dir(std::string(5 * kBlock, '-') + "f");
+    dir.Create(kEpoch, 2, "");
+    WritePeers peers;
+    peers.a->missing_index = 2;
+    peers.a->start_codes.assign(7, ErrorCode::OK);
+    peers.a->start_codes[5] = ErrorCode::OBJECT_ALREADY_EXISTS;
+    auto fs = std::make_unique<BatchFs>();
+    auto* io = fs.get();
+    io->fail_middle = true;
+    TestClient client(Setup(dir, peers.router, std::move(fs)));
+    const auto exists =
+        client.BatchIsExist({"a", "missing", "a"}, ReadSourcePolicy::DFS_ONLY);
+    Check(exists.size() == 3 && exists[0].value() && !exists[1].value() &&
+              exists[2].value() && !io->opens && io->Take().empty(),
+          "Exist changed result order or touched a bucket");
+
+    auto check_ranges = [&](bool read, bool merge) {
+        const auto ranges = io->Take();
+        size_t pos = 0;
+        const int first = ranges.at(0).fd;
+        for (size_t i = 0; i < 7;) {
+            if (i == 5 && !read) {
+                ++i;
+                continue;
+            }
+            const auto& range = ranges.at(pos++);
+            const size_t span = merge && (i == 0 || i == 3) ? 2 : 1;
+            Check(range.offset == i * kBlock && range.bytes == span * kBlock &&
+                      (range.fd == first) == (i != 2 && i != 5),
+                  "joined a hole, different bucket or different epoch");
+            i += span;
+        }
+        Check(pos == ranges.size(), "range replayed after failure");
+    };
+
+    const mi::Keys keys{"a", "b", "c", "d", "e", "skip", "g"};
+    char data[] = "abcdefg";
+    std::vector<std::vector<Slice>> inputs;
+    for (size_t i = 0; i < keys.size(); ++i) inputs.push_back({{data + i, 1}});
+    const auto put =
+        client.BatchPutWithRouting(keys, inputs, peers.dfs, {{"K1", 0, 7}});
+    Check(put.size() == keys.size(), "short mixed write");
+    for (auto& item : put) Check(item.has_value(), "mixed write enqueue");
+    const auto end = Await(peers.a->completed);
+    const auto revoke = Await(peers.a->revoked);
+    Check(end.size() == 4 && end[0].key == "a" && end[1].key == "b" &&
+              end[2].key == "c" && end[2].dfs_generation == kBucketTwo + 2 &&
+              end[3].key == "g" && peers.a->ends == 1,
+          "wrong successful V2 actions");
+    Check(revoke.size() == 2 && revoke[0].key == "d" && revoke[1].key == "e" &&
+              peers.a->revokes == 1,
+          "failed write range changed unrelated V2 actions");
+    check_ranges(false, ext::DfeProvider::Instance().available());
+    std::ifstream file(dir.File(kEpoch));
+    for (int i : {2, 3, 4, 5}) {
+        Check(file.seekg(i * kBlock).get() == '!', "gap overwritten");
+    }
+
+    // Inject locations independently of publication. A missing file before
+    // valid requests also tests the mapping from compacted tasks to slots.
+    using E = ErrorCode;
+    struct Slot {
+        const char* key;
+        const char* epoch;
+        int bucket;
+        size_t block;
+        E expected;
+    };
+    const Slot slots[] = {
+        {"e", kEpoch, 1, 4, E::FILE_READ_FAIL},
+        {"missing", kEpoch, 3, 0, E::FILE_NOT_FOUND},
+        {"g", kEpoch, 1, 6, E::OK},
+        {"b", kEpoch, 1, 1, E::OK},
+        {"f", kOther, 1, 5, E::OK},
+        {"d", kEpoch, 1, 3, E::FILE_READ_FAIL},
+        {"c", kEpoch, 2, 2, E::OK},
+        {"a", kEpoch, 1, 0, E::OK},
+    };
+    mi::Keys order;
+    const auto until = std::chrono::steady_clock::now() + 25s;
+    std::vector<QueryResult> locations;
+    std::vector<std::string> out(std::size(slots), "??");
+    std::vector<std::vector<Slice>> buffers;
+    for (size_t i = 0; i < std::size(slots); ++i) {
+        const auto& s = slots[i];
+        order.emplace_back(s.key);
+        locations.push_back(
+            ReadSlot(dir, s.epoch, s.bucket, s.block * kBlock, 1, until));
+        buffers.push_back({{out[i].data(), 1}});
+    }
+    const auto read = client.BatchGet(order, locations, buffers);
+    Check(read.size() == order.size(), "short mixed read");
+    for (size_t i = 0; i < read.size(); ++i) {
+        const auto error = slots[i].expected;
+        if (error != E::OK) {
+            Check(!read[i] && read[i].error() == error && out[i] == "??",
+                  "failed read assigned to wrong slot");
+        } else {
+            Check(read[i] && out[i] == order[i] + "?", "mixed read scatter");
+        }
+    }
+    check_ranges(true, merge_reads);
+    auto missing = Await(peers.a->reported);
+    Check(missing.reports.size() == 1 && missing.reports[0].bucket_id == 3,
+          "failed run reported as a missing bucket");
+    std::cout << "Separated ranges and failure isolation OK\n";
+}
+
+void CheckVectorLimit() {
+    // The padding sink is vector 1025. A following request must still
+    // start at the next block and scatter to its own destination.
+    Directory dir;
+    std::string payload(kMaxVectors, 'x');
+    payload.back() = 'y';
+    std::fstream file(dir.File(kEpoch), std::ios::in | std::ios::out);
+    file << payload;
+    file.seekp(kBlock) << 'z';
+    Check(file.flush().good(), "seed vector limit test");
+    WritePeers peers;
+    auto fs = std::make_unique<BatchFs>();
+    auto* io = fs.get();
+    TestClient client(Setup(dir, peers.router, std::move(fs)));
+    std::string out(payload.size() + 1, '?');
+    char tail[] = "??";
+    std::vector<std::vector<Slice>> buffers{{{tail, 1}}, {}};
+    for (size_t i = 0; i < payload.size(); ++i) {
+        buffers[1].push_back({out.data() + i, 1});
+    }
+    const auto until = std::chrono::steady_clock::now() + 25s;
+    const auto query = ReadSlot(dir, kEpoch, 1, kBlock, 1, until);
+    const auto head = ReadSlot(dir, kEpoch, 1, 0, payload.size(), until);
+    const auto get = client.BatchGet({"tail", "head"}, {query, head}, buffers);
+    Check(get.size() == 2 && get[0] && get[1] && out == payload + "?" &&
+              std::string_view(tail) == "z?",
+          "padding or next object corrupted the scatter buffers");
+    const auto ranges = io->Take();
+    size_t next = 0;
+    for (auto& range : ranges) {
+        Check(range.offset == next, "wrong offset after vector split");
+        next += range.bytes;
+    }
+    Check(ranges.size() >= 2 && next == 2 * kBlock,
+          "incomplete range across vector limit");
+    // The same key can have two independent caller buffers.
+    char first = '?', second = '?';
+    buffers = {{{&first, 1}}, {{&second, 1}}};
+    const auto repeated =
+        client.BatchGet({"tail", "tail"}, {query, query}, buffers);
+    Check(repeated.size() == 2 && repeated[0] && repeated[1] && first == 'z' &&
+              second == 'z',
+          "duplicate key lost a destination");
+}
+
+// A Store batch normally uses one read mode. Exercise the public provider
+// contract directly with adjacent ranges sharing an fd but not a mode.
+void CheckMixedModes(const ext::DfeProvider& dfe) {
+    char bytes[2][kBlock]{};
+    mooncake_ext_iovec iov[]{{bytes[0], kBlock}, {bytes[1], kBlock}};
+    mooncake_ext_io_request requests[2]{};
+    mooncake_ext_io_result results[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto& req = requests[i];
+        req.fd = 1;
+        req.offset = i * kBlock;
+        req.total_size = kBlock;
+        req.op = MOONCAKE_EXT_IO_READ;
+        req.direct_io = i;
+        req.mergeable = 1;
+        req.iovecs = &iov[i];
+        req.iovec_count = 1;
+        req.executor = [](void*, int64_t, mooncake_ext_iovec* vec,
+                          uint64_t count, uint64_t offset, uint64_t size,
+                          uint32_t, uint32_t direct, uint64_t* done,
+                          int32_t*) -> int {
+            if (count != 1 || size != kBlock || offset != direct * kBlock) {
+                return MOONCAKE_EXT_STATUS_IO_ERROR;
+            }
+            std::memset(vec->base, 'a' + direct, size);
+            *done = size;
+            return MOONCAKE_EXT_STATUS_OK;
+        };
+    }
+    Check(dfe.IoBatch(requests, results, 2) &&
+              results[0].status == MOONCAKE_EXT_STATUS_OK &&
+              results[1].status == MOONCAKE_EXT_STATUS_OK &&
+              bytes[0][0] == 'a' && bytes[1][0] == 'b',
+          "provider joined buffered and direct reads");
+}
+
+void CheckBatchIo() {
+    const auto& dfe = ext::DfeProvider::Instance();
+    const auto* enabled = std::getenv("MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED");
+    const bool merge =
+        dfe.available() && enabled && TryParseBool(enabled).value_or(false);
+    std::cout << "Batch I/O: dfe=" << dfe.state() << " read_merge=" << merge
+              << std::endl;
+    CheckContiguousBatch(32, 128 * 1024, merge);
+    CheckContiguousBatch(kMaxVectors + 1, kBlock, merge);
+    CheckSeparatedRanges(merge);
+    CheckVectorLimit();
+    if (merge) CheckMixedModes(dfe);
+    std::cout << "Batch I/O boundaries OK\n";
+}
+
 void CheckStartSkips() {
     WritePeers peers;
     Directory dir;
@@ -700,9 +1084,9 @@ void CheckStartSkips() {
     std::vector<std::vector<Slice>> inputs{
         {{data, 1}}, {{nullptr, 1}}, {{nullptr, 1}}, {{data + 2, 1}}};
     const mi::Keys keys{"a", "a", "old", "c"};
-    const BatchRouteHints one{{4, "K1"}};
+    const BatchRouteHints one{{"K1", 0, 4}};
     auto conflict = client.BatchPutWithRouting(keys, inputs, peers.dfs,
-                                               {{1, "K1"}, {3, "K129"}});
+                                               {{"K1", 0, 1}, {"K129", 1, 4}});
     for (const auto& item : conflict) {
         Check(!item && item.error() == E::INVALID_PARAMS,
               "inconsistent duplicate route accepted");
@@ -749,7 +1133,7 @@ void CheckTargetTruncation() {
     std::vector<std::vector<Slice>> inputs;
     for (size_t i = 0; i < keys.size(); ++i) inputs.push_back({{data + i, 1}});
     const auto result = client.BatchPutWithRouting(
-        keys, inputs, peers.dfs, {{2, "K1"}, {1, "K129"}, {1, "K1"}});
+        keys, inputs, peers.dfs, {{"K1", 0, 2}, {"K129", 2, 3}, {"K1", 3, 4}});
     Check(result.at(0) && result.at(2) && !result.at(1) && !result.at(3) &&
               result[1].error() == E::NO_AVAILABLE_HANDLE &&
               result[3].error() == E::NO_AVAILABLE_HANDLE,
@@ -773,9 +1157,9 @@ void CheckInterruptedStaging() {
     // The failed object already has one copied slice. No prefix may escape.
     std::vector<std::vector<Slice>> inputs{
         {{data, 1}}, {{data + 1, 1}, {nullptr, 1}}, {{data + 2, 1}}};
-    const auto result =
-        client.BatchPutWithRouting({"a", "b", "c"}, inputs, peers.dfs,
-                                   {{1, "K1"}, {1, "K129"}, {1, "K1"}});
+    const auto result = client.BatchPutWithRouting(
+        {"a", "b", "c"}, inputs, peers.dfs,
+        {{"K1", 0, 1}, {"K129", 1, 2}, {"K1", 2, 3}});
     Check(result.size() == 3, "missing staging results");
     for (const auto& item : result) {
         Check(!item && item.error() == ErrorCode::TRANSFER_FAIL,
@@ -812,8 +1196,8 @@ void CheckIndependentWriteFailure() {
         std::memset(start, 'A' + i, bytes);
         inputs.push_back({{start, bytes}});
     }
-    const auto result =
-        client.BatchPutWithRouting(keys, inputs, peers.dfs, {{count, "K1"}});
+    const auto result = client.BatchPutWithRouting(keys, inputs, peers.dfs,
+                                                   {{"K1", 0, keys.size()}});
     Check(result.size() == count, "short B32 result");
     for (const auto& item : result) Check(item.has_value(), "B32 enqueue");
     std::memset(data.data(), 0, data.size());
@@ -870,8 +1254,8 @@ void CheckPublicationDeadline() {
     char value[] = "new";
     std::vector<std::vector<Slice>> inputs{{{value, 3}}};
     auto put = [&](const char* key, const char* head) {
-        auto result =
-            client.BatchPutWithRouting({key}, inputs, peers.dfs, {{1, head}});
+        auto result = client.BatchPutWithRouting({key}, inputs, peers.dfs,
+                                                 {{head, 0, 1}});
         Check(result.at(0).has_value(), "timed batch not enqueued");
     };
     put("slow", "K1");
@@ -1039,6 +1423,237 @@ class PausedReadFs : public TestFs {
     }
 };
 
+void CheckReadBudget() {
+    Directory dir;
+    auto server = std::make_shared<BucketServer>();
+    auto router = std::make_shared<mi::ServerRouter>(
+        [server](const mi::Member&) { return server; });
+    Select(router, false);
+    {
+        auto fs = std::make_unique<PausedReadFs>();
+        auto* io = fs.get();
+        TestClient client(Setup(dir, router, std::move(fs), false, 1));
+        const auto disk = ReadSourcePolicy::DFS_ONLY;
+        auto query = client.BatchQuery({"a"}, disk);
+        Check(query.at(0).has_value(), "initial lookup");
+        io->pause = true;
+        auto first = std::async(std::launch::async, [&] {
+            char value[3]{};
+            std::vector<Slice> slices{{value, 3}};
+            return client.Get("a", *query[0], slices);
+        });
+        Await(io->blocked);
+
+        // One in-flight slot. The queued read expires without opening the
+        // missing bucket, and reusing its QueryResult cannot extend it.
+        server->read_ms = 80;
+        auto short_read = client.BatchQuery({"a"}, disk);
+        Check(short_read.at(0).has_value(), "short lookup");
+        const auto& original = *short_read[0];
+        auto replicas = original.replicas;
+        replicas[0].get_dfs_descriptor().shard_idx = 2;
+        QueryResult missing(std::move(replicas), original.lease_timeout);
+        char out[4] = "???";
+        std::vector<Slice> slices{{out, 3}};
+        const auto opens = io->opens.load();
+        const auto reads = io->reads.load();
+        const auto queued = client.Get("missing", missing, slices);
+        io->release.set_value();
+        Check(first.get().has_value(), "blocking read failed");
+        const auto expired = ErrorCode::BATCH_GET_LEASE_EXPIRED;
+        Check(original.IsLeaseExpired(), "read did not wait for admission");
+        Check(!queued && queued.error() == expired,
+              "admission ignored the remaining window");
+        const auto reused = client.Get("a", original, slices);
+        Check(!reused && reused.error() == expired && io->opens == opens &&
+                  io->reads == reads && std::string_view(out) == "???",
+              "expired result reached storage");
+        Check(client.Get("a", *query[0], slices) &&
+                  std::string_view(out) == "!!!",
+              "lease expiry latched a backend timeout");
+    }
+    Check(!server->feedback, "expired read reported a bucket");
+}
+
+class ReadFaultFs final : public TestFs {
+   public:
+    enum Fault {
+        OpenUnsupported,
+        BadBuffer,
+        Unsupported,
+        Short,
+        Io,
+        ExpiredFallback
+    };
+    explicit ReadFaultFs(Fault fault) : fault(fault) {}
+    Fault fault;
+    std::atomic<int> direct_reads{0};
+    std::chrono::steady_clock::time_point deadline;
+
+    tl::expected<int, ErrorCode> OpenFileDirect(
+        const std::string& path) override {
+        if (fault == OpenUnsupported) {
+            return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+        }
+        // Exercise direct dispatch independently of host O_DIRECT support.
+        return PosixFsAdapter::OpenFileReadOnly(path);
+    }
+
+    tl::expected<size_t, ErrorCode> DirectReadAt(int fd, iovec* iov, int count,
+                                                 int64_t offset) override {
+        ++direct_reads;
+        if (offset) return PosixFsAdapter::ReadAt(fd, iov, count, offset);
+        switch (fault) {
+            case ExpiredFallback:
+                std::this_thread::sleep_until(deadline);
+                [[fallthrough]];
+            case BadBuffer:
+                return tl::unexpected(ErrorCode::FILE_INVALID_BUFFER);
+            case Unsupported:
+                return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+            case Short:
+                // A second read would succeed and hide this short result.
+                return size_t{1};
+            default:
+                return tl::unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+    }
+};
+
+void CheckReadFailures() {
+    using F = ReadFaultFs;
+    using E = ErrorCode;
+    Directory dir;
+    for (auto fault : {F::OpenUnsupported, F::BadBuffer, F::Unsupported,
+                       F::Short, F::Io, F::ExpiredFallback}) {
+        WritePeers peers;
+        {
+            auto fs = std::make_unique<F>(fault);
+            auto* io = fs.get();
+            TestClient client(Setup(dir, peers.router, std::move(fs), true));
+            const bool late = fault == F::ExpiredFallback;
+            io->deadline =
+                std::chrono::steady_clock::now() + (late ? 80ms : 5s);
+            const auto first = ReadSlot(dir, kEpoch, 1, 0, 3, io->deadline);
+            const auto until = late ? io->deadline + 5s : io->deadline;
+            const auto second = ReadSlot(dir, kEpoch, 1, 8192, 3, until);
+            char a[] = "???", b[] = "???";
+            // Put the shorter window last. Grouping by deadline must
+            // preserve the original error and destination indices.
+            std::vector<std::vector<Slice>> out{{{b, 3}}, {{a, 3}}};
+            const auto result =
+                client.BatchGet({"b", "a"}, {second, first}, out);
+            Check(result.at(0) && std::string_view(b) == "!!!",
+                  "unrelated object lost after direct read error");
+            if (fault == F::Short || fault == F::Io || late) {
+                const auto code =
+                    late ? E::BATCH_GET_LEASE_EXPIRED : E::FILE_READ_FAIL;
+                Check(!result.at(1) && result[1].error() == code &&
+                          io->direct_reads == 2 && !io->reads && !io->opens,
+                      "unexpected short read retry or buffered fallback");
+            } else {
+                const bool open = fault == F::OpenUnsupported;
+                Check(result.at(1) && std::string_view(a) == "!!!" &&
+                          io->opens == 1 && io->reads == (open ? 2 : 1) &&
+                          io->direct_reads == (open ? 0 : 2),
+                      "direct fallback did not use buffered read only");
+            }
+            const auto* threads =
+                std::getenv("MOONCAKE_DFS_BATCH_READ_THREADS");
+            if (late && ext::DfeProvider::Instance().available() && threads &&
+                std::string_view(threads) == "1") {
+                // With a common deadline and one DFE worker the first
+                // range consumes the budget. The second must not issue I/O.
+                const int calls = io->direct_reads;
+                io->deadline = std::chrono::steady_clock::now() + 100ms;
+                const auto x = ReadSlot(dir, kEpoch, 1, 0, 3, io->deadline);
+                const auto y = ReadSlot(dir, kEpoch, 1, 8192, 3, io->deadline);
+                const auto queued = client.BatchGet({"b", "a"}, {y, x}, out);
+                for (const auto& item : queued) {
+                    Check(!item && item.error() == E::BATCH_GET_LEASE_EXPIRED,
+                          "DFE queue extended the read deadline");
+                }
+                Check(io->direct_reads == calls + 1 && !io->reads,
+                      "expired DFE range reached the adapter");
+            }
+        }
+        Check(!peers.a->feedback && !peers.b->feedback,
+              "read fault reported a missing bucket");
+    }
+}
+
+class ShortWriteFs final : public TestFs {
+   public:
+    enum Mode { Aligned, Unaligned, Zero, Unsupported, Late };
+    explicit ShortWriteFs(Mode mode) : mode(mode) {}
+    Mode mode;
+    std::atomic<int> attempts{0}, buffered{0};
+
+    tl::expected<size_t, ErrorCode> WriteAt(int, const iovec*, int,
+                                            int64_t) override {
+        ++buffered;
+        return tl::unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
+
+    tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
+                                                  int count,
+                                                  int64_t offset) override {
+        ++attempts;
+        if (offset == 0) {
+            if (mode == Zero) return size_t{0};
+            if (mode == Unaligned) return size_t{1};
+            if (mode == Unsupported) {
+                return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+            }
+            if (mode == Late) std::this_thread::sleep_for(150ms);
+            iovec prefix{iov[0].iov_base, kBlock};
+            return PosixFsAdapter::WriteAt(fd, &prefix, 1, 0);
+        }
+        return PosixFsAdapter::WriteAt(fd, iov, count, offset);
+    }
+};
+
+void CheckWriteProgress() {
+    using F = ShortWriteFs;
+    for (auto mode :
+         {F::Aligned, F::Unaligned, F::Zero, F::Unsupported, F::Late}) {
+        WritePeers peers;
+        Directory dir;
+        auto fs = std::make_unique<F>(mode);
+        auto* io = fs.get();
+        auto options = TestOptions();
+        if (mode == F::Late) {
+            options.dfs_batch_put_timeout_ms = 25;
+            options.dfs_batch_timeout_fixed_ms = 0;
+        }
+        TestClient client(Setup(dir, peers.router, std::move(fs)), 8 << 20,
+                          options);
+        std::string value(kBlock, 'a');
+        value.append(kBlock, 'b');
+        std::vector<std::vector<Slice>> input{{{value.data(), value.size()}}};
+        const BatchRouteHints route{{"K1", 0, 1}};
+        const auto result =
+            client.BatchPutWithRouting({"a"}, input, peers.dfs, route);
+        Check(result.at(0).has_value(), "partial write enqueue failed");
+        if (mode == F::Aligned) {
+            const auto end = Await(peers.a->completed);
+            std::string bytes(value.size(), '?');
+            std::ifstream file(dir.File(kEpoch));
+            file.read(bytes.data(), bytes.size());
+            Check(end.size() == 1 && end[0].key == "a" && bytes == value &&
+                      !peers.a->revokes && io->attempts == 2,
+                  "aligned write did not resume at the next block");
+        } else {
+            const auto revoked = Await(peers.a->revoked);
+            Check(revoked.size() == 1 && revoked[0].key == "a" &&
+                      peers.a->revokes == 1 && !peers.a->ends &&
+                      io->attempts == 1,
+                  "invalid or expired write progressed or was published");
+        }
+        Check(!io->buffered, "direct write downgraded to buffered I/O");
+    }
+}
+
 class RoutedBucket : public BucketServer {
    public:
     explicit RoutedBucket(const char* file) : file(file) {}
@@ -1093,8 +1708,8 @@ class RoutedBucket : public BucketServer {
             auto replica =
                 mi::test::Location(file, 1, offset, 3, ReplicaStatus::COMPLETE,
                                    {}, (1ULL << 32) + offset / 4096);
-            result.emplace_back(tl::in_place, std::move(replica), 25000,
-                                std::nullopt);
+            result.emplace_back(tl::in_place, std::move(replica),
+                                read_ms.load(), std::nullopt);
         }
         return result;
     }
@@ -1111,14 +1726,42 @@ class RoutedBucket : public BucketServer {
     }
 };
 
+void CheckDelayedLookup() {
+    Directory dir;
+    auto peer = std::make_shared<RoutedBucket>(kEpoch);
+    auto router = std::make_shared<mi::ServerRouter>(
+        [peer](const mi::Member&) { return peer; });
+    Select(router, false);
+    auto fs = std::make_unique<TestFs>();
+    auto* io = fs.get();
+    TestClient client(Setup(dir, router, std::move(fs)));
+    peer->read_ms = 25;
+    peer->block_next = true;
+    auto lookup = std::async(std::launch::async, [&] {
+        return client.BatchQuery({"a"}, ReadSourcePolicy::DFS_ONLY);
+    });
+    Await(peer->blocked);
+    std::this_thread::sleep_for(40ms);
+    peer->release.set_value();
+    const auto reply = lookup.get();
+    Check(reply.at(0) && reply[0]->IsLeaseExpired(),
+          "lookup time excluded from read budget");
+    char value[3]{};
+    std::vector<Slice> slices{{value, 3}};
+    const auto read = client.Get("a", *reply[0], slices);
+    Check(!read && read.error() == ErrorCode::BATCH_GET_LEASE_EXPIRED &&
+              !io->opens && !io->reads && peer->gets == 1 && !peer->feedback,
+          "delayed lookup caused I/O, refresh or feedback");
+}
+
 void CheckLatePrefetch(RealClient& real, PausedReadFs& io) {
     const mi::Keys one{"K3"};
     const auto disk = ReadSourcePolicy::DFS_ONLY;
     // Both heads select the same physical descriptor. Only the local
     // session revision distinguishes the new owner from the old read.
     auto start = [&](const char* head) {
-        auto session =
-            real.batch_get_session_start_with_routing(one, disk, {{1, head}});
+        auto session = real.batch_get_session_start_with_routing(
+            one, disk, {{head, 0, 1}});
         Check(session.codes.at(0) == 0, "prefetch session start");
     };
     start("K1");
@@ -1182,14 +1825,14 @@ void CheckRoutedSessions() {
     const auto disk = ReadSourcePolicy::DFS_ONLY;
     const auto memory = ReadSourcePolicy::MEMORY_ONLY;
     const mi::Keys objects{"K3", "K130"};
-    const BatchRouteHints pair{{1, "K1"}, {1, "K129"}};
+    const BatchRouteHints pair{{"K1", 0, 1}, {"K129", 1, 2}};
     const std::vector<int> ok{0, 0};
     ReplicateConfig config;
     config.dfs_replica_num = 1;
 
     // Reject a malformed dual write before memory or DFS gets an allocation.
     auto bad = real->batch_put_from_multi_buffers_with_routing(
-        objects, {{data}, {data + 3}}, {{3}, {3}}, config, {{1, "K1"}});
+        objects, {{data}, {data + 3}}, {{3}, {3}}, config, {{"K1", 0, 3}});
     Check(bad == std::vector<int>(2, toInt(ErrorCode::INVALID_PARAMS)) &&
               left->started.empty() && right->started.empty(),
           "invalid dual write reached DFS");
@@ -1202,7 +1845,7 @@ void CheckRoutedSessions() {
     Check(real->batch_put_from_multi_buffers_with_routing(
               hot, {{data + 6}, {data + 6}, {data + 6}}, {{3}, {3}, {3}},
               ReplicateConfig{},
-              {{2, "K1"}, {1, "K129"}}) == std::vector<int>(3, 0),
+              {{"K1", 0, 2}, {"K129", 2, 3}}) == std::vector<int>(3, 0),
           "L3 publication");
     config.replica_num = 0;
     config.session_ids = objects;
@@ -1217,7 +1860,7 @@ void CheckRoutedSessions() {
           "DFS writes did not reach original owners");
 
     const mi::Keys all{"K1", "K3", "K6", "K129", "K130"};
-    const BatchRouteHints hints{{3, "K1"}, {2, "K129"}};
+    const BatchRouteHints hints{{"K1", 0, 3}, {"K129", 3, 5}};
     auto flags = real->batchIsExistWithRouting(all, {}, hints);
     Check(flags == std::vector<int>(5, 1) && left->checked == mi::Keys{"K3"} &&
               right->checked == mi::Keys{"K130"},
@@ -1229,7 +1872,7 @@ void CheckRoutedSessions() {
           "memory-only leaked to L4");
     auto query = real->client_->BatchQueryWithRouting(
         {"K3", "K1", "K130", "K3"}, normal,
-        {{2, "K1"}, {1, "K129"}, {1, "K1"}});
+        {{"K1", 0, 2}, {"K129", 2, 3}, {"K1", 3, 4}});
     Check(query.size() == 4 && query[0] && query[1] && query[2] && query[3] &&
               query[1]->replicas.front().is_memory_replica() &&
               left->looked_up == mi::Keys{"K3", "K3"} &&
@@ -1279,9 +1922,29 @@ void CheckRoutedSessions() {
               usage->Snapshot().total_bytes == 0,
           "prefetch leak");
 
+    // After filtering L3, the gap must stay between two equal heads.
+    right->stale = false;
+    const mi::Keys mixed{"K1", "K130", "K3", "K6", "K129", "K131"};
+    const BatchRouteHints sparse{{"K1", 0, 2}, {"K1", 4, 6}};
+    auto gaps =
+        real->batch_get_session_start_with_routing(mixed, normal, sparse);
+    Check(gaps.codes == std::vector<int>(6, 0) &&
+              left->looked_up == mi::Keys{"K130", "K131"} &&
+              right->looked_up == mi::Keys{"K3"} &&
+              !real->get_sessions_.at("K3").head_key &&
+              !real->get_sessions_.at("K6").head_key,
+          "gap inherited the previous head after L3 filtering");
+    const mi::Keys refresh_keys{"K131", "K3", "K130"};
+    Check(real->batch_get_session_refresh(refresh_keys, disk) ==
+                  std::vector<int>(3, 0) &&
+              left->looked_up == mi::Keys{"K131", "K130"} &&
+              right->looked_up == mi::Keys{"K3"},
+          "refresh merged equal heads across a gap");
+    Check(!real->batch_get_session_end(mixed), "end sparse session");
+
     // A delayed refresh cannot overwrite the same key's replacement.
     const mi::Keys one{"K3"};
-    const BatchRouteHints head{{1, "K1"}};
+    const BatchRouteHints head{{"K1", 0, 1}};
     Check(real->batch_get_session_start_with_routing(one, disk, head)
                   .codes.front() == 0,
           "race session start");
@@ -1293,9 +1956,10 @@ void CheckRoutedSessions() {
     Check(waiting.wait_for(2s) == std::future_status::ready,
           "refresh never entered");
     Check(real->batch_get_session_end(one) == 0, "end during refresh");
-    Check(real->batch_get_session_start_with_routing(one, disk, {{1, "K257"}})
-                  .codes.front() == 0,
-          "replacement session");
+    Check(
+        real->batch_get_session_start_with_routing(one, disk, {{"K257", 0, 1}})
+                .codes.front() == 0,
+        "replacement session");
     left->release.set_value();
     Check(refresh.get() == std::vector<int>{invalid} &&
               real->get_sessions_.at("K3").head_key &&
@@ -1303,6 +1967,24 @@ void CheckRoutedSessions() {
           "old refresh replaced newer session");
     Check(!real->batch_get_session_end(one), "end replacement");
     CheckLatePrefetch(*real, *io);
+    left->read_ms = 120;
+    reads = io->reads.load();
+    const auto start = std::chrono::steady_clock::now();
+    auto short_session =
+        real->batch_get_session_start_with_routing(one, disk, {{"K1", 0, 1}});
+    Check(short_session.codes.at(0) == 0, "short session");
+    const auto until = real->get_sessions_.at("K3").lease_timeout;
+    Check(until >= start + 120ms &&
+              until <= std::chrono::steady_clock::now() + 120ms,
+          "prefetch session enlarged the read window");
+    const int lookups = left->gets;
+    std::this_thread::sleep_until(until);
+    auto late = real->batch_get_session_prefetch(one);
+    Check(late.at(0) == toInt(ErrorCode::SESSION_PREFETCH_LEASE_EXPIRED) &&
+              io->reads == reads && left->gets == lookups && !left->feedback &&
+              real->get_session_prefetch_cache_.empty(),
+          "prefetch renewed or used an expired location");
+    left->read_ms = 25000;
     right->stale = false;
     std::memset(output, 0, sizeof(output));
     auto direct = real->batch_get_into_multi_buffers_with_routing(
@@ -1315,6 +1997,227 @@ void CheckRoutedSessions() {
     Check(!real->tearDownAll(), "routed teardown");
     std::cout << "Routed Store: L3 subset, two DFS owners, duplicate refresh, "
                  "prefetch reuse and retirement passed\n";
+}
+
+// A read-only view of the positions from the actual asynchronous End.
+class PayloadServer final : public BucketServer {
+   public:
+    std::unordered_map<std::string, mi::QueryResponse> items;
+
+    mi::BatchReply<mi::QueryResponse> BatchGetReplicaList(
+        mi::Deadline, const mi::ChannelContext&, const mi::Keys& keys,
+        const std::string&, ReadSourcePolicy) override {
+        mi::Batch<mi::QueryResponse> result;
+        for (const auto& key : keys) result.emplace_back(items.at(key));
+        return result;
+    }
+};
+
+// Read the same objects through the ordinary and Session paths. Put a
+// guard on both sides of each destination, including failed objects.
+void CheckPayloadReads(RealClient& real, TestFs& io, const mi::Keys& keys,
+                       const std::vector<std::string>& values,
+                       const std::string& bad = {}) {
+    const auto mismatch = toInt(ErrorCode::CHECKSUM_MISMATCH);
+    std::vector<int> lengths, status;
+    size_t capacity = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto n = values[i].size();
+        capacity += n + 2;
+        lengths.push_back(keys[i] == bad ? mismatch : static_cast<int>(n));
+        status.push_back(keys[i] == bad ? mismatch : 0);
+    }
+    std::vector<char> bytes(capacity, '?');
+    Check(!real.register_buffer(bytes.data(), bytes.size()), "register");
+    std::vector<std::vector<void*>> buffers;
+    std::vector<std::vector<size_t>> sizes, offsets;
+    size_t pos = 0;
+    for (const auto& value : values) {
+        auto* dst = bytes.data() + pos + 1;
+        const auto last = value.size() - 1;
+        buffers.push_back({dst, dst + last});
+        sizes.push_back({last, 1});
+        offsets.push_back({0, last});
+        pos += value.size() + 2;
+    }
+    auto verify = [&] {
+        size_t start = 1;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto* dst = bytes.data() + start;
+            const auto n = values[i].size();
+            start += n + 2;
+            Check(dst[-1] == '?' && dst[n] == '?', "read beyond payload");
+            if (keys[i] == bad) {
+                Check(
+                    std::all_of(dst, dst + n, [](char c) { return c == '?'; }),
+                    "corrupt object reached destination");
+            } else {
+                Check(std::string_view(dst, n) == values[i], "wrong payload");
+            }
+        }
+    };
+    const bool tiny = keys.front() == "tiny" && bad.empty();
+    if (tiny) {
+        const auto before = io.reads.load();
+        const auto short_read = real.batch_get_into_multi_buffers(
+            {"tiny"}, {{bytes.data() + 1}}, {{2}}, false);
+        Check(short_read.at(0) == toInt(ErrorCode::INVALID_PARAMS) &&
+                  io.reads == before && bytes[1] == '?',
+              "undersized buffer caused a partial read");
+        // Extra capacity must not expose the first padding byte.
+        sizes.front().back() = 2;
+    }
+    Check(real.batch_get_into_multi_buffers(keys, buffers, sizes, false) ==
+              lengths,
+          "ordinary read length or checksum status");
+    if (tiny) sizes.front().back() = 1;
+    verify();
+    std::fill(bytes.begin(), bytes.end(), '?');
+    const auto session = real.batch_get_session_start_with_policy(
+        keys, ReadSourcePolicy::DFS_ONLY);
+    Check(session.codes == std::vector<int>(keys.size(), 0), "session start");
+    Check(real.batch_get_session_prefetch(keys) == status,
+          "prefetch checksum status");
+    const auto reads = io.reads.load();
+    if (tiny) {
+        auto beyond = real.batch_get_into_multi_buffer_ranges(
+            {"tiny"}, {{bytes.data() + 1}}, {{1}}, {{3}});
+        Check(beyond.at(0) == toInt(ErrorCode::INVALID_PARAMS) &&
+                  io.reads == reads && bytes[1] == '?',
+              "session exposed padding through a range");
+    }
+    mi::Keys valid;
+    std::vector<int> expected;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& cache = real.get_session_prefetch_cache_;
+        if (keys[i] == bad) {
+            Check(!cache.count(bad), "corrupt object cached");
+            continue;
+        }
+        Check(cache.at(keys[i]).total_size == values[i].size(),
+              "cached padding included in object length");
+        const auto slot = valid.size();
+        valid.push_back(keys[i]);
+        expected.push_back(lengths[i]);
+        if (slot != i) {
+            buffers[slot] = std::move(buffers[i]);
+            sizes[slot] = std::move(sizes[i]);
+            offsets[slot] = std::move(offsets[i]);
+        }
+    }
+    buffers.resize(valid.size());
+    sizes.resize(valid.size());
+    offsets.resize(valid.size());
+    Check(real.batch_get_into_multi_buffer_ranges(valid, buffers, sizes,
+                                                  offsets) == expected &&
+              io.reads == reads,
+          "session missed cache or returned padded lengths");
+    verify();
+    Check(!real.batch_get_session_end(keys) &&
+              real.get_session_prefetch_cache_.empty(),
+          "session retained a payload");
+    Check(!real.unregister_buffer(bytes.data()), "unregister output");
+}
+
+void CheckPayloadChecksums(bool enabled) {
+    EnableHostBuffers();
+    constexpr size_t stride = 128 * 1024;
+    Directory dir("xyz", 40 * stride);
+    auto server = std::make_shared<PayloadServer>();
+    server->missing_index = kCount;
+    server->stride = stride;
+    auto router = std::make_shared<mi::ServerRouter>(
+        [server](const mi::Member&) { return server; });
+    Select(router, false);
+    auto fs = std::make_unique<TestFs>();
+    auto* io = fs.get();
+    auto opts = Setup(dir, router, std::move(fs));
+    DfsOptions dfs;
+    dfs.local_buffer_size = dfs.unified_buffer_size = 32 << 20;
+    dfs.read_chunk_size = dfs.write_chunk_size = 1 << 20;
+    auto real = RealClient::create();
+    Check(real->setup_internal("127.0.0.1", "P2PHANDSHAKE", 16 << 20, 32 << 20,
+                               "tcp", "", "", nullptr, "", 50052, false, false,
+                               "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
+                               true, true, "", dfs, opts)
+              .has_value(),
+          "payload client setup");
+    mi::Keys keys{"tiny", "page", "tail", "zero", "unchecked"};
+    std::vector<std::string> values{"abc", std::string(kBlock, 'p'),
+                                    std::string(kBlock + 1, 't'),
+                                    "\xab\x9b\xe0\x9b", "plain"};
+    Check(Crc32cValue(values[3].data(), values[3].size()) == 0,
+          "invalid CRC-32C zero test vector");
+    const auto small = keys.size();
+    for (int i = 0; i < 32; ++i) {
+        keys.push_back("large-" + std::to_string(i));
+        values.emplace_back(stride, 'A' + i);
+    }
+    ReplicateConfig cfg;
+    cfg.replica_num = 0;
+    cfg.dfs_replica_num = 1;
+    std::vector<std::vector<Slice>> inputs;
+    for (auto& value : values) {
+        inputs.push_back(
+            {{value.data(), 1}, {value.data() + 1, value.size() - 1}});
+    }
+    auto put = real->client_->BatchPut(keys, inputs, cfg);
+    Check(put.size() == keys.size(), "write result size");
+    for (const auto& item : put) Check(item.has_value(), "write enqueue");
+    const auto end = Await(server->completed);
+    Check(end.size() == keys.size() && !server->revokes, "write outcomes");
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto size = values[i].size();
+        const auto crc = Crc32cValue(values[i].data(), size);
+        Check(end[i].key == keys[i] &&
+                  end[i].dfs_generation == kBucketOne + i * stride / kBlock &&
+                  (enabled ? end[i].object_checksum == crc
+                           : !end[i].object_checksum),
+              "write checksum, position or order");
+        auto location = mi::test::Location(kEpoch, 1, i * stride, size,
+                                           ReplicaStatus::COMPLETE, {},
+                                           end[i].dfs_generation);
+        // Model a mixed deployment regardless of the reader's switch.
+        std::optional<uint64_t> stored = crc;
+        if (keys[i] == "unchecked") stored.reset();
+        server->items.emplace(
+            keys[i], mi::QueryResponse{std::move(location), 25000, stored});
+    }
+    mi::Keys large_keys(keys.begin() + small, keys.end());
+    std::vector<std::string> large(values.begin() + small, values.end());
+    keys.resize(small);
+    values.resize(small);
+    CheckPayloadReads(*real, *io, large_keys, large);
+    CheckPayloadReads(*real, *io, keys, values);
+
+    std::fstream file(dir.File(kEpoch), std::ios::in | std::ios::out);
+    auto change = [&](size_t i, size_t offset, char byte) {
+        file.seekp(i * stride + offset).put(byte);
+        Check(file.flush().good(), "modify test bucket");
+    };
+    // One damaged object in a contiguous 4 MiB read must not poison
+    // the other 31, even if the storage extension merges their I/O.
+    large[7].back() ^= 1;
+    change(small + 7, stride - 1, large[7].back());
+    CheckPayloadReads(*real, *io, large_keys, large,
+                      enabled ? large_keys[7] : "");
+    for (size_t i : {0, 2, 3}) change(i, values[i].size(), '#');
+    CheckPayloadReads(*real, *io, keys, values);
+    for (size_t i : {0, 1, 2, 3, 4}) {
+        auto& byte = values[i].back();
+        byte ^= 1;
+        change(i, values[i].size() - 1, byte);
+        const auto bad = enabled && keys[i] != "unchecked" ? keys[i] : "";
+        CheckPayloadReads(*real, *io, keys, values, bad);
+        byte ^= 1;
+        change(i, values[i].size() - 1, byte);
+    }
+    Check(!server->feedback, "checksum failure reported a missing bucket");
+    const auto usage = real->file_storage_->UnifiedBufferUsageTracker();
+    Check(usage && !usage->Snapshot().total_bytes, "prefetch buffer leak");
+    Check(!real->tearDownAll(), "payload client teardown");
+    std::cout << "Payload and prefetch: checksum=" << enabled
+              << " boundaries, CRC=0, padding, corruption, B32 OK\n";
 }
 
 void CheckUnifiedBuffer() {
@@ -1386,6 +2289,22 @@ void CheckUnifiedBuffer() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "payload") {
+        CheckPayloadChecksums(std::string_view(argv[2]) == "1");
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "protection") {
+        CheckDelayedLookup();
+        CheckReadBudget();
+        CheckReadFailures();
+        CheckWriteProgress();
+        std::cout << "Read deadlines and I/O failures OK\n";
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "batch") {
+        CheckBatchIo();
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "writes") {
         CheckStartSkips();
         CheckTargetTruncation();

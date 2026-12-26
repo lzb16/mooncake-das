@@ -177,6 +177,15 @@ class DistributedStorageBackend
         const std::vector<DfsWriteRequest>& requests,
         DfsWriteStageTimings* timings);
 
+    // The async writer already owns this deadline. In particular, a short
+    // direct write must not start a fresh I/O after the budget runs out.
+    std::vector<tl::expected<void, ErrorCode>> BatchWriteUntil(
+        const std::vector<DfsWriteRequest>& requests,
+        DfsWriteStageTimings* timings,
+        std::chrono::steady_clock::time_point deadline) {
+        return BatchWriteBlocking(requests, timings, deadline);
+    }
+
     std::vector<tl::expected<void, ErrorCode>> BatchRead(
         const std::vector<DfsReadRequest>& requests);
 
@@ -335,11 +344,14 @@ class DistributedStorageBackend
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
         const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
+        DfsWriteStageTimings* timings,
+        std::chrono::steady_clock::time_point deadline);
 
     std::vector<tl::expected<void, ErrorCode>> BatchWriteBlocking(
         const std::vector<DfsWriteRequest>& requests,
-        DfsWriteStageTimings* timings);
+        DfsWriteStageTimings* timings,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
         int64_t bucket_id, BucketOpenBatch& batch);

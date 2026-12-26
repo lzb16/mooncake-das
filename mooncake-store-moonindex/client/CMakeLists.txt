@@ -69,6 +69,18 @@ if(BUILD_UNIT_TESTS)
                        PROPERTIES ENVIRONMENT "MC_RPC_PROTOCOL=tcp" TIMEOUT 45)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Wrap only the adapter in the test executable, including shared builds.
+    add_executable(
+      moonindex_posix_test
+      tests/posix_fault_test.cpp
+      ../../mooncake-store/src/storage/distributed/posix_fs_adapter.cpp)
+    target_link_libraries(moonindex_posix_test PRIVATE mooncake_store
+                                                       gtest_main)
+    target_link_options(
+      moonindex_posix_test PRIVATE "-Wl,--wrap=open" "-Wl,--wrap=preadv"
+      "-Wl,--wrap=pread" "-Wl,--wrap=pwritev")
+    add_test(NAME moonindex_posix_test COMMAND moonindex_posix_test)
+
     add_executable(moonindex_rpc_resource_test tests/rpc_resource_test.cpp)
     target_link_libraries(moonindex_rpc_resource_test PRIVATE mooncake_store
                                                               gtest_main)
@@ -92,15 +104,29 @@ if(BUILD_UNIT_TESTS)
   add_test(NAME moonindex_metadata_routing COMMAND moonindex_io_test routing)
   add_test(NAME moonindex_bucket_paths COMMAND moonindex_io_test paths)
   add_test(NAME moonindex_write_outcomes COMMAND moonindex_io_test writes)
+  add_test(NAME moonindex_batch_io COMMAND moonindex_io_test batch)
+  add_test(NAME moonindex_read_protection COMMAND moonindex_io_test protection)
+  set_tests_properties(
+    moonindex_batch_io PROPERTIES TIMEOUT 45 ENVIRONMENT
+                                  "MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=1")
   add_test(NAME moonindex_unified_buffer COMMAND moonindex_io_test prefetch)
   add_test(NAME moonindex_routed_sessions COMMAND moonindex_io_test routed)
   set_tests_properties(
-    moonindex_bucket_paths moonindex_write_outcomes moonindex_unified_buffer
-    moonindex_routed_sessions PROPERTIES TIMEOUT 45 ENVIRONMENT
-                                         "MOONCAKE_STORE_CHECKSUM=0")
+    moonindex_bucket_paths moonindex_write_outcomes moonindex_read_protection
+    moonindex_unified_buffer moonindex_routed_sessions
+    PROPERTIES TIMEOUT 45 ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0")
+  set_property(
+    TEST moonindex_read_protection
+    APPEND
+    PROPERTY ENVIRONMENT "MOONCAKE_DFS_BATCH_READ_THREADS=1")
   set_tests_properties(moonindex_metadata_routing
                        PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
   foreach(value IN ITEMS 0 1)
+    add_test(NAME moonindex_payload_${value} COMMAND moonindex_io_test payload
+                                                     ${value})
+    set_tests_properties(
+      moonindex_payload_${value} PROPERTIES TIMEOUT 60 ENVIRONMENT
+                                            "MOONCAKE_STORE_CHECKSUM=${value}")
     add_test(NAME moonindex_io_checksum_${value} COMMAND moonindex_io_test
                                                          ${value})
     set_tests_properties(

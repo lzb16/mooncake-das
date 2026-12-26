@@ -27,7 +27,7 @@ struct TargetGroup {
     std::vector<size_t> slots;
 };
 
-// Inputs are the keys at the MoonIndex boundary and the matching runs.
+// Ranges refer to the compact batch at the MoonIndex boundary.
 // The returned slots always refer to this input, never to the wire batch.
 tl::expected<std::vector<TargetGroup>, mooncake::ErrorCode> BuildRoutePlan(
     const RoutingSnapshot& snapshot, const Keys& keys,

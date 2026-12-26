@@ -35,8 +35,10 @@ MoonIndexClient::Results<T> Read(const MoonIndexClient::Keys& keys,
                                  ReadSourcePolicy policy,
                                  const BatchRouteHints& hints, Local local,
                                  Remote remote, Miss miss) {
+    // DFS-only requests are validated while building the route plan.
     if (!IsValidReadSourcePolicy(policy) ||
-        !ValidateBatchRouteHints(keys, hints)) {
+        (policy != ReadSourcePolicy::DFS_ONLY &&
+         !ValidateBatchRouteHints(keys, hints))) {
         return MoonIndexClient::Results<T>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
@@ -460,9 +462,9 @@ void MoonIndexClient::ReportMissing(
     using Pending = std::map<int, moonindex::Deadline>;
     std::map<UUID, Pending> reports;
     for (size_t i = 0; i < results.size(); ++i) {
-        if (results[i] ||
-            (results[i].error() != ErrorCode::FILE_NOT_FOUND &&
-             results[i].error() != ErrorCode::DFS_STALE_HANDLE) ||
+        // A stale root binding is not evidence that a bucket disappeared.
+        // The POSIX bucket reader maps file-level ESTALE to FILE_NOT_FOUND.
+        if (results[i] || results[i].error() != ErrorCode::FILE_NOT_FOUND ||
             std::chrono::steady_clock::now() >= requests[i].read_deadline) {
             continue;
         }

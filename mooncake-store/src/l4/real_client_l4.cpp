@@ -710,25 +710,19 @@ std::vector<int> RealClient::batch_get_session_refresh(
     if (!pending.empty()) {
         std::vector<std::string> query_keys;
         query_keys.reserve(pending.size());
-        // The refresh order is independent of the original request. Runs
-        // must describe the compact, de-duplicated list, including gaps.
+        // Refresh can reorder and de-duplicate keys. Leave gaps unhinted.
         BatchRouteHints hints;
-        const bool routed =
-            std::any_of(pending.begin(), pending.end(), [](const auto &item) {
-                return item.old_session.head_key != nullptr;
-            });
         for (const auto &entry : pending) {
+            const auto i = query_keys.size();
             query_keys.push_back(entry.key);
-            if (!routed) continue;
             const auto &head = entry.old_session.head_key;
-            if (!hints.empty() && hints.back().count < UINT32_MAX) {
-                auto &last = hints.back();
-                if (head ? last.head_key == *head : !last.head_key) {
-                    ++last.count;
-                    continue;
-                }
+            if (!head) continue;
+            if (!hints.empty() && hints.back().end_idx == i &&
+                hints.back().key == *head) {
+                ++hints.back().end_idx;
+            } else {
+                hints.push_back({*head, i, i + 1});
             }
-            hints.push_back({1, head ? std::optional(*head) : std::nullopt});
         }
 
         // Unlike batch_get_session_start, this fresh metadata query is only
