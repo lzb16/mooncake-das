@@ -132,14 +132,22 @@ void AheProvider::Destroy(void* handle) {
     ext_->destroy(ext_->user_data, handle);
 }
 
-bool AheProvider::AllocMapped(int device_ordinal, uint64_t size,
-                              void** host_ptr, void** device_ptr) {
-    if (ext_ == nullptr || ext_->alloc_mapped == nullptr ||
-        host_ptr == nullptr || device_ptr == nullptr) {
-        return false;
+int AheProvider::AllocMappedWithStatus(int device_ordinal, uint64_t size,
+                                       void** host_ptr, void** device_ptr) {
+    if (ext_ == nullptr || ext_->alloc_mapped == nullptr) {
+        return MOONCAKE_EXT_STATUS_UNAVAILABLE;
+    }
+    if (host_ptr == nullptr || device_ptr == nullptr) {
+        return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
     }
     return ext_->alloc_mapped(ext_->user_data, device_ordinal, size, host_ptr,
-                              device_ptr) == MOONCAKE_EXT_STATUS_OK;
+                              device_ptr);
+}
+
+bool AheProvider::AllocMapped(int device_ordinal, uint64_t size,
+                              void** host_ptr, void** device_ptr) {
+    return AllocMappedWithStatus(device_ordinal, size, host_ptr, device_ptr) ==
+           MOONCAKE_EXT_STATUS_OK;
 }
 
 void AheProvider::FreeMapped(void* host_ptr) {

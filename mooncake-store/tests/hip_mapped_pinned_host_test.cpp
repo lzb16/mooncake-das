@@ -392,5 +392,98 @@ TEST(HipMappedPinnedHostTest, StaysOutOfTtmWhenPagedMemoryIsGtt) {
     EXPECT_LT(std::labs(ttm - ttm3), kSlackMb);
 }
 
+struct ScopedEnv {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+
+    ScopedEnv(const char* name, const char* value) : key(name) {
+        if (const char* prev = std::getenv(name)) {
+            had_old = true;
+            old_val = prev;
+        }
+        if (value) {
+            ::setenv(name, value, 1);
+        } else {
+            ::unsetenv(name);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_old) {
+            ::setenv(key.c_str(), old_val.c_str(), 1);
+        } else {
+            ::unsetenv(key.c_str());
+        }
+    }
+};
+
+bool ReadVmPinKb(long* out_kb) {
+    std::ifstream file("/proc/self/status");
+    std::string line;
+    while (std::getline(file, line)) {
+        long kb = 0;
+        if (std::sscanf(line.c_str(), "VmPin: %ld kB", &kb) == 1) {
+            *out_kb = kb;
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(HipMappedPinnedHostTest, UringPinRequiredSetsAndReleasesVmPin) {
+    GET_HIP_OR_SKIP(hip);
+    (void)hip;
+    long vmpin_base = -1;
+    if (!ReadVmPinKb(&vmpin_base)) {
+        GTEST_SKIP() << "/proc/self/status VmPin is unavailable";
+    }
+    ScopedEnv env("MC_STORE_DFS_PIN_MODE", "required");
+    constexpr size_t kBytes = 8ULL * 1024 * 1024;
+    for (int round = 0; round < 3; ++round) {
+        auto buf = PinnedBufferPool::AllocatePinned(kBytes, /*mapped=*/true);
+        if (!buf.data) {
+            if (round == 0) {
+                GTEST_SKIP()
+                    << "io_uring fixed-buffer pin is unsupported on this host";
+            }
+            FAIL() << "unexpected failure on round " << round;
+        }
+        ASSERT_TRUE(buf.mapped);
+        ASSERT_NE(buf.device_data, nullptr);
+        long vmpin_pinned = -1;
+        ASSERT_TRUE(ReadVmPinKb(&vmpin_pinned));
+        EXPECT_GE(vmpin_pinned - vmpin_base,
+                  static_cast<long>(kBytes / 1024))
+            << "round " << round;
+        buf.pinned_host.reset();
+        long vmpin_after = -1;
+        ASSERT_TRUE(ReadVmPinKb(&vmpin_after));
+        EXPECT_EQ(vmpin_after, vmpin_base)
+            << "VmPin leaked after explicit unpin on round " << round;
+    }
+}
+
+TEST(HipMappedPinnedHostTest,
+     InvalidPinModeRejectsAllocationAndRefusesUnmappedFallback) {
+    GET_HIP_OR_SKIP(hip);
+    (void)hip;
+    ScopedEnv env("MC_STORE_DFS_PIN_MODE", "invalid_mode");
+    auto buf =
+        PinnedBufferPool::AllocatePinned(16ULL * 1024 * 1024, /*mapped=*/true);
+    EXPECT_EQ(buf.data, nullptr);
+    EXPECT_TRUE(buf.policy_rejected);
+
+    FileStorageConfig config;
+    config.storage_filepath = "/tmp";
+    config.local_buffer_size = 1024 * 1024;
+    config.unified_buffer_size = 16 * 1024 * 1024;
+    config.read_chunk_size = 1024 * 1024;
+    config.write_chunk_size = 1024 * 1024;
+    config.enable_dfs = true;
+    EXPECT_THROW(
+        { FileStorage storage(config, nullptr, "127.0.0.1:0"); },
+        std::runtime_error);
+}
+
 }  // namespace
 }  // namespace mooncake

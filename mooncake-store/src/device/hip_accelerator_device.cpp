@@ -156,9 +156,18 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
 
         void *host = nullptr;
         void *device_addr = nullptr;
-        if (!ahe.AllocMapped(device_id, size, &host, &device_addr) ||
-            host == nullptr || device_addr == nullptr) {
-            return PinnedHostBuffer();
+        const int status =
+            ahe.AllocMappedWithStatus(device_id, size, &host, &device_addr);
+        if (status != MOONCAKE_EXT_STATUS_OK || host == nullptr ||
+            device_addr == nullptr) {
+            PinnedHostBuffer failed;
+            failed.policy_rejected =
+                status == MOONCAKE_EXT_STATUS_INVALID_ARGUMENT ||
+                status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED ||
+                status == MOONCAKE_EXT_STATUS_NO_SPACE ||
+                status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
+                status == MOONCAKE_EXT_STATUS_DISABLED;
+            return failed;
         }
         return PinnedHostBuffer(host, size, FreeAheMappedHost, device_addr);
     }

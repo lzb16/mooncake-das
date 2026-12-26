@@ -35,6 +35,7 @@ class PinnedBufferPool {
         size_t capacity = 0;
         bool mapped = false;
         void* device_data = nullptr;
+        bool policy_rejected = false;
 
         Buffer() = default;
         explicit Buffer(PinnedHostBuffer pinned_host)
@@ -42,7 +43,8 @@ class PinnedBufferPool {
               data(static_cast<char*>(this->pinned_host.addr)),
               capacity(this->pinned_host.size),
               mapped(this->pinned_host.device_addr != nullptr),
-              device_data(this->pinned_host.device_addr) {}
+              device_data(this->pinned_host.device_addr),
+              policy_rejected(this->pinned_host.policy_rejected) {}
 
         static Buffer Pageable(size_t size) {
             Buffer buf;
@@ -60,11 +62,13 @@ class PinnedBufferPool {
               data(other.data),
               capacity(other.capacity),
               mapped(other.mapped),
-              device_data(other.device_data) {
+              device_data(other.device_data),
+              policy_rejected(other.policy_rejected) {
             other.data = nullptr;
             other.capacity = 0;
             other.mapped = false;
             other.device_data = nullptr;
+            other.policy_rejected = false;
         }
         Buffer& operator=(Buffer&& other) noexcept {
             if (this != &other) {
@@ -74,10 +78,12 @@ class PinnedBufferPool {
                 capacity = other.capacity;
                 mapped = other.mapped;
                 device_data = other.device_data;
+                policy_rejected = other.policy_rejected;
                 other.data = nullptr;
                 other.capacity = 0;
                 other.mapped = false;
                 other.device_data = nullptr;
+                other.policy_rejected = false;
             }
             return *this;
         }
@@ -128,6 +134,11 @@ class PinnedBufferPool {
                                : accelerator->AllocatePinnedHost(size);
             if (host.addr && (!mapped || host.device_addr)) {
                 return Buffer(std::move(host));
+            }
+            if (mapped && host.policy_rejected) {
+                Buffer rejected;
+                rejected.policy_rejected = true;
+                return rejected;
             }
             host.reset();
         }
@@ -229,6 +240,11 @@ class PinnedBufferPool {
                     continue;
                 }
                 return buffer;
+            }
+            if (mapped && host.policy_rejected) {
+                Buffer rejected;
+                rejected.policy_rejected = true;
+                return rejected;
             }
         }
         return {};
