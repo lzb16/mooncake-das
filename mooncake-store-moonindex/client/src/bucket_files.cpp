@@ -1,42 +1,13 @@
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 
-#include <stdexcept>
+#include <list>
 
-#include "bucket_fd_cache.h"
-#include "bucket_fd_sweeper.h"
-#include "environ.h"
-#include "environment_value_parser.h"
 #include "client_service.h"
 #include "moonindex/bucket_file.h"
 #include "moonindex/client.h"
 
 namespace mooncake {
-namespace moonindex {
-
-BucketFdConfig BucketFdConfig::FromEnvironment(const Environ& env) {
-    auto positive = [&](const char* name, uint32_t fallback) {
-        auto raw = env.Get(name);
-        if (!raw) return fallback;
-        auto value = TryParseEnvironmentValue<uint32_t>(*raw);
-        if (!value || !*value) {
-            throw std::invalid_argument(std::string(name) +
-                                        " must be a positive uint32");
-        }
-        return *value;
-    };
-    auto ms = [&](const char* name, uint32_t fallback) {
-        return std::chrono::milliseconds(positive(name, fallback));
-    };
-    return {
-        positive("MOONCAKE_MOONINDEX_FD_READ_CAPACITY", 65536),
-        positive("MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY", 1024),
-        ms("MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS", 60000),
-        ms("MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS", 5000),
-    };
-}
-
-}  // namespace moonindex
 
 bool MoonIndexClient::SameBucketCreator(const DistributedFSDescriptor& left,
                                         const DistributedFSDescriptor& right) {
@@ -47,47 +18,52 @@ bool MoonIndexClient::SameBucketCreator(const DistributedFSDescriptor& left,
             !moonindex::ParseServerEpoch(right.file_path));
 }
 
-struct MoonIndexClient::BucketFiles final
-    : DistributedStorageBackend::BucketResolver {
-    using Config = moonindex::BucketFdConfig;
+struct MoonIndexClient::BucketFiles {
     using OpenFileHandle = DistributedStorageBackend::OpenFileHandle;
     using ResolvedTarget = DistributedStorageBackend::ResolvedTarget;
     tl::expected<ResolvedTarget, ErrorCode> Resolve(
-        const DistributedFSDescriptor& desc, bool read, bool direct) override;
+        const DistributedFSDescriptor& desc, bool read, bool direct);
     tl::expected<ResolvedTarget, ErrorCode> Open(const std::string& name,
                                                  bool read, bool direct);
-    explicit BucketFiles(DistributedStorageBackend& owner)
-        : backend(owner),
-          config(Config::FromEnvironment(Environ::Process())),
-          reads(config.read_capacity, config.idle_timeout),
-          writes(config.write_capacity, config.idle_timeout),
-          sweeper(config.sweep_interval, [&r = reads, &w = writes] {
-              r.Sweep();
-              w.Sweep();
-          }) {}
-
-    void BufferGc(std::chrono::milliseconds period) override {
-        sweeper.BufferGc(period);
-    }
-
-    static std::string Key(const std::string& name, bool read, bool direct) {
-        return (read ? (direct ? "d:" : "r:") : "w:") + name;
-    }
-
-    void Invalidate(const ResolvedTarget& target) override {
-        const auto& handle = target.keepalive;
-        const auto prefix = backend.canonical_root_dir_.size() + 1;
-        const auto key = Key(handle->path.substr(prefix), !target.direct_write,
-                             target.direct_read);
-        (target.direct_write ? writes : reads).Invalidate(key, handle);
-    }
-
+    explicit BucketFiles(DistributedStorageBackend& owner) : backend(owner) {}
     DistributedStorageBackend& backend;
-    const Config config;
-    moonindex::BucketFdCache<OpenFileHandle> reads;
-    moonindex::BucketFdCache<OpenFileHandle> writes;
-    // Destroy first so a timer can never outlive either cache.
-    moonindex::BucketFdSweeper sweeper;
+    using Clock = std::chrono::steady_clock;
+    struct Entry {
+        std::string key;
+        std::shared_ptr<OpenFileHandle> handle;
+        Clock::time_point used;
+    };
+
+    std::mutex mutex;
+    std::list<Entry> lru;
+    std::unordered_map<std::string, std::list<Entry>::iterator> entries;
+
+    std::shared_ptr<OpenFileHandle> Get(
+        const std::string& key, std::shared_ptr<OpenFileHandle> opened = {}) {
+        std::lock_guard lock(mutex);
+        const auto now = Clock::now();
+        constexpr size_t kMaxHandles = 256;
+        constexpr auto kIdle = std::chrono::seconds(30);
+        while (!lru.empty() && now - lru.back().used >= kIdle) {
+            entries.erase(lru.back().key);
+            lru.pop_back();
+        }
+        auto it = entries.find(key);
+        if (it != entries.end()) {
+            it->second->used = now;
+            lru.splice(lru.begin(), lru, it->second);
+            return it->second->handle;
+        }
+        if (opened) {
+            if (lru.size() >= kMaxHandles) {
+                entries.erase(lru.back().key);
+                lru.pop_back();
+            }
+            lru.push_front({key, opened, now});
+            entries.emplace(key, lru.begin());
+        }
+        return opened;
+    }
 };
 
 // A dedicated backend uses its local root binding, never the L3 epoch.
@@ -102,16 +78,19 @@ bool MoonIndexClient::AttachStorage(DistributedStorageBackend& backend,
         context_.layout.alignment != config.alignment) {
         return false;
     }
-    auto files = std::make_unique<BucketFiles>(backend);
     if (effective) {
         const auto root = std::atomic_load(&backend.root_binding_);
         *effective = EffectiveDfsConfig{config, root->identity, config.fsdir};
     }
+    auto files = std::make_shared<BucketFiles>(backend);
     if (auto* posix =
             dynamic_cast<PosixFsAdapter*>(backend.fs_adapter_.get())) {
         posix->EnableImmutableBucketReads();
     }
-    backend.bucket_resolver_ = std::move(files);
+    backend.bucket_resolver_ = [files](const auto& desc, bool read,
+                                       bool direct) {
+        return files->Resolve(desc, read, direct);
+    };
     return true;
 }
 
@@ -132,10 +111,8 @@ MoonIndexClient::BucketFiles::Resolve(const DistributedFSDescriptor& desc,
 tl::expected<MoonIndexClient::BucketFiles::ResolvedTarget, ErrorCode>
 MoonIndexClient::BucketFiles::Open(const std::string& name, bool read,
                                    bool direct) {
-    const auto key = Key(name, read, direct);
-    auto& cache = read ? reads : writes;
-    moonindex::BucketFdCache<OpenFileHandle>::OpenAttempt attempt;
-    auto handle = cache.Get(key, {}, &attempt);
+    const auto key = (read ? (direct ? "d:" : "r:") : "w:") + name;
+    auto handle = Get(key);
     if (!handle) {
         auto opened = std::make_shared<OpenFileHandle>();
         opened->path = backend.canonical_root_dir_ + "/" + name;
@@ -155,7 +132,7 @@ MoonIndexClient::BucketFiles::Open(const std::string& name, bool read,
         }
         opened->fd = *fd;
         opened->direct_write = !read;
-        handle = cache.Get(key, std::move(opened), &attempt);
+        handle = Get(key, std::move(opened));
     }
     return ResolvedTarget{handle->fd, nullptr, read && direct, !read,
                           std::move(handle)};

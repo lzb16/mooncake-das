@@ -29,8 +29,11 @@ RpcDispatcher::Clock::time_point ComputeDeadline(
     return now + std::chrono::milliseconds(timeout_ms);
 }
 
-bool ValidateReadKeys(const std::vector<ObjectKey>& keys) {
-    if (keys.empty()) return false;
+bool ValidateReadKeys(const std::vector<ObjectKey>& keys,
+                      uint32_t max_read_batch_keys) {
+    if (keys.empty() || keys.size() > max_read_batch_keys) {
+        return false;
+    }
     for (const auto& key : keys) {
         if (key.empty() || key.size() > kMaxObjectKeyLength) {
             return false;
@@ -549,7 +552,7 @@ void RpcDispatcher::DispatchBatchGetReplicaList(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    if (!ValidateReadKeys(request.keys)) {
+    if (!ValidateReadKeys(request.keys, config_.max_read_batch_keys)) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchGetReplicaList);
         reply(MakeErrorResponse<BatchGetReplicaListResponse>(
             ErrorCode::INVALID_PARAMS));
@@ -653,7 +656,7 @@ void RpcDispatcher::DispatchBatchExistKey(
             ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
         return;
     }
-    if (!ValidateReadKeys(request.keys)) {
+    if (!ValidateReadKeys(request.keys, config_.max_read_batch_keys)) {
         metrics_.RecordRejectedInvalidParams(RpcMethod::kBatchExistKey);
         reply(MakeErrorResponse<BatchExistKeyResponse>(
             ErrorCode::INVALID_PARAMS));

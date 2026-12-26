@@ -9,7 +9,6 @@
 
 #include "master_client.h"
 #include "rpc_batch_invoker.h"
-#include "rpc_pool.h"
 #include "storage/distributed/bucket_entry_layout.h"
 
 namespace mooncake::moonindex {
@@ -110,8 +109,9 @@ RpcFailure Failure(const coro_rpc::rpc_error& error) {
 
 class RpcChannel final : public Channel {
    public:
-    RpcChannel(std::string address, std::shared_ptr<const RpcPoolLease> lease)
-        : address_(std::move(address)), lease_(std::move(lease)) {}
+    RpcChannel(std::string address,
+               std::shared_ptr<RpcClientPool::ClientPool> pool)
+        : address_(std::move(address)), pool_(std::move(pool)) {}
 
     ~RpcChannel() override {
         if (!drain_.drain_for(std::chrono::seconds(30))) {
@@ -343,71 +343,30 @@ class RpcChannel final : public Channel {
         RpcDrainGuard::ScopedCall call(drain_);
         if (!call.ok()) return tl::unexpected(RpcFailure::NoServer);
         auto result = detail::SendRpcOnce<Method, Response>(
-            lease_->pool(), deadline, [] {}, request);
+            pool_, deadline, [] {}, request);
         if (!result) return tl::unexpected(Failure(result.error()));
         return std::move(*result);
     }
 
     const std::string address_;
-    const std::shared_ptr<const RpcPoolLease> lease_;
+    const std::shared_ptr<RpcClientPool::ClientPool> pool_;
     RpcDrainGuard drain_;
 };
 
 }  // namespace
 
-std::shared_ptr<const RpcPoolLease> RpcPoolLease::Acquire(
-    const Member& member, const Config& config) {
-    static auto registry = std::make_shared<Registry>();
-    const auto& client = config.client_config;
-    Key key{member.address,
-            member.epoch,
-            config.max_connection,
-            client.socket_config.index(),
-            client.connect_timeout_duration,
-            client.request_timeout_duration};
-    std::lock_guard lock(registry->mutex);
-    auto& slot = registry->entries[key];
-    if (auto lease = slot.lock()) return lease;
-    try {
-        auto lease = std::make_shared<RpcPoolLease>(registry, key, config);
-        slot = lease;
-        return lease;
-    } catch (...) {
-        registry->entries.erase(key);
-        throw;
-    }
-}
-
-RpcPoolLease::RpcPoolLease(std::shared_ptr<Registry> registry, Key key,
-                           Config config)
-    : registry_(std::move(registry)), key_(std::move(key)) {
-    // Only the router can probe recovery. No detached reconnect may
-    // access a retired pool. YLT's idle sweeper uses a weak owner.
-    config.connect_retry_count = 0;
-    config.reconnect_wait_time = std::chrono::milliseconds::zero();
-    config.host_alive_detect_duration = std::chrono::milliseconds::zero();
-    pool_ = Pool::create(std::get<0>(key_), config,
-                         GetStoreRpcClientIoContextPool());
-}
-
-RpcPoolLease::~RpcPoolLease() {
-    std::lock_guard lock(registry_->mutex);
-    auto& entries = registry_->entries;
-    const auto it = entries.find(key_);
-    // Another borrower may already have replaced our expired entry.
-    if (it != entries.end() && it->second.expired()) entries.erase(it);
-    // pool_ is released after unlocking. SendRpcOnce holds its own
-    // reference through both the send and response coroutines.
-}
-
 ServerRouter::Factory MakeRpcChannelFactory() {
-    return [config = detail::MakeMasterRpcClientPoolConfig()](
-               const Member& member) -> std::shared_ptr<Channel> {
-        if (member.address.empty() || !FormatServerEpoch(member.epoch)) {
-            return nullptr;
-        }
-        return std::make_shared<RpcChannel>(
-            member.address, RpcPoolLease::Acquire(member, config));
+    auto config = detail::MakeMasterRpcClientPoolConfig();
+    config.connect_retry_count = 0;
+    config.reconnect_wait_time = std::chrono::milliseconds(0);
+    auto pools = std::make_shared<RpcClientPool>(
+        GetStoreRpcClientIoContextPool(), std::move(config));
+    return [pools](const Member& member) -> std::shared_ptr<Channel> {
+        auto epoch = FormatServerEpoch(member.epoch);
+        if (!epoch || member.address.empty()) return nullptr;
+        auto pool =
+            pools->PoolForAddress(member.address, "moonindex/" + *epoch);
+        return std::make_shared<RpcChannel>(member.address, std::move(pool));
     };
 }
 

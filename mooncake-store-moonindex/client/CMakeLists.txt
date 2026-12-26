@@ -46,13 +46,6 @@ if(BUILD_UNIT_TESTS)
                                                   gtest)
   endif()
 
-  add_executable(moonindex_fd_cache_test tests/bucket_fd_cache_test.cpp)
-  target_include_directories(moonindex_fd_cache_test PRIVATE src)
-  target_link_libraries(moonindex_fd_cache_test PRIVATE mooncake_store
-                                                        gtest_main)
-  add_test(NAME moonindex_fd_cache_test COMMAND moonindex_fd_cache_test)
-  set_tests_properties(moonindex_fd_cache_test PROPERTIES TIMEOUT 30)
-
   add_executable(moonindex_route_plan_test tests/route_plan_test.cpp
                                            tests/discovery_test.cpp)
   target_include_directories(moonindex_route_plan_test PRIVATE src)
@@ -89,7 +82,6 @@ if(BUILD_UNIT_TESTS)
     add_test(NAME moonindex_posix_test COMMAND moonindex_posix_test)
 
     add_executable(moonindex_rpc_resource_test tests/rpc_resource_test.cpp)
-    target_include_directories(moonindex_rpc_resource_test PRIVATE src)
     target_link_libraries(moonindex_rpc_resource_test PRIVATE mooncake_store
                                                               gtest_main)
     add_test(NAME moonindex_rpc_resource_test
@@ -111,28 +103,6 @@ if(BUILD_UNIT_TESTS)
                    $<TARGET_FILE:moonindex_io_test> off)
   add_test(NAME moonindex_metadata_routing COMMAND moonindex_io_test routing)
   add_test(NAME moonindex_bucket_paths COMMAND moonindex_io_test paths)
-  add_test(NAME moonindex_fd_cache_io COMMAND moonindex_io_test fds)
-  add_test(NAME moonindex_fd_idle COMMAND moonindex_io_test idle)
-  add_test(NAME moonindex_fd_errors COMMAND moonindex_io_test fd_errors)
-  set_tests_properties(
-    moonindex_fd_idle moonindex_fd_errors
-    PROPERTIES TIMEOUT 30 ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0")
-  set_property(
-    TEST moonindex_fd_idle
-    APPEND
-    PROPERTY ENVIRONMENT "MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS=120"
-             "MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS=1000")
-  set_property(
-    TEST moonindex_fd_errors
-    APPEND
-    PROPERTY ENVIRONMENT "MOONCAKE_MOONINDEX_FD_READ_CAPACITY=8"
-             "MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY=2")
-  set_tests_properties(moonindex_fd_cache_io PROPERTIES TIMEOUT 30)
-  set_property(
-    TEST moonindex_fd_cache_io
-    PROPERTY ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=0"
-             "MOONCAKE_MOONINDEX_FD_READ_CAPACITY=2"
-             "MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY=1")
   add_test(NAME moonindex_write_outcomes COMMAND moonindex_io_test writes)
   add_test(NAME moonindex_batch_io COMMAND moonindex_io_test batch)
   add_test(NAME moonindex_read_protection COMMAND moonindex_io_test protection)

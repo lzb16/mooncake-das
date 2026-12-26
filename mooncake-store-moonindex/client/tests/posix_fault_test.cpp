@@ -83,10 +83,6 @@ TEST(PosixBucketFault, OnlyFileAbsenceMapsToMissing) {
         EXPECT_EQ(bucket.ReadAt(kFd, &aligned, 1, 0).error(), read);
         EXPECT_EQ(bucket.DirectReadAt(kFd, &aligned, 1, 0).error(), direct);
         EXPECT_EQ(bucket.DirectReadAt(kFd, &staged, 1, 0).error(), direct);
-        const auto write = missing ? E::FILE_NOT_FOUND : E::FILE_WRITE_FAIL;
-        EXPECT_EQ(bucket.DirectWriteAt(kFd, &aligned, 1, 0).error(), write);
-        EXPECT_EQ(ordinary.DirectWriteAt(kFd, &aligned, 1, 0).error(),
-                  E::FILE_WRITE_FAIL);
     }
 
     fault = ESTALE;

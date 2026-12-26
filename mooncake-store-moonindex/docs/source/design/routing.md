@@ -146,13 +146,7 @@ Server 通过 Range + Watch 订阅 `servers/` 以发现各属主，并观察
 ### 3.1 候选列表、连接隔离与网络故障恢复
 
 - **候选数组**：仅包含 `READY` 实例，按规范化 `server_id` 字节序升序排列，保证全群同一成员视图下的计算顺序完全一致。
-- **连接隔离**　[RpcChannel](../../../client/src/rpc_channel.cpp) 按目标地址、进程 UUID 和连接策略共享 MoonIndex 连接池。
-  同址换代后新请求使用独立连接池。仅修改权重不重建连接，也不改变在途请求的归属。
-- **连接池回收**　[RpcPoolLease](../../../client/src/rpc_pool.h) 的注册表仅保留弱引用。
-  成员移除、换代或 Router 关闭后，旧快照、并发调用和其他 Client 可继续持有原通道。
-  最后一个使用者退出后移除对应注册项，锁外释放池和空闲连接。旧代际的释放不影响同地址的新连接。
-  复用 Store 的 I/O 执行器和单发逻辑。MoonIndex 关闭底层建连重试及后台探活，由路由层按需恢复。
-  普通 Master 的连接池和生命周期保持不变。
+- **连接隔离**：`ConnectionManager` 按 `(server_id, server_epoch)` 管理长连接，按需异步建连或分批预热；同地址出现新代际时隔离旧连接，忽略旧代际迟到的断连/错误回调。
 - **限流范围**　同一条路由中的 `BatchPutStart`、`BatchGetReplicaList` 和 `BatchExistKey`
   共享一个目标进程的网络状态。只有传输层断连或超时才进入限流，分别返回 `RPC_FAIL`
   或 `DFS_NETWORK_TIMEOUT`。业务错误、排队到期和回包格式错误不触发限流。

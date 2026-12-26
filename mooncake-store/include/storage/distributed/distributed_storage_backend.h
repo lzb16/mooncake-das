@@ -310,22 +310,8 @@ class DistributedStorageBackend
     };
 
     friend class MoonIndexClient;
-    friend class FileStorage;
-    struct BucketResolver {
-        virtual ~BucketResolver() = default;
-        virtual tl::expected<ResolvedTarget, ErrorCode> Resolve(
-            const DistributedFSDescriptor&, bool read, bool direct) = 0;
-        virtual void Invalidate(const ResolvedTarget& target) = 0;
-        // A zero period detaches a stopping FileStorage GC loop.
-        virtual void BufferGc(std::chrono::milliseconds period) = 0;
-    };
-    std::unique_ptr<BucketResolver> bucket_resolver_;
-
-    void CheckBucketError(const ResolvedTarget& target, ErrorCode error) {
-        if (bucket_resolver_ && error == ErrorCode::FILE_NOT_FOUND) {
-            bucket_resolver_->Invalidate(target);
-        }
-    }
+    std::function<tl::expected<ResolvedTarget, ErrorCode>(
+        const DistributedFSDescriptor&, bool, bool)> bucket_resolver_;
 
     // Both batch entry points validate a single epoch before resolving keys.
     // Only failed RPCs are shared. Every new fd needs its own post-open check.

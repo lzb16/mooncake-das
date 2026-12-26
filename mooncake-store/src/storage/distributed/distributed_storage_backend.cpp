@@ -163,8 +163,6 @@ DistributedStorageBackend::DistributedStorageBackend(
 }
 
 DistributedStorageBackend::~DistributedStorageBackend() {
-    // Cancel and drain dedicated bucket sweeps before adapter teardown.
-    bucket_resolver_.reset();
     for (auto& [_, shard] : shard_files_) {
         if (shard && fs_adapter_) {
             const int write_fd = shard->write_fd.load();
@@ -189,6 +187,7 @@ DistributedStorageBackend::~DistributedStorageBackend() {
         bucket_id_direct_cache_.clear();
         bucket_id_read_cache_.clear();
     }
+    bucket_resolver_ = {};
     if (fs_adapter_) fs_adapter_->Shutdown();
 }
 
@@ -281,7 +280,7 @@ DistributedStorageBackend::ResolveTarget(
     }
 
     if (bucket_resolver_) {
-        return bucket_resolver_->Resolve(descriptor, for_read, prefer_direct);
+        return bucket_resolver_(descriptor, for_read, prefer_direct);
     }
     // Read and write each have a dedicated handle type. Direct (O_DIRECT) reads
     // are always their own fd. Buffered reads share the write handle unless the

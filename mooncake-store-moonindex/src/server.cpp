@@ -32,8 +32,8 @@ DEFINE_uint32(write_end_pool_threads, 4, "Number of BatchPutEnd pool threads");
 DEFINE_uint32(write_end_queue_size, 2048, "BatchPutEnd pool queue capacity");
 DEFINE_uint32(invalidate_queue_size, 1024,
               "Missing-bucket verification queue capacity");
-DEFINE_uint32(max_read_batch_keys, 0,
-              "Deprecated and ignored. Read batches have no key count cap.");
+DEFINE_uint32(max_read_batch_keys, 4096,
+              "Maximum keys per BatchGetReplicaList/BatchExistKey request");
 
 namespace {
 
@@ -54,9 +54,7 @@ mooncake::moonindex::ServerConfig BuildConfigFromFlags() {
     config.write_end_pool_threads = FLAGS_write_end_pool_threads;
     config.write_end_queue_size = FLAGS_write_end_queue_size;
     config.invalidate_queue_size = FLAGS_invalidate_queue_size;
-    if (FLAGS_max_read_batch_keys != 0) {
-        LOG(WARNING) << "--max_read_batch_keys is deprecated and ignored";
-    }
+    config.max_read_batch_keys = FLAGS_max_read_batch_keys;
     return config;
 }
 
