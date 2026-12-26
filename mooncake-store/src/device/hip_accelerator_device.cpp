@@ -149,10 +149,16 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             std::shared_lock<std::shared_mutex> lock(HipRuntimeStateMutex());
             if (hipGetDevice(&device_id) != hipSuccess) {
                 hipGetLastError();
-                return PinnedHostBuffer();
+                PinnedHostBuffer failed;
+                failed.policy_rejected = true;
+                return failed;
             }
         }
-        if (device_id < 0) return PinnedHostBuffer();
+        if (device_id < 0) {
+            PinnedHostBuffer failed;
+            failed.policy_rejected = true;
+            return failed;
+        }
 
         void *host = nullptr;
         void *device_addr = nullptr;
@@ -160,13 +166,16 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             ahe.AllocMappedWithStatus(device_id, size, &host, &device_addr);
         if (status != MOONCAKE_EXT_STATUS_OK || host == nullptr ||
             device_addr == nullptr) {
+            // Once a mapped-capable AHE provider is loaded, every failure
+            // (including IO_ERROR on MADV_DONTFORK or hipHostRegister) must
+            // fail closed instead of silently falling back to unmapped
+            // hipHostMalloc(0) (which allocates GTT under
+            // HSA_USERPTR_FOR_PAGED_MEM=0 and breaks O_DIRECT).
+            if (status == MOONCAKE_EXT_STATUS_OK && host != nullptr) {
+                ahe.FreeMapped(host);
+            }
             PinnedHostBuffer failed;
-            failed.policy_rejected =
-                status == MOONCAKE_EXT_STATUS_INVALID_ARGUMENT ||
-                status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED ||
-                status == MOONCAKE_EXT_STATUS_NO_SPACE ||
-                status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
-                status == MOONCAKE_EXT_STATUS_DISABLED;
+            failed.policy_rejected = true;
             return failed;
         }
         return PinnedHostBuffer(host, size, FreeAheMappedHost, device_addr);
