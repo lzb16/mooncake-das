@@ -1417,6 +1417,7 @@ using mi::test::EnableHostBuffers;
 
 class PausedReadFs : public TestFs {
    public:
+    bool missing = false;
     std::atomic<bool> pause{false};
     std::promise<void> blocked, release;
 
@@ -1430,6 +1431,7 @@ class PausedReadFs : public TestFs {
                 return tl::unexpected(ErrorCode::FILE_READ_FAIL);
             }
         }
+        if (missing) return tl::unexpected(ErrorCode::FILE_NOT_FOUND);
         return result;
     }
 };
@@ -1808,6 +1810,302 @@ void CheckLatePrefetch(RealClient& real, PausedReadFs& io) {
               real.get_session_prefetch_cache_.size() == 1,
           "replacement prefetch did not complete");
     Check(!real.batch_get_session_end(one), "release replacement prefetch");
+}
+
+void OpenReadClient(RealClient& real, const ClientOptions& opts) {
+    DfsOptions dfs;
+    dfs.local_buffer_size = 8 << 20;
+    dfs.unified_buffer_size = 8 << 20;
+    dfs.read_chunk_size = dfs.write_chunk_size = 4096;
+    auto setup = real.setup_internal(
+        "127.0.0.1", "P2PHANDSHAKE", 0, 8 << 20, "tcp", "", "", nullptr, "",
+        50052, false, false, "", "default", false, DEFAULT_CLIENT_HTTP_PORT,
+        true, true, "", dfs, opts);
+    Check(setup.has_value(), "read client setup");
+}
+
+// Distinct values per slot make a misplaced tail visible even though
+// the first and last windows share a single RPC and the same bucket.
+class WindowPeer final : public BucketServer {
+   public:
+    explicit WindowPeer(const char* epoch) : BucketServer(epoch) {}
+    bool timeout = false;
+    int gets = 0;
+    mi::BatchReply<mi::QueryResponse> BatchGetReplicaList(
+        mi::Deadline, const mi::ChannelContext&, const mi::Keys& keys,
+        const std::string&, ReadSourcePolicy) override {
+        ++gets;
+        if (timeout) return tl::unexpected(mi::RpcFailure::Timeout);
+        mi::Batch<mi::QueryResponse> reply;
+        for (const auto& key : keys) {
+            const auto slot = std::stoul(key.substr(1)) - 1;
+            const bool middle = slot / 128 == 1;
+            if (middle != (epoch == kOther)) {
+                const auto miss = ErrorCode::OBJECT_NOT_FOUND;
+                reply.emplace_back(tl::unexpected(miss));
+                continue;
+            }
+            auto replica = mi::test::Location(
+                epoch, 1, slot * kBlock, sizeof(uint32_t),
+                ReplicaStatus::COMPLETE, {}, kBucketOne + slot);
+            reply.emplace_back(tl::in_place, std::move(replica), 25000,
+                               std::nullopt);
+        }
+        return reply;
+    }
+};
+
+void CheckWindowReads() {
+    EnableHostBuffers();
+    constexpr size_t count = 384;
+    Directory dir("xyz", count * kBlock);
+    auto left = std::make_shared<WindowPeer>(kEpoch);
+    auto right = std::make_shared<WindowPeer>(kOther);
+    mi::Deadline now{};
+    auto router = std::make_shared<mi::ServerRouter>(
+        [&](const mi::Member& m) {
+            return m.epoch == *mi::ParseServerEpoch(kEpoch) ? left : right;
+        },
+        [&] { return now; });
+    using M = mi::Member;
+    const M a{"10.0.0.1:50051", *mi::ParseServerEpoch(kEpoch), M::READY};
+    const M b{"10.0.0.2:50051", *mi::ParseServerEpoch(kOther), M::READY};
+    router->Update({a, b});
+
+    mi::Keys keys;
+    const BatchRouteHints windows{
+        {"K1", 0, 128}, {"K129", 128, 256}, {"K257", 256, count}};
+    std::vector<uint32_t> bytes(count);
+    std::vector<std::vector<void*>> dst;
+    std::vector<std::vector<size_t>> sizes(count, {sizeof(uint32_t)});
+    {
+        const auto mode = std::ios::in | std::ios::out | std::ios::binary;
+        std::fstream first(dir.File(kEpoch), mode);
+        std::fstream second(dir.File(kOther), mode);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t value = i + 1;
+            auto& stream = i / 128 == 1 ? second : first;
+            stream.seekp(i * kBlock);
+            stream.write(reinterpret_cast<const char*>(&value), sizeof(value));
+            Check(stream.good(), "write window slot");
+            keys.push_back("K" + std::to_string(value));
+            dst.push_back({&bytes[i]});
+        }
+    }
+
+    auto fs = std::make_unique<TestFs>();
+    auto* io = fs.get();
+    auto opts = Setup(dir, router, std::move(fs));
+    auto real = RealClient::create();
+    OpenReadClient(*real, opts);
+    Check(!real->register_buffer(bytes.data(), count * sizeof(uint32_t)),
+          "register window outputs");
+    const auto disk = ReadSourcePolicy::DFS_ONLY;
+    const mi::Keys sample{"K1", "K129", "K257"};
+    const BatchRouteHints heads{{"K1", 0, 1}, {"K129", 1, 2}, {"K257", 2, 3}};
+    const std::vector<int> ok(3, 0);
+    auto started =
+        real->batch_get_session_start_with_routing(sample, disk, heads);
+    Check(started.codes == ok, "start window sessions");
+    Check(real->batch_get_session_prefetch(sample) == ok,
+          "prefetch one item per window");
+    right->timeout = true;
+    const int timed = toInt(ErrorCode::DFS_NETWORK_TIMEOUT);
+    const auto refresh = real->batch_get_session_refresh(sample, disk);
+    Check(refresh == std::vector<int>{0, timed, 0} &&
+              !real->get_sessions_.count("K129") &&
+              !real->get_session_prefetch_cache_.count("K129") &&
+              real->get_session_prefetch_cache_.size() == 2,
+          "failed refresh retained stale bytes or dropped healthy windows");
+    const size_t reads = io->reads;
+    auto cached = real->batch_get_into_multi_buffer_ranges(
+        {"K1", "K257"}, {dst[0], dst[256]}, {{4}, {4}}, {{0}, {0}});
+    Check(cached == std::vector<int>{4, 4} && bytes[0] == 1 &&
+              bytes[256] == 257 && io->reads == reads,
+          "healthy cached window was reread or misplaced");
+    Check(!real->batch_get_session_end(sample), "release window sessions");
+
+    auto read = [&](int middle) {
+        std::fill(bytes.begin(), bytes.end(), 0xdeadbeefU);
+        auto result = real->batch_get_into_multi_buffers_with_routing(
+            keys, dst, sizes, false, windows);
+        Check(result.size() == count, "short window result");
+        for (size_t i = 0; i < count; ++i) {
+            const bool failed = middle < 0 && i / 128 == 1;
+            Check(result[i] == (failed ? middle : 4) &&
+                      bytes[i] == (failed ? 0xdeadbeefU : i + 1),
+                  "wrong window result or destination bytes");
+        }
+    };
+    const int before = right->gets;
+    right->timeout = false;
+    read(timed);
+    Check(right->gets == before, "limited server received a new request");
+    now += 1s;
+    read(4);
+    Check(right->gets == before + 1, "wrong recovery request count");
+    right->timeout = true;
+    read(timed);
+    Check(right->gets == before + 2, "timeout retried");
+    router->Update({a});
+    read(toInt(ErrorCode::OBJECT_NOT_FOUND));
+    Check(right->gets == before + 2, "retired server received a new request");
+    Check(!real->unregister_buffer(bytes.data()) && !real->tearDownAll(),
+          "window teardown");
+}
+
+// A slow verifier must never hold up a read or change its result.
+class DelayedVerifier final : public BucketServer {
+   public:
+    std::promise<void> release;
+    mi::BatchReply<mi::Verify> BatchInvalidateDfsBucketsV2(
+        mi::Deadline, const mi::ChannelContext& client,
+        const mi::Reports& reports, const std::string&,
+        const UUID& owner) override {
+        ++feedback;
+        reported.set_value({client.client_id, owner, reports});
+        release.get_future().wait_for(5s);
+        return mi::Batch<mi::Verify>{mi::Verify::MARKED_CLEANING,
+                                     mi::Verify::ALREADY_CLEANING_OR_DELETED,
+                                     mi::Verify::STILL_EXISTS_ON_DFS,
+                                     mi::Verify::VERIFY_UNAVAILABLE};
+    }
+};
+
+void CheckAsyncFeedback() {
+    Directory dir;
+    auto peer = std::make_shared<DelayedVerifier>();
+    auto router = std::make_shared<mi::ServerRouter>(
+        [peer](const mi::Member&) { return peer; });
+    Select(router, false);
+    {
+        TestClient client(Setup(dir, router));
+        std::vector<QueryResult> locations;
+        for (int bucket : {2, 3, 4, 5, 2, 1}) {
+            locations.push_back(
+                ReadSlot(dir, kEpoch, bucket, 0, 3, mi::Deadline::max()));
+        }
+        auto read = [&] {
+            char data[6][3]{};
+            std::vector<std::vector<Slice>> buffers;
+            for (auto& bytes : data) buffers.push_back({{bytes, 3}});
+            auto result = client.BatchGet({"a", "b", "c", "d", "e", "f"},
+                                          locations, buffers);
+            for (size_t i = 0; i < 5; ++i) {
+                Check(!result.at(i) &&
+                          result[i].error() == ErrorCode::FILE_NOT_FOUND,
+                      "feedback masked a missing bucket");
+            }
+            Check(result.at(5) && std::string_view(data[5], 3) == "!!!",
+                  "feedback changed a healthy result");
+        };
+        auto first = std::async(std::launch::async, read);
+        auto report = Await(peer->reported);
+        auto owner = mi::StoreEpoch(*mi::ParseServerEpoch(kEpoch));
+        Check(report.reports.size() == 4 && report.owner == owner,
+              "wrong group of missing buckets");
+        auto second = std::async(std::launch::async, read);
+        const auto one = first.wait_for(1s);
+        const auto two = second.wait_for(1s);
+        peer->release.set_value();
+        first.get();
+        second.get();
+        Check(one == std::future_status::ready &&
+                  two == std::future_status::ready,
+              "foreground read waited for feedback");
+    }
+    Check(peer->feedback == 1, "duplicate feedback work");
+}
+
+// Exercise the real read entry points, not just ServerRouter::Shutdown.
+// Keep the backing storage alive to observe any late feedback after close.
+void CheckReadShutdown() {
+    EnableHostBuffers();
+    Directory dir;
+    auto peer = std::make_shared<RoutedBucket>(kEpoch);
+    auto router = std::make_shared<mi::ServerRouter>(
+        [peer](const mi::Member&) { return peer; });
+    Select(router, false);
+    auto real = RealClient::create();
+    const mi::Keys one{"K3"};
+    const auto disk = ReadSourcePolicy::DFS_ONLY;
+    const auto invalid = toInt(ErrorCode::INVALID_PARAMS);
+    enum Mode { Lookup, Single, Batch, Multi, Range, Prefetch, Group, Late };
+    for (auto mode :
+         {Lookup, Single, Batch, Multi, Range, Prefetch, Group, Late}) {
+        auto fs = std::make_unique<PausedReadFs>();
+        auto* io = fs.get();
+        auto opts = Setup(dir, router, std::move(fs));
+        OpenReadClient(*real, opts);
+        char out[3]{};
+        Check(!real->register_buffer(out, sizeof(out)), "register output");
+        if (mode == Range || mode == Prefetch || mode == Group) {
+            auto start = real->batch_get_session_start_with_policy(one, disk);
+            Check(!start.codes.at(0), "session setup before close");
+        }
+        peer->block_next = mode == Lookup;
+        io->pause = mode != Lookup;
+        io->missing = mode == Late;
+        auto read = [&]() -> int64_t {
+            switch (mode) {
+                case Lookup:
+                case Single:
+                case Late:
+                    return real->get_into("K3", out, 3);
+                case Batch:
+                    return real->batch_get_into(one, {out}, {3}).at(0);
+                case Multi:
+                    return real
+                        ->batch_get_into_multi_buffers_with_routing(
+                            one, {{out}}, {{3}}, false, {{"K1", 0, 1}})
+                        .at(0);
+                case Range:
+                    return real
+                        ->batch_get_into_multi_buffer_ranges(one, {{out}},
+                                                             {{3}}, {{0}})
+                        .at(0);
+                case Prefetch:
+                    return real->batch_get_session_prefetch(one).at(0);
+                case Group:
+                    return real->batch_get_session_prefetch_batch({one})
+                        .at(0)
+                        .at(0);
+            }
+            throw std::logic_error("unexpected read mode");
+        };
+        auto active = std::async(std::launch::async, read);
+        Await(mode == Lookup ? peer->blocked : io->blocked);
+        auto close = [&] { return real->tearDownAll(); };
+        auto closing = std::async(std::launch::async, close);
+        const auto limit = std::chrono::steady_clock::now() + 2s;
+        while (!real->closed_ && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::yield();
+        }
+        const int before = peer->gets;
+        const auto reads = io->reads.load();
+        Check(real->closed_ && read() == invalid && peer->gets == before &&
+                  io->reads == reads,
+              "late read entered during shutdown");
+        Check(closing.wait_for(20ms) == std::future_status::timeout,
+              "closed resources before draining read");
+        (mode == Lookup ? peer->release : io->release).set_value();
+        const auto result = active.get();
+        Check(!closing.get() && !real->tearDownAll(), "repeat close");
+        if (mode == Late) {
+            const auto missing = toInt(ErrorCode::FILE_NOT_FOUND);
+            Check(result == missing && !peer->feedback,
+                  "late missing bucket reached the server");
+        } else if (mode == Prefetch || mode == Group) {
+            Check(!result, "admitted prefetch was cancelled");
+        } else {
+            Check(result == 3 && std::string_view(out, 3) == "!!!",
+                  "admitted read lost its destination");
+        }
+        Check(real->get_sessions_.empty() &&
+                  real->get_session_prefetch_cache_.empty() &&
+                  read() == invalid && router->SelectTarget(),
+              "close leaked state or stopped shared router");
+    }
 }
 
 void CheckRoutedSessions() {
@@ -2341,6 +2639,15 @@ int main(int argc, char** argv) {
         CheckInterruptedStaging();
         CheckIndependentWriteFailure();
         CheckPublicationDeadline();
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "windows") {
+        CheckWindowReads();
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "shutdown") {
+        CheckAsyncFeedback();
+        CheckReadShutdown();
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "routed") {

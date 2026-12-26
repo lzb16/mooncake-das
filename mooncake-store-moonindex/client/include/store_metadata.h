@@ -71,6 +71,8 @@ class StoreMetadataClient {
     virtual Results<Replicas> BatchPutStartWithRouting(
         const Keys& keys, const std::vector<std::vector<uint64_t>>& lengths,
         const ReplicateConfig& config, const BatchRouteContext& route);
+    // Only the asynchronous MoonIndex adapter queues missing reports.
+    virtual void StopMissingReports() {}
     virtual void ReportMissing(const std::vector<DfsReadRequest>& requests,
                                const Results<void>& results);
     virtual Result<void> VerifyRead(const DfsReadRequest& request,

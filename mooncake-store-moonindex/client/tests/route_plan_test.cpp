@@ -9,6 +9,8 @@
 #include <xxhash.h>
 
 #include "route_rank.h"
+#include "storage/distributed/distributed_storage_backend.h"
+#include "thread_pool.h"
 
 #include "moonindex/client.h"
 #include "moonindex/route_plan.h"
@@ -37,6 +39,8 @@ class Peer final : public Channel {
     std::set<std::string> published;
     std::optional<RpcFailure> fail_start;
     std::optional<RpcFailure> fail_get;
+    std::optional<RpcFailure> fail_report;
+    std::function<void()> on_report;
     std::atomic<int> exists{0};
     Keys received;
     std::vector<uint64_t> sizes;
@@ -121,6 +125,8 @@ class Peer final : public Channel {
                                                    const UUID& id) override {
         EXPECT_EQ(id, StoreEpoch(*ParseServerEpoch(file)));
         ++feedback;
+        if (on_report) on_report();
+        if (fail_report) return tl::unexpected(*fail_report);
         return Batch<Verify>(reports.size(), Verify::STILL_EXISTS_ON_DFS);
     }
 };
@@ -1064,6 +1070,162 @@ TEST_F(Routing, BlockedGroupsBypassFullWorkerQueue) {
     EXPECT_EQ(reply[1].error(), E::RPC_FAIL);
     EXPECT_EQ(left->exists, 1);
     EXPECT_EQ(right->exists, 1);
+}
+
+class Feedback : public Routing {
+   protected:
+    std::shared_ptr<MoonIndexClient> api = std::make_shared<MoonIndexClient>(
+        router, UUID{5, 6}, 12288, 4096, 3000);
+
+    void Report(ThreadPool& workers, bool both = false) {
+        std::vector<DfsReadRequest> requests(both ? 2 : 1);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            requests[i].descriptor.file_path = i ? kOther : kFirst;
+            requests[i].descriptor.shard_idx = 7;
+        }
+        MoonIndexClient::Results<void> missing(
+            requests.size(), tl::unexpected(E::FILE_NOT_FOUND));
+        api->ReportMissing(requests, missing, workers);
+    }
+
+    // The test pool has one worker. This marker runs after the complete
+    // previous task, including its admission reset.
+    void Flush(ThreadPool& workers) {
+        auto done = std::make_shared<std::promise<void>>();
+        auto future = done->get_future();
+        workers.enqueue([done] { done->set_value(); });
+        ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    }
+};
+
+TEST_F(Feedback, SingleTaskWhileQueuedAndInFlightThenAcceptsNext) {
+    std::promise<void> entered, resume;
+    auto gate = resume.get_future().share();
+    left->on_report = [&] {
+        entered.set_value();
+        gate.wait_for(5s);
+    };
+    ThreadPool workers(1);
+    Report(workers);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    std::vector<std::future<void>> callers;
+    for (int i = 0; i < 8; ++i) {
+        callers.push_back(
+            std::async(std::launch::async, [&] { Report(workers, true); }));
+    }
+    for (auto& pending : callers) {
+        EXPECT_EQ(pending.wait_for(1s), std::future_status::ready);
+    }
+    resume.set_value();
+    for (auto& pending : callers) pending.get();
+    Flush(workers);
+    EXPECT_EQ(left->feedback, 1);
+    EXPECT_EQ(right->feedback, 0);
+    left->on_report = {};
+    Report(workers, true);
+    workers.stop();
+    EXPECT_EQ(left->feedback, 2);
+    EXPECT_EQ(right->feedback, 1);
+}
+
+TEST_F(Feedback, ReopensAfterQueueExceptionRpcFailureAndTimeout) {
+    ThreadPool stopped(1);
+    stopped.stop();
+    Report(stopped);
+    ThreadPool workers(1);
+    left->on_report = [] { throw std::runtime_error("local failure"); };
+    Report(workers, true);
+    Flush(workers);
+    EXPECT_EQ(left->feedback, 1);
+    EXPECT_EQ(right->feedback, 1);
+    left->on_report = {};
+    left->fail_report = RpcFailure::Timeout;
+    Report(workers);
+    Flush(workers);
+    EXPECT_EQ(left->feedback, 2);
+    EXPECT_TRUE(api->BatchExistKey({"K4"})[0]);
+    left->fail_report.reset();
+    Report(workers);
+    workers.stop();
+    EXPECT_EQ(left->feedback, 3);
+}
+
+TEST_F(Feedback, CloseSkipsQueuedReportsWithoutStoppingOtherClients) {
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    ThreadPool workers(1);
+    workers.enqueue([gate] { gate.wait_for(4s); });
+    Report(workers);
+    Report(workers, true);
+    api->StopMissingReports();
+    release.set_value();
+    Flush(workers);
+    Report(workers, true);
+    workers.stop();
+    EXPECT_EQ(left->feedback + right->feedback, 0);
+    EXPECT_TRUE(client.BatchExistKey({"K4"})[0]);
+    const auto owner = StoreEpoch(a.epoch);
+    EXPECT_TRUE(client.BatchInvalidateDfsBucketsV2({{7}}, owner)[0]);
+    EXPECT_EQ(left->feedback, 1);
+    EXPECT_TRUE(
+        api->BatchPutEndV2({{"K4", {}, 1}}, ReplicaType::DFS, owner)[0]);
+    auto revoked = api->BatchPutRevokeV2({{"K1", 1}}, ReplicaType::DFS, owner);
+    EXPECT_TRUE(revoked[0]);
+    EXPECT_EQ(left->ends, 1);
+    EXPECT_EQ(left->revokes, 1);
+}
+
+TEST_F(Feedback, CloseDuringFirstOwnerSkipsRemainingOwners) {
+    std::promise<void> entered, release;
+    auto gate = release.get_future().share();
+    left->on_report = right->on_report = [&] {
+        entered.set_value();
+        gate.wait_for(4s);
+    };
+    ThreadPool workers(1);
+    Report(workers, true);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    api->StopMissingReports();
+    release.set_value();
+    Flush(workers);
+    Report(workers, true);
+    workers.stop();
+    EXPECT_EQ(left->feedback + right->feedback, 1);
+}
+
+TEST_F(Feedback, RechecksOwnerAndNetworkAfterQueueWait) {
+    ThreadPool workers(1);
+    auto stale = [&](const std::function<void()>& change) {
+        std::promise<void> release;
+        auto gate = release.get_future().share();
+        workers.enqueue([gate] { gate.wait_for(4s); });
+        Report(workers, true);
+        change();
+        release.set_value();
+        Flush(workers);
+        EXPECT_EQ(left->feedback, 0);
+        router->Update({a, b});
+    };
+    stale([&] { router->Update({b}); });
+    stale([&] {
+        auto draining = a;
+        draining.state = Member::DRAINING;
+        router->Update({draining, b});
+    });
+    stale([&] {
+        auto replacement = a;
+        replacement.epoch.back() = 9;
+        router->Update({replacement, b});
+    });
+    stale([&] {
+        left->on_exist = [](const Keys&) -> BatchReply<bool> {
+            return tl::unexpected(RpcFailure::Timeout);
+        };
+        EXPECT_EQ(client.BatchExistKey({"K4"})[0].error(),
+                  E::DFS_NETWORK_TIMEOUT);
+    });
+    workers.stop();
+    EXPECT_EQ(right->feedback, 4);
 }
 
 TEST_F(Routing, ShutdownDrainsBothOwnersAndRejectsLateDispatch) {

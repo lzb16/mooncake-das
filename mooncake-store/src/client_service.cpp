@@ -818,7 +818,10 @@ Client::Client(const std::string& local_hostname,
     }
 }
 
+void Client::StopMissingReports() { metadata_client_->StopMissingReports(); }
+
 Client::~Client() {
+    StopMissingReports();
     StopDfsWritesAndBufferLogging();
 
     // The I/O observer holds the metric by value, not `this`, so a late

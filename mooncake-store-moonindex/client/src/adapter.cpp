@@ -224,6 +224,8 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
                                 put);
     }
 
+    void StopMissingReports() override { index_->StopMissingReports(); }
+
     void ReportMissing(const std::vector<DfsReadRequest>& requests,
                        const Results<void>& results) override {
         index_->ReportMissing(requests, results, Workers());
@@ -455,10 +457,18 @@ void MoonIndexClient::Revoke(Keys keys,
     }
 }
 
+void MoonIndexClient::FinishReports() {
+    // Completion must never reopen admission after StopMissingReports.
+    auto expected = ReportState::Pending;
+    reports_.compare_exchange_strong(expected, ReportState::Idle);
+}
+
 void MoonIndexClient::ReportMissing(
     const std::vector<DfsReadRequest>& requests, const Results<void>& results,
     ThreadPool& pool) {
-    if (results.size() != requests.size() || reporting_.load()) return;
+    if (results.size() != requests.size() || reports_ != ReportState::Idle) {
+        return;
+    }
     std::map<UUID, moonindex::Reports> reports;
     for (size_t i = 0; i < results.size(); ++i) {
         // A stale root binding is not evidence that a bucket disappeared.
@@ -474,10 +484,21 @@ void MoonIndexClient::ReportMissing(
         }
     }
     // Best effort, at most one pending report per client.
-    if (reports.empty() || reporting_.exchange(true)) return;
+    auto idle = ReportState::Idle;
+    if (reports.empty() ||
+        !reports_.compare_exchange_strong(idle, ReportState::Pending)) {
+        return;
+    }
     try {
         pool.enqueue([self = shared_from_this(), groups = std::move(reports)] {
+            struct OnExit {
+                MoonIndexClient& client;
+                ~OnExit() { client.FinishReports(); }
+            } done{*self};
             for (const auto& [owner, buckets] : groups) {
+                // Admit each owner separately. A call already admitted
+                // finishes normally, even if close starts during its RPC.
+                if (self->reports_ == ReportState::Stopped) break;
                 try {
                     // V2 deduplicates bucket IDs and verifies the owner.
                     auto replies =
@@ -491,12 +512,13 @@ void MoonIndexClient::ReportMissing(
                     }
                 } catch (const std::exception& e) {
                     LOG(WARNING) << "MoonIndex report failed: " << e.what();
+                } catch (...) {
+                    LOG(WARNING) << "MoonIndex report failed";
                 }
             }
-            self->reporting_.store(false);
         });
     } catch (const std::exception& e) {
-        reporting_.store(false);
+        FinishReports();
         LOG(WARNING) << "MoonIndex report queue unavailable: " << e.what();
     }
 }
