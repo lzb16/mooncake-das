@@ -149,16 +149,31 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             std::shared_lock<std::shared_mutex> lock(HipRuntimeStateMutex());
             if (hipGetDevice(&device_id) != hipSuccess) {
                 hipGetLastError();
-                return PinnedHostBuffer();
+                PinnedHostBuffer failed;
+                failed.policy_rejected = true;
+                return failed;
             }
         }
-        if (device_id < 0) return PinnedHostBuffer();
+        if (device_id < 0) {
+            PinnedHostBuffer failed;
+            failed.policy_rejected = true;
+            return failed;
+        }
 
         void *host = nullptr;
         void *device_addr = nullptr;
-        if (!ahe.AllocMapped(device_id, size, &host, &device_addr) ||
-            host == nullptr || device_addr == nullptr) {
-            return PinnedHostBuffer();
+        const int status =
+            ahe.AllocMappedWithStatus(device_id, size, &host, &device_addr);
+        if (status != MOONCAKE_EXT_STATUS_OK || host == nullptr ||
+            device_addr == nullptr) {
+            // Once a mapped-capable accelerator provider is loaded, fail closed
+            // instead of silently falling back to unmapped host pinned memory.
+            if (status == MOONCAKE_EXT_STATUS_OK && host != nullptr) {
+                ahe.FreeMapped(host);
+            }
+            PinnedHostBuffer failed;
+            failed.policy_rejected = true;
+            return failed;
         }
         return PinnedHostBuffer(host, size, FreeAheMappedHost, device_addr);
     }

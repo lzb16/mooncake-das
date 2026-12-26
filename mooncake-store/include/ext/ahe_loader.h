@@ -41,6 +41,8 @@ class AheProvider {
     void Destroy(void* handle);
     bool AllocMapped(int device_ordinal, uint64_t size, void** host_ptr,
                      void** device_ptr);
+    int AllocMappedWithStatus(int device_ordinal, uint64_t size,
+                              void** host_ptr, void** device_ptr);
     void FreeMapped(void* host_ptr);
 
    private:

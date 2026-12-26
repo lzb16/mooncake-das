@@ -431,5 +431,19 @@ TEST(HipMappedPinnedHostTest, StaysOutOfTtmWhenPagedMemoryIsGtt) {
     EXPECT_LT(std::labs(ttm - ttm3), kSlackMb);
 }
 
+TEST(HipMappedPinnedHostTest, ProviderRejectionMarksPolicyRejected) {
+    GET_HIP_OR_SKIP(hip);
+    (void)hip;
+    const size_t granularity = host_memfd::Granularity();
+    auto empty = PinnedBufferPool::AllocatePinned(0, /*mapped=*/true);
+    EXPECT_EQ(empty.data, nullptr);
+    EXPECT_TRUE(empty.policy_rejected);
+
+    auto overflow = PinnedBufferPool::AllocatePinned(SIZE_MAX - granularity,
+                                                     /*mapped=*/true);
+    EXPECT_EQ(overflow.data, nullptr);
+    EXPECT_TRUE(overflow.policy_rejected);
+}
+
 }  // namespace
 }  // namespace mooncake

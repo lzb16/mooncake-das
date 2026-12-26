@@ -190,12 +190,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         if (mapped_required &&
             (!buffer.pinned_host.addr || !buffer.mapped ||
              !buffer.device_data)) {
-            LOG(WARNING)
-                << "Mapped unified DFS buffer allocation failed; falling "
-                   "back to pinned host memory, size="
-                << arena_size;
-            buffer = PinnedBufferPool::AllocatePinned(arena_size, false);
-            mapped_required = false;
+            LOG(ERROR)
+                << "Mapped unified DFS buffer allocation failed while a "
+                   "mapped-capable accelerator provider is active; refusing "
+                   "unmapped fallback, size="
+                << arena_size
+                << ", policy_rejected=" << buffer.policy_rejected;
+            throw std::runtime_error(
+                "Mapped unified DFS buffer allocation rejected");
         }
         if (buffer.pinned_host.addr &&
             (!mapped_required ||
