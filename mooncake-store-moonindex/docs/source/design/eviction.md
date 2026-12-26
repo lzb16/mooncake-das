@@ -295,7 +295,7 @@ struct ApplyEvictionPolicyResponse {
 双口径内存 `effective_mem` 独立自保，无须等待全局策略。
 
 1. **高水位异步本地 LRU（默认 85% / 170 GB）**：后台自保线程按本机 `local_buckets` 中 `SEALED ≥ 33 s` 桶的 `last_hit_sec` 升序分批挑出冷桶，直接送入本机回收 Executor 置 `RETIRING`，直至 `effective_mem` 回落到低水位（建议默认 75% / 150 GB，可配置）。
-2. **硬上限拒写保护（默认 95% / 190 GB）**：若瞬时写入洪峰快于后台清表速度，入口立即拒绝新的 `BatchPutStart`（返回 `NO_AVAILABLE_HANDLE`，既防 OOM 又避免误触发 Client `Exclude`），同时继续放行在途 `BatchPutEnd`、读查询与后台清表，回落后自动恢复。
+2. **硬上限拒写保护（默认 95% / 190 GB）**：若瞬时写入洪峰快于后台清表速度，入口立即拒绝新的 `BatchPutStart`（返回 `NO_AVAILABLE_HANDLE`，仅拒绝新写，不影响 Client 选址），同时继续放行在途 `BatchPutEnd`、读查询与后台清表，回落后自动恢复。
 
 ## 5. 属主一步逻辑失效与双路并行回收
 

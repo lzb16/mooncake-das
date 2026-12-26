@@ -23,7 +23,7 @@
 | 层次 | 复用现有 `mooncake-store` 能力 | MoonIndex 单副本实现重点 |
 | --- | --- | --- |
 | **对外 API 与 L3 分流** | 完整保持 `Get`、`BatchGet`、`BatchQuery`、`BatchQueryReadOnly`、`IsExist`、`BatchIsExist`、`BatchIsExistByReplicaType` 签名与语义 | 适配层（[adapter.cpp](../../../client/src/adapter.cpp)）在 `DEFAULT` 策略下先查 L3，仅 `OBJECT_NOT_FOUND`/`false` 透传 L4；将命中项映射为 `QueryResult`（保留 `file_path` UUID 与 `shard_idx` 桶号） |
-| **路由与 RPC** | 进程内 `ServerRouter` / `ConnectionManager`（Watch + 30 秒兜底 + 本地熔断） | `BatchGetReplicaList` / `BatchExistKey` 按 `W = 8` 前缀窗口无权 HRW 第一名扁平合批（**固定单次直发，绝不重试**）；`BatchInvalidateDfsBuckets` 按 `server_epoch` 分组异步定向发回原属主 Server |
+| **路由与 RPC** | 进程内 `ServerRouter` / `ConnectionManager`（每 30 秒全量查询 + 按目标限流） | `BatchGetReplicaList` / `BatchExistKey` 按 `W = 8` 前缀窗口无权 HRW 第一名扁平合批（**固定单次直发，绝不重试**）；`BatchInvalidateDfsBuckets` 按 `server_epoch` 分组异步定向发回原属主 Server |
 | **DFS 数据面** | 复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、同桶相邻区间合并、在途准入与超时防 UAF）、可选 CRC-32C 校验与 `RealClient` Buffer/Prefetch | 按 `(file_path, shard_idx)` 缓存只读 fd（LRU + 空闲 TTL 自动关闭），路径构造为 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data`；沿用 Store 的准入等待和动态读超时 |
 | **Server 读侧** | 参考 `CheckDfsMount` 的挂载健康检查逻辑 | Read Pool 批内去重查本机 `ObjectIndex`、单向锁序值拷贝与原子计热、属主侧缺失桶 `stat` 复核置 `RETIRING` |
 
@@ -57,7 +57,7 @@
 
 | RPC 方法 | 调用时机 | 路由策略 | 目标 UUID 校验与故障处理 |
 | --- | --- | --- | --- |
-| `BatchGetReplicaList` | `Get` / `BatchGet` / `BatchQuery` / 预取 | 按固定窗口（`W = 8`）无权 HRW 第一名扁平合批（缺首 key 段逐项选址） | 不强校 `target_epoch`（同址重启直返干净 `MISS`）；**绝不重试**，遇网络错、超时或 `UNAVAILABLE_IN_CURRENT_STATUS` 触发 Client 本地 `Exclude` |
+| `BatchGetReplicaList` | `Get` / `BatchGet` / `BatchQuery` / 预取 | 按固定窗口（`W = 8`）无权 HRW 第一名扁平合批（缺首 key 段逐项选址） | 不强校 `target_epoch`（同址重启直返干净 `MISS`）；**绝不重试**，断连和传输超时触发按目标限流，业务拒绝不改变选址或限流状态 |
 | `BatchExistKey` | `IsExist` / `BatchIsExist` / `BatchIsExistByReplicaType` | 同上，窗口 HRW 第一名扁平合批 | 同上，**绝不重试** |
 | `BatchInvalidateDfsBuckets` | 直读桶文件遇 `ENOENT` 或 `ESTALE` 时异步触发 | 按 `server_epoch` 分组定向发回原返回位置的属主 Server（属主已离线则丢弃） | 接收端**强制核对** `server_epoch == local_uuid`；Client Best-Effort，不重试、不阻塞前台 |
 
@@ -132,7 +132,7 @@ sequenceDiagram
     C->>S: 并发直发各目标子批 BatchGetReplicaList 或 BatchExistKey
     S->>S: Read Pool 批内去重 · 单向锁序 (key 条带锁 -> 桶共享准入) 查 ObjectIndex
     alt RPC 失败或超时
-        S-->>C: 返回错误 (Client 触发本地 Exclude · 对应项返错不伪装 MISS · 不重试)
+        S-->>C: 返回错误 (对应项返错不伪装 MISS · 不重试)
     else BatchExistKey 成功
         S-->>C: 按子批原序返回 1 或 0 (不计热)
     else BatchGetReplicaList 成功
@@ -193,13 +193,13 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- |
 | **Client 路由与前台** | 1 | 非法入参（空批、空 key、超 `max_read_batch_keys`） | Client / Server 校验 | 立即返回 `INVALID_PARAMS`，不重试 | 防止异常大请求耗尽资源 |
 | | 2 | 无可用 `READY` Server（候选为空） | `ServerRouter` 候选为空 | 立即返回 `DFS_SERVICE_UNAVAILABLE`（不阻塞等 etcd） | 保护前台延迟 |
-| | 3 | 跨多目标并发读时某一个子批失败/超时/断连 | 子批 RPC 结果 | 触发本地 `Exclude` 摘除坏节点；仅该子批下标返错（**不转 `MISS`**），其余成功子批照常读盘 | 守住 R4，杜绝重试风暴 |
-| | 4 | Client 快照略陈旧，命中 `DRAINING` Server | Server 返 `UNAVAILABLE_IN_CURRENT_STATUS` | 立即本地 `Exclude` 摘除供后续规避；当次请求直接失败不重试 | 无需等兜底轮询，后续即刻绕开 |
+| | 3 | 跨多目标并发读时某一个子批失败/超时/断连 | 子批 RPC 结果 | 网络错误后对原目标按需限流，仅该子批下标返错（**不转 `MISS`**），其余成功子批照常读盘 | 守住 R4，杜绝重试风暴 |
+| | 4 | Client 快照略陈旧，命中 `DRAINING` Server | Server 返 `UNAVAILABLE_IN_CURRENT_STATUS` | 当次直返，不重试，不触发网络限流 | 读到状态变化后再调整选址 |
 | | 5 | 服务端响应长度、边界或 UUID 格式非法 | Client 协议校验 | 判定 `RPC_FAIL`，直接失败不重试 | 防止下标错位或越界读 |
 | | 6 | 缺某段窗口首 key | 引擎未传该段首 key | 仅该段退化逐 key 选址，若因此未命中返回 `MISS` 由引擎重算，不探测其他节点 | 单跳零放大 |
 | | 7 | Client 正在关闭（`shutting_down_`） | 状态标志 | 拒绝新读、丢弃未发缺失上报、排空在途 DFS 读 | 无析构期悬空引用 |
 | **Server Read Pool** | 8 | Read Pool 队列满或排队耗尽 `rpc_timeout_ms` | 队列深度 / 剩余预算 | 立即返 `UNAVAILABLE_IN_CURRENT_STATUS` 或超时，Client 不重试 | 防止长尾积压 |
-| | 9 | 注册失租或达 12 秒安全截止点 | 入口与出队检查租约 | 拒绝新读并停服退出；Client 触发熔断，上层回退重算 | 严守租约纪律 |
+| | 9 | 注册失租或达 12 秒安全截止点 | 入口与出队检查租约 | 拒绝新读并停服退出；Client 返回错误，上层回退重算 | 严守租约纪律 |
 | | 10 | 批内重复 key（`[k1, k2, k1]`） | Read Pool 预去重 | 只查一次 `ObjectIndex`，仅 Get 命中计一次热，按原下标展开返回 | 守住 R4、R6 |
 | | 11 | 同址重启后新进程收到旧视图发来的读请求 | 本机空索引 | 直接返回干净 `MISS`（不误报错），由上层重算回填新桶 | 零放大平滑恢复 |
 | | 12 | 查到 `PENDING` 或桶已 `RETIRING` | 槽位状态 / 桶共享准入 | 严格返回 `OBJECT_NOT_FOUND`（`Exist` 返 `0`），不计热 | 守住 R1、R6 |
@@ -242,7 +242,7 @@ flowchart LR
 
 1. **发布可见性与单跳零放大（R1）**：验证缺失、`PENDING` 与已置 `RETIRING` 桶均立即返回 `OBJECT_NOT_FOUND`（`Exist` 返 `0`），确认全程仅 1 次元数据 RPC、无二次跳查。
 2. **并发退役与读保护（R3、R5）**：高并发读某封存桶的同时触发 `RETIRING`，验证旧位置仍能启动读取，属主最早于排空后第 30 秒才 `unlink`。分别核对已打开句柄、删后冷打开、缺桶反馈与缓冲区释放，确保无串读、死锁或悬空引用。
-3. **跨目标部分故障与本地熔断（R4）**：跨 Server A、B 并发读时对 B 注入断连、`DRAINING` 或队列满，验证仅 B 对应下标返错（不伪装 `MISS`）、绝不换节点重试且本地立即 `Exclude(B)`，同时 A 对应项正常读回。
+3. **跨目标部分故障与按需恢复（R4）**：跨 Server A、B 并发读时对 B 注入断连、`DRAINING` 或队列满，验证仅 B 对应下标返错（不伪装 `MISS`）、选址保持不变，同时 A 对应项正常读回。仅断连或网络超时触发限流，B 每秒最多放行一个新子批。
 4. **仅 Get 计热（R6）。** 在冻结快照后对入选的冷桶持续调用 `BatchExistKey`，
    验证 `last_hit_sec` 不变。对另一入选桶跨秒执行 `BatchGetReplicaList` 命中，
    再下发引用该快照的阈值策略，验证属主只跳过热度已推进的桶，不补选其他桶。

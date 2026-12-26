@@ -131,7 +131,6 @@ class BucketServer : public mi::Channel {
     std::vector<std::string> looked_up;
     std::optional<uint32_t> crc;
 
-    bool Probe() override { return true; }
     mi::BatchReply<mi::Replicas> BatchPutStart(
         mi::Deadline, const mi::ChannelContext& id, const mi::Keys& keys,
         const std::vector<uint64_t>& totals, const ReplicateConfig&,

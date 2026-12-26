@@ -119,19 +119,6 @@ class RpcChannel final : public Channel {
         }
     }
 
-    bool Probe() override {
-        RpcDrainGuard::ScopedCall call(drain_);
-        if (!call.ok()) return false;
-        auto config = pool_->get_pool_config().client_config;
-        const auto limit = detail::BatchBudget(
-            std::chrono::steady_clock::now() + std::chrono::seconds(1),
-            config.connect_timeout_duration);
-        // Probe a fresh connection. An idle pooled socket may be stale.
-        coro_rpc::coro_rpc_client probe(
-            GetStoreRpcClientIoContextPool().get_executor(), config);
-        return !async_simple::coro::syncAwait(probe.connect(address_, limit));
-    }
-
     BatchReply<Replicas> BatchPutStart(Deadline deadline,
                                        const ChannelContext& client,
                                        const Keys& keys,

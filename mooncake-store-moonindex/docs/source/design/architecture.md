@@ -35,7 +35,7 @@ Client 在适配层将 MoonIndex 报文映射到既有对外接口，
 ```mermaid
 flowchart TB
     E["推理引擎 / CakeBox"] --> L3["Mooncake L3 内存池"]
-    E --> C["Mooncake Client (窗口 HRW · 扁平合批 · 本地熔断)"]
+    E --> C["Mooncake Client (窗口 HRW · 扁平合批 · 按目标限流)"]
     C -->|"扁平写入 / 单跳查询 / 缺失反馈"| S1["Server 1 (独占 UUID1 桶索引 · Lane · 本机回收)"]
     C -->|"其他窗口直达"| S2["Server 2 (独占 UUID2 桶索引 · Lane · 本机回收)"]
     C -->|"其他窗口直达"| S3["Server 3 (兼任 GC Leader · 亦服务本机窗口)"]
@@ -47,7 +47,7 @@ flowchart TB
     S1 -->|"属主排空等满 30s unlink"| DFS
     S2 -->|"属主排空等满 30s unlink"| DFS
     S3 -->|"30s 离线 epoch 目录清理 · 30min 在线全量对账"| DFS
-    ETCD[("etcd (仅成员租约与 GC 选主)")] -.->|"Watch + 30s 兜底 (仅 servers/)"| C
+    ETCD[("etcd (仅成员租约与 GC 选主)")] -.->|"每 30 秒全量读取 servers/"| C
     ETCD -.->|"epochs/ + servers/ 注册租约"| S1
     ETCD -.->|"epochs/ + servers/ 注册租约"| S2
     ETCD -.->|"注册租约 + gc_leader 选主"| S3
@@ -55,13 +55,13 @@ flowchart TB
 
 图中 Server 3 兼任 GC Leader，同时继续处理前台读写与本机桶回收；任意 `READY` Server 均可当选。
 etcd 彻底退出数据面与淘汰状态机，常态零业务事务写入。
-Client 仅订阅 `servers/`，完全不感知或发现 `gc_leader`。
+Client 仅读取 `servers/`，完全不感知或发现 `gc_leader`。
 
 ### 2.1 组件与职责
 
 | 组件 | 职责 |
 | --- | --- |
-| Mooncake Client | Watch + 30 秒兜底刷新 `READY` 成员，按前缀窗口算无权 HRW 第一名并扁平合批，管理统一 Buffer 与 fd 缓存，直读写 DFS |
+| Mooncake Client | 启动时及每 30 秒全量刷新 `READY` 成员，按前缀窗口算无权 HRW 第一名并扁平合批，管理统一 Buffer 与 fd 缓存，直读写 DFS |
 | MembershipManager | 两步原子注册 `epochs/{uuid}` 与 `servers/{ip:port}=READY`，维持 15 秒租约与 12 秒本地自停监控，处理 `DRAINING` 优雅撤租约 |
 | Read Pool | 批查本机 `ObjectIndex`，原子刷新本机桶 `last_hit_sec`，单跳返回位置或 `MISS` |
 | Write Pool | 按 Allocation Lane 分配 4 GiB 桶连续对齐区间并写本机 `PENDING`；独立保底池处理本代 `BatchPutEnd`（`END`/`REVOKE`） |
@@ -97,15 +97,17 @@ flowchart LR
     INFRA["1. 基础服务就绪 (etcd 连通 · ParaStor 挂载校验)"] --> EPOCH["2. 生成 UUID v4 · 申请 15s Lease · 原子写 epochs/UUID"]
     EPOCH --> POOL["3. 创建 root/epoch_UUID/ · 各 Lane 激活 1 桶 + 4 预建桶"]
     POOL --> READY["4. 原子写 servers/IP:Port = READY (无 STARTING 态)"]
-    READY --> CLIENT["5. Client 通过 Watch + 30s 兜底发现并开始路由"]
+    READY --> CLIENT["5. Client 在下一次全量查询时发现并开始路由"]
 ```
 
 - **两步注册、无 `STARTING` 态。** Server 启动先申请 etcd Lease 并原子写入 `epochs/{uuid}`，使 GC Leader 的 30 秒顶层目录巡检立即识别该目录为在线代际，杜绝启动建桶较慢时被误判为离线孤儿。本地建好 `root/epoch_{uuid}/`、激活各 Lane 首桶并备齐共享预建桶池后，再原子写入 `servers/{ip:port} = {"server_epoch": uuid, "state": "READY"}` 对外放流。Client 只看 `servers/`，视图中不存在 `STARTING` 态。
-- **优雅下线与租约自停。** 计划下线时先发布 `DRAINING` 关闭新入口、释放 GC 领导权并排空短时在途请求，随后主动注销双键并撤销 Lease，使 Client Watch 秒级切流。运行期本机单调时钟距上次成功确认续租满 12 秒（提前 3 秒安全余量）即停服退出，重启强制生成新 UUID 与新目录，永不接管旧桶尾指针。
+- **优雅下线与租约自停。** 计划下线时先发布 `DRAINING` 关闭新入口、释放 GC 领导权并排空短时在途请求，随后主动注销双键并撤销 Lease。Client 在下一次成功轮询后切流。运行期本机单调时钟距上次成功确认续租满 12 秒（提前 3 秒安全余量）即停服退出，重启强制生成新 UUID 与新目录，永不接管旧桶尾指针。
 
 ### 2.4 服务发现与前缀窗口路由
 
-Client 订阅 etcd `servers/` 前缀 Watch，并保留 30 秒全量轮询兜底；连接断开或收到拒绝时立即做本地快速熔断摘除，将故障感知压缩至秒级。
+Client 启动时读取 etcd `servers/`，之后每 30 秒全量刷新。只有查询结果能改变选址。
+断连或网络超时后，对该进程每秒最多放行一个新的 Start、Get 或 Exist 子批，收到正常回包后恢复。
+End 和 Revoke 仍向原进程尝试一次，故障期间可跳过缺桶反馈。
 
 推理引擎从前缀链 root 起按固定窗口（默认 `W = 8`）提供窗口首 key；缺失首 key 的段仅对该段退化为逐 key 选址，其余段继续按窗口选址。Client 在单次调用内固定同一份 `READY` 快照，用 `XXH3_64` 无权 Rendezvous 哈希（HRW，首版不引入权重）对 `server_id`（规范化 `IP:Port`）打分，仅取第一名作为唯一目标，并将落到同一 Server 的多个窗口拍平为扁平 key 列表一次发出。业务 RPC 失败或超时均直接返回错误，不换节点重试。详见 [服务发现与请求路由](routing.md)。
 

@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #include "master_client.h"
 #include "moonindex/client.h"
@@ -481,7 +482,7 @@ TEST_F(RpcChannelTest, BadReplyFailsWholeTargetWithoutEviction) {
     EXPECT_EQ(Exists().at(1).error(), E::RPC_FAIL);
 }
 
-TEST_F(RpcChannelTest, OnlyWholeTargetUnavailableTriggersExclusion) {
+TEST_F(RpcChannelTest, BusinessErrorsDoNotSuppressTraffic) {
     server.mode = MockServer::Partial;
     auto items = Reserve();
     EXPECT_TRUE(items.at(0));
@@ -504,10 +505,9 @@ TEST_F(RpcChannelTest, OnlyWholeTargetUnavailableTriggersExclusion) {
     EXPECT_EQ(server.Calls().revokes, 1);
     server.mode = MockServer::Busy;
     EXPECT_EQ(Exists().at(0).error(), E::UNAVAILABLE_IN_CURRENT_STATUS);
-    EXPECT_EQ(Exists().at(0).error(), E::DFS_SERVICE_UNAVAILABLE);
-    EXPECT_EQ(server.exists.load(), 2);
+    EXPECT_EQ(Exists().at(0).error(), E::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(server.exists.load(), 3);
     server.mode = MockServer::Normal;
-    router->Update({server.Ready()});
     EXPECT_TRUE(Exists().at(0).value());
 }
 
@@ -525,11 +525,14 @@ TEST_F(RpcChannelTest, DeadlineIsPerCallerAndNoRetry) {
         ASSERT_FALSE(hit);
         EXPECT_EQ(hit.error(), E::DFS_NETWORK_TIMEOUT);
     }
-    EXPECT_EQ(Exists().at(0).error(), E::DFS_SERVICE_UNAVAILABLE);
-    EXPECT_EQ(server.exists.load(), 2);
+    EXPECT_EQ(Exists().at(0).error(), E::DFS_NETWORK_TIMEOUT);
     server.mode = MockServer::Normal;
     router->Update({server.Ready()});
+    EXPECT_EQ(Exists().at(0).error(), E::DFS_NETWORK_TIMEOUT);
+    EXPECT_EQ(server.exists.load(), 2);
+    std::this_thread::sleep_for(1s);
     EXPECT_TRUE(Exists().at(0).value());
+    EXPECT_EQ(server.exists.load(), 3);
 }
 
 TEST_F(RpcChannelTest, SwitchSingleReadyMember) {
@@ -557,7 +560,7 @@ TEST_F(RpcChannelTest, DisconnectionIsNotAMiss) {
         EXPECT_EQ(hit.error(), E::RPC_FAIL);
     }
     router->Update({member});
-    EXPECT_EQ(Exists().at(0).error(), E::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_EQ(Exists().at(0).error(), E::RPC_FAIL);
     EXPECT_EQ(server.exists.load(), 1);
 }
 
@@ -904,6 +907,10 @@ TEST_F(RpcChannelTest, DelayedFeedbackIsNeverRetriedOrRedirected) {
     EXPECT_EQ(server.Calls().feedback, 1);
     EXPECT_EQ(server.Calls().checked, 1);
     EXPECT_EQ(second.Calls().feedback, 0);
+    server.mode = MockServer::Normal;
+    router->Update({server.Ready()});
+    EXPECT_TRUE(Exists().at(0).value());
+    EXPECT_EQ(server.exists.load(), 1);
 }
 
 TEST_F(RpcChannelTest, TimeoutBeforeAllocationReplyNeverTriggersCompletion) {
