@@ -168,6 +168,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                 PreparedUnifiedBuffer::Claim(device_id, arena_size);
             if (prepared) {
                 buffer = std::move(*prepared);
+                if (buffer.capacity > arena_size) {
+                    // Match the logical capacity tracked by usage_tracker_ and
+                    // admission policy; the underlying pinned_host deleter
+                    // still releases the full registered span.
+                    LOG(INFO) << "Clamping pre-loaded unified DFS buffer "
+                                 "logical capacity from "
+                              << buffer.capacity << " to configured "
+                              << arena_size << ", device=" << device_id;
+                    buffer.capacity = arena_size;
+                }
                 claimed_prepared = true;
                 LOG(INFO) << "Using the pre-loaded unified DFS buffer, size="
                           << buffer.capacity << ", device=" << device_id;
@@ -305,6 +315,12 @@ FileStorage::FileStorage(const FileStorageConfig& config,
             throw std::runtime_error(
                 "Unified DFS buffer allocation failed while "
                 "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES is non-zero");
+        }
+    } else {
+        const auto* hip = device::GetAcceleratorRegistry().GetDevice(
+            device::AcceleratorVendor::kHip);
+        if (hip) {
+            PreparedUnifiedBuffer::Discard(hip->CurrentDeviceId());
         }
     }
 

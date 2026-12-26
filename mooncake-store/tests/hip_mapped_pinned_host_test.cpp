@@ -207,8 +207,47 @@ TEST(HipMappedPinnedHostTest, ClientPreparationBeforeSetupHasNoFileStorage) {
                                                 16 * 1024 * 1024),
               0);
     // Release any buffer prepared when DFS was enabled.
-    auto buffer =
-        PreparedUnifiedBuffer::Claim(hip->CurrentDeviceId(), 16 * 1024 * 1024);
+    PreparedUnifiedBuffer::Discard(hip->CurrentDeviceId());
+    EXPECT_FALSE(
+        PreparedUnifiedBuffer::Claim(hip->CurrentDeviceId(), 16 * 1024 * 1024));
+}
+
+TEST(HipMappedPinnedHostTest, PreparedBufferSizeMismatchAndClamp) {
+    GET_HIP_OR_SKIP(hip);
+    const int32_t device_id = hip->CurrentDeviceId();
+    constexpr size_t kSmall = 8 * 1024 * 1024;
+    constexpr size_t kLarge = 16 * 1024 * 1024;
+
+    // Undersized prepared buffer is discarded on Claim so it does not leak.
+    PreparedUnifiedBuffer::Discard(device_id);
+    ASSERT_EQ(PreparedUnifiedBuffer::Prepare(device_id, kSmall), 0);
+    EXPECT_FALSE(PreparedUnifiedBuffer::Claim(device_id, kLarge));
+    EXPECT_FALSE(PreparedUnifiedBuffer::Claim(device_id, kSmall));
+
+    // Oversized prepared buffer is clamped to FileStorage's configured capacity.
+    ASSERT_EQ(PreparedUnifiedBuffer::Prepare(device_id, kLarge), 0);
+    FileStorageConfig config;
+    config.storage_filepath = "/tmp";
+    config.local_buffer_size = 1024 * 1024;
+    config.unified_buffer_size = kSmall;
+    config.read_chunk_size = 1024 * 1024;
+    config.write_chunk_size = 1024 * 1024;
+    config.enable_dfs = true;
+    {
+        FileStorage storage(config, nullptr, "127.0.0.1:0");
+        ASSERT_TRUE(storage.HasPinnedRestoreArena());
+        EXPECT_EQ(storage.UnifiedBufferCapacity(), kSmall);
+        EXPECT_FALSE(PreparedUnifiedBuffer::Claim(device_id, kSmall));
+    }
+
+    // Zero-sized DFS arena discards any unused prepared buffer.
+    ASSERT_EQ(PreparedUnifiedBuffer::Prepare(device_id, kSmall), 0);
+    config.unified_buffer_size = 0;
+    {
+        FileStorage storage(config, nullptr, "127.0.0.1:0");
+        EXPECT_FALSE(storage.HasPinnedRestoreArena());
+        EXPECT_FALSE(PreparedUnifiedBuffer::Claim(device_id, kSmall));
+    }
 }
 
 TEST(HipMappedPinnedHostTest, ScatterKernelBatchCarriesExactBytes) {

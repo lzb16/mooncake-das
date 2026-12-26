@@ -858,6 +858,10 @@ int RealClient::prepare_dfs_unified_buffer(int32_t device_id,
         // close() resets both under the exclusive lock; reading the pointers
         // without it would race with that reset.
         std::shared_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
+        if (closed_.load(std::memory_order_acquire) ||
+            dfs_read_shutting_down_) {
+            return -1;
+        }
         already_set_up = client_ != nullptr || file_storage_ != nullptr;
     }
     if (already_set_up) {

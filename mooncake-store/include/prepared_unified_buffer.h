@@ -31,9 +31,14 @@ class PreparedUnifiedBuffer {
 
     // Takes the prepared buffer for `device_id` if it is present and large
     // enough (`size` is the requested capacity). On success the caller owns it
-    // and it is removed from the table.
+    // and it is removed from the table. If a smaller entry is present, it is
+    // discarded because FileStorage is about to allocate a larger replacement.
     static std::optional<PinnedBufferPool::Buffer> Claim(int32_t device_id,
                                                          size_t size);
+
+    // Releases any unclaimed prepared buffer cached for `device_id`, e.g. when
+    // Master negotiation disables DFS or configures a zero-sized arena.
+    static void Discard(int32_t device_id);
 };
 
 // Process-level entry point for callers that run before any Mooncake client

@@ -2780,6 +2780,7 @@ PYBIND11_MODULE(_store, m) {
                 py::dict features;
                 features["dfs_health"] = true;
                 features["dfs_prefetch"] = embedded;
+                features["dfs_h2d_warmup"] = embedded;
                 features["read_plan"] = embedded;
                 features["read_layout"] = embedded;
                 features["service_metrics"] = true;
@@ -3982,8 +3983,10 @@ PYBIND11_MODULE(_store, m) {
             "warmup_dfs_h2d",
             [](MooncakeStorePyWrapper &self, int32_t device_id) {
                 if (!self.is_client_initialized()) return -1;
+                auto store = self.store_;
+                if (!store) return -1;
                 py::gil_scoped_release release;
-                return self.store_->warmup_dfs_h2d(device_id);
+                return store->warmup_dfs_h2d(device_id);
             },
             py::arg("device_id"),
             "Startup-only: warm existing DFS H2D resources on this thread "
@@ -3997,9 +4000,14 @@ PYBIND11_MODULE(_store, m) {
                     LOG(ERROR) << "Client is not initialized";
                     return -1;
                 }
+                auto store = self.store_;
+                if (!store) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return -1;
+                }
                 py::gil_scoped_release release;
-                return self.store_->prepare_dfs_unified_buffer(device_id,
-                                                               size_bytes);
+                return store->prepare_dfs_unified_buffer(device_id,
+                                                         size_bytes);
             },
             py::arg("device_id"), py::arg("size_bytes") = 0,
             "Startup-only: register the mapped unified DFS buffer "

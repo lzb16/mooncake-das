@@ -42,6 +42,7 @@
 #include <ylt/struct_json/json_writer.h>
 
 #include "real_client.h"
+#include "prepared_unified_buffer.h"
 #include "scatter_utils.h"
 #include "embedded_master.h"
 #include "environ.h"
@@ -1825,6 +1826,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             if (hip && warmup_dfs_h2d(hip->CurrentDeviceId()) != 0) {
                 LOG(WARNING) << "DFS H2D warm-up unavailable or failed";
             }
+        }
+    } else {
+        const auto *hip = device::GetAcceleratorRegistry().GetDevice(
+            device::AcceleratorVendor::kHip);
+        if (hip) {
+            PreparedUnifiedBuffer::Discard(hip->CurrentDeviceId());
         }
     }
     if (enable_ssd_offload && !use_distributed) {

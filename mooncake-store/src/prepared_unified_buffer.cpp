@@ -44,6 +44,7 @@ int PreparedUnifiedBuffer::Prepare(int32_t device_id, size_t size) {
         LOG(WARNING) << "prepare_dfs_unified_buffer: size must be positive";
         return -1;
     }
+    PinnedBufferPool::Buffer replaced;
     {
         std::lock_guard<std::mutex> lock(PreparedMutex());
         auto it = PreparedBuffers().find(device_id);
@@ -58,9 +59,12 @@ int PreparedUnifiedBuffer::Prepare(int32_t device_id, size_t size) {
                          << " is prepared with " << it->second.requested_size
                          << " bytes, smaller than the requested " << size
                          << "; replacing it";
+            replaced = std::move(it->second.buffer);
             PreparedBuffers().erase(it);
         }
     }
+    // Release any replaced buffer outside the table lock before allocating.
+    replaced = {};
 
     // Allocate outside the lock: the pool may block in the runtime.
     auto buffer = PinnedBufferPool::AllocatePinned(size, /*mapped=*/true);
@@ -72,41 +76,78 @@ int PreparedUnifiedBuffer::Prepare(int32_t device_id, size_t size) {
         return -1;
     }
 
-    std::lock_guard<std::mutex> lock(PreparedMutex());
-    auto it = PreparedBuffers().find(device_id);
-    if (it != PreparedBuffers().end() && it->second.requested_size >= size) {
-        // Another thread prepared an adequate buffer first; keep it and
-        // release ours at scope exit.
-        LOG(INFO) << "prepare_dfs_unified_buffer: device " << device_id
-                  << " prepared concurrently; keeping the existing buffer";
-        return 0;
+    PinnedBufferPool::Buffer discarded;
+    {
+        std::lock_guard<std::mutex> lock(PreparedMutex());
+        auto it = PreparedBuffers().find(device_id);
+        if (it != PreparedBuffers().end() && it->second.requested_size >= size) {
+            // Another thread prepared an adequate buffer first; keep it and
+            // release ours outside the lock.
+            LOG(INFO) << "prepare_dfs_unified_buffer: device " << device_id
+                      << " prepared concurrently; keeping the existing buffer";
+            discarded = std::move(buffer);
+        } else {
+            if (it != PreparedBuffers().end()) {
+                // The concurrent entry is smaller than this request. Replace it
+                // with the buffer just allocated, releasing the smaller one
+                // outside the lock.
+                discarded = std::move(it->second.buffer);
+                PreparedBuffers().erase(it);
+            }
+            Entry entry;
+            entry.buffer = std::move(buffer);
+            entry.requested_size = size;
+            PreparedBuffers()[device_id] = std::move(entry);
+            LOG(INFO) << "prepare_dfs_unified_buffer: device " << device_id
+                      << " size=" << size << " ready";
+        }
     }
-    if (it != PreparedBuffers().end()) {
-        // The concurrent entry is smaller than this request. Replace it with
-        // the buffer just allocated, so a successful return always promises
-        // at least the requested capacity.
-        PreparedBuffers().erase(it);
-    }
-    Entry entry;
-    entry.buffer = std::move(buffer);
-    entry.requested_size = size;
-    PreparedBuffers()[device_id] = std::move(entry);
-    LOG(INFO) << "prepare_dfs_unified_buffer: device " << device_id
-              << " size=" << size << " ready";
     return 0;
 }
 
 std::optional<PinnedBufferPool::Buffer> PreparedUnifiedBuffer::Claim(
     int32_t device_id, size_t size) {
-    std::lock_guard<std::mutex> lock(PreparedMutex());
-    auto it = PreparedBuffers().find(device_id);
-    if (it == PreparedBuffers().end()) return std::nullopt;
-    if (it->second.requested_size < size) return std::nullopt;
-    // Ownership leaves the table: the caller frees the buffer through its
-    // deleter, so a second Claim for the same device must not see it again.
-    PinnedBufferPool::Buffer buffer = std::move(it->second.buffer);
-    PreparedBuffers().erase(it);
-    return buffer;
+    PinnedBufferPool::Buffer stale;
+    size_t stale_size = 0;
+    {
+        std::lock_guard<std::mutex> lock(PreparedMutex());
+        auto it = PreparedBuffers().find(device_id);
+        if (it == PreparedBuffers().end()) return std::nullopt;
+        if (it->second.requested_size < size) {
+            stale_size = it->second.requested_size;
+            stale = std::move(it->second.buffer);
+            PreparedBuffers().erase(it);
+        } else {
+            // Ownership leaves the table: the caller frees the buffer through
+            // its deleter, so a second Claim for the same device must not see
+            // it again.
+            PinnedBufferPool::Buffer buffer = std::move(it->second.buffer);
+            PreparedBuffers().erase(it);
+            return buffer;
+        }
+    }
+    LOG(WARNING) << "prepare_dfs_unified_buffer: discarding undersized "
+                    "prepared buffer for device "
+                 << device_id << " (prepared=" << stale_size
+                 << ", requested=" << size << ")";
+    return std::nullopt;
+}
+
+void PreparedUnifiedBuffer::Discard(int32_t device_id) {
+    if (device_id < 0) return;
+    PinnedBufferPool::Buffer discarded;
+    size_t discarded_size = 0;
+    {
+        std::lock_guard<std::mutex> lock(PreparedMutex());
+        auto it = PreparedBuffers().find(device_id);
+        if (it == PreparedBuffers().end()) return;
+        discarded_size = it->second.requested_size;
+        discarded = std::move(it->second.buffer);
+        PreparedBuffers().erase(it);
+    }
+    LOG(INFO) << "prepare_dfs_unified_buffer: discarded unused prepared buffer "
+                 "for device "
+              << device_id << " (size=" << discarded_size << ")";
 }
 
 int PrepareDfsUnifiedBuffer(int32_t device_id, int64_t size_bytes) {
