@@ -25,7 +25,7 @@ constexpr char kOther[] = "550e8400-e29b-41d4-a716-446655440001";
 const Member a{"10.0.0.1:50051", *ParseServerEpoch(kFirst), Member::READY};
 const Member b{"10.0.0.2:50051", *ParseServerEpoch(kOther), Member::READY};
 const Keys keys{"K3", "K128", "K130", "K257", "K260"};
-const BatchRouteHints runs{{2, "K1"}, {1, "K129"}, {2, "K257"}};
+const BatchRouteHints runs{{"K1", 0, 2}, {"K129", 2, 3}, {"K257", 3, 5}};
 
 class Peer final : public Channel {
    public:
@@ -201,7 +201,7 @@ TEST_F(Routing, WindowGroupsKeepPositionsLengthsAndConfig) {
 }
 
 TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
-    const BatchRouteHints bad{{1, "K1"}};
+    const BatchRouteHints bad{{"K1", 0, 6}};
     EXPECT_EQ(client.BatchPutStartWithRouting(keys, lengths, config, bad)
                   .at(0)
                   .error(),
@@ -212,7 +212,7 @@ TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
               E::INVALID_PARAMS);
     EXPECT_EQ(client
                   .BatchExistKeyWithRouting({"K3", "K3"}, kDfs,
-                                            {{1, "K1"}, {1, "K129"}})
+                                            {{"K1", 0, 1}, {"K129", 1, 2}})
                   .at(0)
                   .error(),
               E::INVALID_PARAMS);
@@ -220,7 +220,7 @@ TEST_F(Routing, InvalidHintsNeverSendAndOnlyMissingHeadsFallBack) {
         EXPECT_EQ(peer->starts + peer->gets + peer->exists.load(), 0);
     }
     auto partial = runs;
-    partial.front().head_key.reset();
+    partial.erase(partial.begin());
     auto result =
         client.BatchGetReplicaListWithRouting(keys, "default", kDfs, partial);
     EXPECT_EQ(left->received, (Keys{"K128", "K257", "K260"}));
@@ -246,7 +246,7 @@ TEST_F(Routing, InFlightGroupsAreParallelAndKeepDuplicatePositions) {
     };
     auto result = client.BatchExistKeyWithRouting(
         {"K3", "K130", "K3", "K257"}, kDfs,
-        {{1, "K1"}, {1, "K129"}, {1, "K1"}, {1, "K257"}});
+        {{"K1", 0, 1}, {"K129", 1, 2}, {"K1", 2, 3}, {"K257", 3, 4}});
     ASSERT_EQ(result.size(), 4u);
     EXPECT_TRUE(result[0].value());
     EXPECT_TRUE(result[1].value());
@@ -264,7 +264,8 @@ TEST_F(Routing, BadSubBatchDoesNotPoisonOtherOwners) {
     EXPECT_TRUE(put.at(4));
     right->mixed_owner = true;
     auto get = client.BatchGetReplicaListWithRouting(
-        {"K3", "K130", "K131"}, "default", kDfs, {{1, "K1"}, {2, "K129"}});
+        {"K3", "K130", "K131"}, "default", kDfs,
+        {{"K1", 0, 1}, {"K129", 1, 3}});
     EXPECT_TRUE(get.at(0));
     EXPECT_EQ(get.at(1).error(), E::RPC_FAIL);
     EXPECT_EQ(get.at(2).error(), E::RPC_FAIL);
@@ -314,17 +315,17 @@ Keys Chain(size_t first, size_t count) {
 TEST_F(Routing, HeadsOutsideBatchAndMissingOnlyInOneWindow) {
     auto snapshot = router->Snapshot();
     const auto input = Chain(3, 129);
-    BatchRouteHints hints{{126, "K1"}, {3, "K129"}};
+    BatchRouteHints hints{{"K1", 0, 126}, {"K129", 126, 129}};
     const auto windows = Owners(*snapshot, input, hints);
     // L3 already served K1 and K2. The remaining batch starts at K3.
     std::vector<size_t> missing;
     for (size_t i = 2; i < 131; ++i) missing.push_back(i);
-    const auto filtered =
-        ProjectBatchRouteHints({{128, "K1"}, {3, "K129"}}, 131, missing);
+    const auto filtered = ProjectBatchRouteHints(
+        {{"K1", 0, 128}, {"K129", 128, 131}}, 131, missing);
     ASSERT_TRUE(filtered);
     EXPECT_EQ(Owners(*snapshot, input, *filtered), windows);
     const auto each = Owners(*snapshot, input);
-    hints[0].head_key.reset();
+    hints.erase(hints.begin());
     const auto partial = Owners(*snapshot, input, hints);
     EXPECT_NE(windows.front(), each.front());
     for (size_t i = 0; i < input.size(); ++i) {
@@ -340,9 +341,9 @@ TEST_F(Routing, HeadsOutsideBatchAndMissingOnlyInOneWindow) {
         for (size_t i = 0; i < batch.size(); ++i) {
             if (i == 0 || (start + i - 1) % 128 == 0) {
                 heads.push_back(i == 0 ? "K1" : batch[i]);
-                table.push_back({0, heads.back()});
+                table.push_back({heads.back(), i, i});
             }
-            ++table.back().count;
+            ++table.back().end_idx;
         }
         EXPECT_EQ(table.size(), start == 1 ? 32u : 33u);
         auto owners = Owners(*snapshot, batch, table);
@@ -351,6 +352,38 @@ TEST_F(Routing, HeadsOutsideBatchAndMissingOnlyInOneWindow) {
             ASSERT_EQ(owners[i], expected[(start + i - 1) / 128]);
         }
     }
+}
+
+TEST_F(Routing, SparseRangesPickOnceAndScatterAcrossGaps) {
+    const auto snapshot = router->Snapshot();
+    const auto input = Chain(1, 12);
+    const BatchRouteHints gaps{{"K129", 1, 3}, {"K1", 5, 8}, {"K129", 8, 10}};
+    auto expected = Owners(*snapshot, input);
+    for (const auto& range : gaps) {
+        const auto owner = Owners(*snapshot, {range.key}).front();
+        std::fill(expected.begin() + range.start_idx,
+                  expected.begin() + range.end_idx, owner);
+    }
+    EXPECT_EQ(Owners(*snapshot, input, gaps), expected);
+    auto plan = BuildRoutePlan(*snapshot, input, gaps);
+    ASSERT_TRUE(plan);
+    std::vector<unsigned> counts(input.size());
+    for (const auto& group : *plan) {
+        EXPECT_TRUE(std::is_sorted(group.slots.begin(), group.slots.end()));
+        for (auto i : group.slots) ++counts.at(i);
+    }
+    EXPECT_EQ(counts, std::vector<unsigned>(input.size(), 1));
+
+    // Late errors discard the staged groups before any RPC.
+    for (const BatchRouteHints& bad : std::vector<BatchRouteHints>{
+             {{"K1", 0, 5}, {"K129", 4, 6}}, {{"K1", 5, 8}, {"K129", 1, 3}}}) {
+        auto flags = client.BatchExistKeyWithRouting(input, kDfs, bad);
+        for (const auto& flag : flags) {
+            ASSERT_FALSE(flag);
+            EXPECT_EQ(flag.error(), E::INVALID_PARAMS);
+        }
+    }
+    EXPECT_EQ(left->exists + right->exists, 0);
 }
 
 TEST_F(Routing, RawHashFastPathAndTieBreaks) {
@@ -655,7 +688,8 @@ TEST_F(Routing, ThreeTargetsTwoClientsFlattenAndPublishOnce) {
     MoonIndexClient writer(tx, {1, 2}, 12288, 4096, 3000);
     MoonIndexClient reader(rx, {3, 4}, 12288, 4096, 3000);
     const auto input = Chain(1, 384);
-    BatchRouteHints hints{{128, "K1"}, {128, "K129"}, {128, "K257"}};
+    BatchRouteHints hints{
+        {"K1", 0, 128}, {"K129", 128, 256}, {"K257", 256, 384}};
     ASSERT_EQ(Owners(*tx->Snapshot(), input, hints),
               Owners(*rx->Snapshot(), input, hints));
     std::vector<std::vector<uint64_t>> sizes(input.size(), {9});
@@ -703,7 +737,7 @@ TEST_F(Routing, WeightChangeKeepsTerminalActionsOnAllocatingProcess) {
     const auto owner = StoreEpoch(a.epoch);
     // K12 moves from A to B after B's weight doubles.
     auto put = client.BatchPutStartWithRouting({"K12", "K13"}, {{9}, {9}},
-                                               config, {{2, "K12"}});
+                                               config, {{"K12", 0, 2}});
     ASSERT_TRUE(put[0]);
     ASSERT_TRUE(put[1]);
     ASSERT_EQ(put[1]->front().get_dfs_descriptor().MasterEpoch(), owner);

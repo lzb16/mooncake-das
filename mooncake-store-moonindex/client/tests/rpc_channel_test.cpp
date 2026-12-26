@@ -85,6 +85,7 @@ class MockServer {
 
     UUID owner = kOwner;
     std::atomic<uint64_t> current_offset{0};
+    std::atomic<uint64_t> window_ms{25000};
     std::atomic<Mode> mode{Normal};
     std::atomic<int> starts{0}, gets{0}, exists{0};
     std::atomic<int> classic{0};
@@ -270,10 +271,11 @@ class MockServer {
         GetReplicaListResponse hit{ErrorCode::OK, kFile, 7, 0, 9, 4096, crc};
         GetReplicaListResponse miss;
         miss.status = ErrorCode::OBJECT_NOT_FOUND;
-        BatchGetReplicaListResponse result{ErrorCode::OK,
-                                           1900000000,
-                                           fault == BadTtl ? 0u : 25000u,
-                                           {hit, miss, hit}};
+        BatchGetReplicaListResponse result{
+            ErrorCode::OK,
+            1900000000,
+            fault == BadTtl ? 0u : window_ms.load(),
+            {hit, miss, hit}};
         if (fault == Short) result.items.pop_back();
         return result;
     }
@@ -376,6 +378,25 @@ TEST_F(RpcChannelTest, M01OrderedStartGetExist) {
     EXPECT_EQ(server.starts.load(), 1);
     EXPECT_EQ(server.gets.load(), 1);
     EXPECT_EQ(server.exists.load(), 1);
+}
+
+TEST_F(RpcChannelTest, WindowCanOnlyShortenLocalReadProtection) {
+    for (uint64_t ttl : {1u, 5000u, 25000u, 60000u, UINT32_MAX}) {
+        server.window_ms = ttl;
+        const auto read = Lookup();
+        ASSERT_EQ(read.size(), 3u);
+        for (auto i : {0, 2}) {
+            ASSERT_TRUE(read[i]);
+            EXPECT_EQ(read[i]->lease_ttl_ms, std::min<uint64_t>(ttl, 25000));
+        }
+        EXPECT_EQ(read[1].error(), E::OBJECT_NOT_FOUND);
+    }
+    server.window_ms = uint64_t{UINT32_MAX} + 1;
+    for (const auto& item : Lookup()) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), E::RPC_FAIL);
+    }
+    EXPECT_EQ(server.gets, 6);
 }
 
 TEST_F(RpcChannelTest, DefaultAndDfsReadShareNativeRoutes) {
@@ -979,8 +1000,8 @@ TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndSkipsExpiredRequests) {
     const auto stale = tl::make_unexpected(E::DFS_STALE_HANDLE);
     ThreadPool workers(1);
     api->ReportMissing({make(kOwner, 7), make(kNext, 7), make(kOwner, 7),
-                        expired, make(kOwner, 8)},
-                       {missing, stale, missing, missing,
+                        expired, make(kOwner, 10), make(kOwner, 8)},
+                       {missing, missing, missing, missing, stale,
                         tl::make_unexpected(E::CHECKSUM_MISMATCH)},
                        workers);
     workers.stop();

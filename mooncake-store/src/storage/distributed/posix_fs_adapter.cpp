@@ -51,9 +51,27 @@ tl::expected<void, ErrorCode> ValidateIov(const iovec* iov, int iovcnt) {
     return {};
 }
 
-ErrorCode ReadOpenError() {
-    return errno == ENOENT ? ErrorCode::FILE_NOT_FOUND
-                           : ErrorCode::FILE_OPEN_FAIL;
+ErrorCode ReadOpenError(bool immutable = false) {
+    if (errno == ENOENT || (immutable && errno == ESTALE)) {
+        return ErrorCode::FILE_NOT_FOUND;
+    }
+    if (immutable && errno == EIO) return ErrorCode::FILE_READ_FAIL;
+    return ErrorCode::FILE_OPEN_FAIL;
+}
+
+ErrorCode ReadError(int error, bool immutable, FsIoPath path) {
+    if (error == ENOENT || (immutable && error == ESTALE)) {
+        return ErrorCode::FILE_NOT_FOUND;
+    }
+    if (error == EFAULT && (path == FsIoPath::kDirect ||
+                            (immutable && path == FsIoPath::kStaged))) {
+        return ErrorCode::FILE_INVALID_BUFFER;
+    }
+    if (immutable && path != FsIoPath::kBuffered &&
+        (error == EINVAL || error == EOPNOTSUPP || error == ENOTSUP)) {
+        return ErrorCode::NOT_SUPPORTED;
+    }
+    return ErrorCode::FILE_READ_FAIL;
 }
 
 }  // namespace
@@ -243,7 +261,9 @@ tl::expected<int, ErrorCode> PosixFsAdapter::OpenFileReadOnly(
     do {
         fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return tl::make_unexpected(ReadOpenError());
+    if (fd < 0) {
+        return tl::make_unexpected(ReadOpenError(immutable_bucket_reads_));
+    }
     return fd;
 }
 
@@ -417,9 +437,8 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::ReadAt(int fd, iovec* iov,
     if (ret < 0) {
         const int saved_errno = errno;
         scope.MarkSuccess(false);
-        return tl::make_unexpected(saved_errno == ENOENT
-                                       ? ErrorCode::FILE_NOT_FOUND
-                                       : ErrorCode::FILE_READ_FAIL);
+        return tl::make_unexpected(ReadError(
+            saved_errno, immutable_bucket_reads_, FsIoPath::kBuffered));
     }
     scope.MarkSuccess(true);
     return static_cast<size_t>(ret);
@@ -428,9 +447,16 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::ReadAt(int fd, iovec* iov,
 tl::expected<int, ErrorCode> PosixFsAdapter::OpenFileDirect(
     const std::string& path) {
 #ifdef O_DIRECT
-    int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0 &&
         (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+        // Let the bucket resolver cache the actual buffered read mode.
+        if (immutable_bucket_reads_) {
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
         // The filesystem does not support O_DIRECT; fall back to a buffered
         // read-only handle. DirectReadAt stays correct, it just goes through
         // the page cache.
@@ -439,13 +465,13 @@ tl::expected<int, ErrorCode> PosixFsAdapter::OpenFileDirect(
 #else
     // Platforms without O_DIRECT (e.g. macOS) get a buffered read-only
     // handle; DirectReadAt stays correct through the page cache.
+    if (immutable_bucket_reads_) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 #endif
     if (fd < 0) {
-        if (errno == ENOENT) {
-            return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
-        }
-        return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+        return tl::make_unexpected(ReadOpenError(immutable_bucket_reads_));
     }
     return fd;
 }
@@ -580,13 +606,8 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
         ret = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
     } while (ret < 0 && errno == EINTR);
     if (ret < 0) {
-        const int saved_errno = errno;
-        if (saved_errno == EFAULT) {
-            return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
-        }
-        return tl::make_unexpected(saved_errno == ENOENT
-                                       ? ErrorCode::FILE_NOT_FOUND
-                                       : ErrorCode::FILE_READ_FAIL);
+        return tl::make_unexpected(
+            ReadError(errno, immutable_bucket_reads_, FsIoPath::kDirect));
     }
     return static_cast<size_t>(ret);
 }
@@ -662,12 +683,15 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtStaged(
                           static_cast<off_t>(window_start + done));
         } while (ret < 0 && errno == EINTR);
         if (ret < 0) {
-            const int saved_errno = errno;
-            error = saved_errno == ENOENT ? ErrorCode::FILE_NOT_FOUND
-                                         : ErrorCode::FILE_READ_FAIL;
+            error =
+                ReadError(errno, immutable_bucket_reads_, FsIoPath::kStaged);
             break;
         }
         if (ret == 0) break;  // EOF before the requested range was covered
+        if (immutable_bucket_reads_ &&
+            static_cast<uint64_t>(ret) < std::min(left, need - done)) {
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
         done += static_cast<uint64_t>(ret);
     }
     if (error == ErrorCode::OK && done < need) {

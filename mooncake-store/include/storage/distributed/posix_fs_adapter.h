@@ -10,6 +10,10 @@ namespace mooncake {
 
 class PosixFsAdapter : public FileSystemAdapter {
    public:
+    // Set once when attaching a dedicated immutable bucket reader.
+    // Ordinary Master-backed adapters keep their existing error semantics.
+    void EnableImmutableBucketReads() { immutable_bucket_reads_ = true; }
+
     tl::expected<size_t, ErrorCode> WriteFile(
         const std::string& path, std::span<const char> data) override;
     tl::expected<size_t, ErrorCode> OverwriteFile(
@@ -94,6 +98,8 @@ class PosixFsAdapter : public FileSystemAdapter {
                                                                int64_t offset);
 
    private:
+    bool immutable_bucket_reads_ = false;
+
     // Unaligned O_DIRECT reads stage through a contiguous bounce buffer.
     // Allocating one bounce per key on the 128-way batch path thrashes the
     // allocator, so buffers are pooled and reused across reads.
