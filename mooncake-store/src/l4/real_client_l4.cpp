@@ -30,6 +30,9 @@
 #include <ylt/struct_json/json_writer.h>
 
 #include "real_client.h"
+#ifdef MOONCAKE_WITH_MOONINDEX
+#include "moonindex/client.h"
+#endif
 #include "scatter_utils.h"
 #include "registered_pinned_memory.h"
 #include "client_buffer.h"
@@ -147,6 +150,9 @@ bool SameReplicaForSessionCache(const Replica::Descriptor &lhs,
     if (lhs.is_dfs_replica() && rhs.is_dfs_replica()) {
         const auto &left = lhs.get_dfs_descriptor();
         const auto &right = rhs.get_dfs_descriptor();
+#ifdef MOONCAKE_WITH_MOONINDEX
+        if (!MoonIndexClient::SameBucketCreator(left, right)) return false;
+#endif
         return left.offset == right.offset &&
                left.object_size == right.object_size &&
                left.aligned_size == right.aligned_size &&
@@ -649,9 +655,10 @@ int RealClient::set_service_endpoint(const std::string& endpoint) {
 
 std::vector<int> RealClient::batch_get_session_refresh(
     const std::vector<std::string> &keys, ReadSourcePolicy policy) {
+    auto lifecycle = AcquireReadLock();
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!client_) {
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return results;
     }
@@ -661,7 +668,7 @@ std::vector<int> RealClient::batch_get_session_refresh(
     struct PendingRefresh {
         std::string key;
         size_t result_index;
-        QueryResult old_session;
+        GetSessionEntry old_session;
     };
     const bool prefetch_cache_enabled = dfs_prefetch_arena_available();
     std::vector<PendingRefresh> pending;
@@ -703,11 +710,25 @@ std::vector<int> RealClient::batch_get_session_refresh(
     if (!pending.empty()) {
         std::vector<std::string> query_keys;
         query_keys.reserve(pending.size());
-        for (const auto &entry : pending) query_keys.push_back(entry.key);
+        // Refresh can reorder and de-duplicate keys. Leave gaps unhinted.
+        BatchRouteHints hints;
+        for (const auto &entry : pending) {
+            const auto i = query_keys.size();
+            query_keys.push_back(entry.key);
+            const auto &head = entry.old_session.head_key;
+            if (!head) continue;
+            if (!hints.empty() && hints.back().end_idx == i &&
+                hints.back().key == *head) {
+                ++hints.back().end_idx;
+            } else {
+                hints.push_back({*head, i, i + 1});
+            }
+        }
 
         // Unlike batch_get_session_start, this fresh metadata query is only
         // committed after checking that the existing session is unchanged.
-        const auto fresh_queries = client_->BatchQuery(query_keys, policy);
+        const auto fresh_queries =
+            client_->BatchQueryWithRouting(query_keys, policy, hints);
         const auto local_endpoints = client_->GetLocalEndpoints();
         for (size_t i = 0; i < pending.size(); ++i) {
             const auto &entry = pending[i];
@@ -738,6 +759,7 @@ std::vector<int> RealClient::batch_get_session_refresh(
             std::lock_guard<std::mutex> lock(session_mutex_);
             auto current = get_sessions_.find(entry.key);
             if (current == get_sessions_.end() ||
+                current->second.revision != entry.old_session.revision ||
                 !SameGetSessionSnapshot(current->second, entry.old_session)) {
                 // A concurrent end/start/refresh owns the current map entry.
                 // Never erase or overwrite that newer session.
@@ -784,7 +806,9 @@ std::vector<int> RealClient::batch_get_session_refresh(
             const std::string source =
                 DirectSourceForReplica(refreshed_session->replicas.front());
             get_sessions_.erase(current);
-            get_sessions_.emplace(entry.key, std::move(*refreshed_session));
+            get_sessions_.try_emplace(entry.key, *refreshed_session,
+                                      entry.old_session.head_key,
+                                      ++session_revision_);
             auto access_it = get_session_access_records_.find(entry.key);
             if (access_it != get_session_access_records_.end()) {
                 access_it->second.source = source;
@@ -882,7 +906,8 @@ std::vector<int> RealClient::PrefetchSessionKeys(
     const std::vector<size_t> *request_ids) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!client_) {
+    auto lifecycle = AcquireReadLock();
+    if (!lifecycle) {
         LOG(ERROR) << "Client is not initialized";
         return results;
     }
@@ -933,15 +958,16 @@ std::vector<int> RealClient::PrefetchSessionKeys(
                 continue;
             }
             results[i] = 0;
-            entries.push_back(
-                NonMemReadEntry{keys[i],
-                                i,
-                                replica,
-                                session_it->second,
-                                {},
-                                {},
-                                {},
-                                session_it->second.lease_timeout});
+            entries.push_back(NonMemReadEntry{keys[i],
+                                              i,
+                                              replica,
+                                              session_it->second,
+                                              {},
+                                              {},
+                                              {},
+                                              session_it->second.lease_timeout,
+                                              0,
+                                              session_it->second.revision});
         }
     }
 
@@ -955,9 +981,7 @@ std::vector<int> RealClient::PrefetchSessionKeys(
         const uint64_t trace_id =
             dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
         if constexpr (Grouped) {
-            std::shared_lock lock(dfs_read_lifecycle_mutex_);
-            if (closed_.load(std::memory_order_acquire) ||
-                dfs_read_shutting_down_ || !dfs_h2d_stream_pool_) {
+            if (!dfs_h2d_stream_pool_) {
                 for (const auto *entry : dfs_entries) {
                     results[entry->original_idx] =
                         toInt(ErrorCode::TRANSFER_FAIL);
@@ -988,15 +1012,10 @@ std::vector<int> RealClient::PrefetchSessionKeys(
                     static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
                 continue;
             }
-            if (!CompatibleSessionCacheRefresh(entry.query_result,
+            if (session_it->second.revision != entry.session_revision ||
+                !CompatibleSessionCacheRefresh(entry.query_result,
                                                session_it->second)) {
-                // A concurrent lease refresh may have replaced the selected
-                // replica while the DFS read was in flight. Do not report this
-                // old read as READY for the new session or leave its bytes in
-                // the key-indexed prefetch buffer.
-                DetachPrefetchedSessionBuffer(
-                    get_session_prefetch_cache_, entry.key,
-                    detached_prefetch_buffers);
+                // Only the current session may detach its cached bytes.
                 results[i] =
                     static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
                 continue;
@@ -1247,7 +1266,15 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         bool buffered_for_session = false;
         if (prefetch_only) {
             std::lock_guard<std::mutex> lock(session_mutex_);
-            if (get_sessions_.find(entry->key) != get_sessions_.end()) {
+            auto current = get_sessions_.find(entry->key);
+            if (current != get_sessions_.end()) {
+                if (current->second.revision != entry->session_revision ||
+                    !CompatibleSessionCacheRefresh(entry->query_result,
+                                                   current->second)) {
+                    results[entry->original_idx] =
+                        toInt(ErrorCode::INVALID_REPLICA);
+                    return;
+                }
                 auto cache_it = get_session_prefetch_cache_.find(entry->key);
                 if (cache_it != get_session_prefetch_cache_.end()) {
                     // Move the old handle out before replacing it so a
@@ -1283,6 +1310,13 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             std::shared_ptr<BufferHandle> cached_handle;
             if (entry->replica.is_dfs_replica()) {
                 std::lock_guard<std::mutex> lock(session_mutex_);
+                auto current = get_sessions_.find(entry->key);
+                if (current == get_sessions_.end() ||
+                    current->second.revision != entry->session_revision) {
+                    results[entry->original_idx] =
+                        toInt(ErrorCode::INVALID_PARAMS);
+                    continue;
+                }
                 auto prefetch_it = get_session_prefetch_cache_.find(entry->key);
                 if (prefetch_it != get_session_prefetch_cache_.end()) {
                     cached_handle = prefetch_it->second.buffer_handle;
@@ -1305,9 +1339,14 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
                                << entry->key;
                     {
                         std::lock_guard<std::mutex> lock(session_mutex_);
-                        DetachPrefetchedSessionBuffer(
-                            get_session_prefetch_cache_, entry->key,
-                            detached_prefetch_buffers);
+                        auto current = get_sessions_.find(entry->key);
+                        if (current != get_sessions_.end() &&
+                            current->second.revision ==
+                                entry->session_revision) {
+                            DetachPrefetchedSessionBuffer(
+                                get_session_prefetch_cache_, entry->key,
+                                detached_prefetch_buffers);
+                        }
                     }
                     miss_entries.push_back(entry);
                 }
@@ -1573,7 +1612,13 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             view_device_ptr);
 
         std::vector<Slice> disk_slices;
-        allocateSlices(disk_slices, view.entry->replica, handle->ptr());
+        if (view.entry->replica.is_dfs_replica()) {
+            // Only the restore arena reserves the full aligned extent.
+            // Keep the direct-read fast path for this bounded view.
+            disk_slices.emplace_back(Slice{handle->ptr(), view.size});
+        } else {
+            allocateSlices(disk_slices, view.entry->replica, handle->ptr());
+        }
 
         disk_batch_keys.push_back(view.entry->key);
         disk_batch_qrs.push_back(
@@ -1878,6 +1923,8 @@ void RealClient::DetachDfsPrefetchBuffers(
             }
         }
         get_session_prefetch_cache_.clear();
+        get_sessions_.clear();
+        get_session_access_records_.clear();
         prefetch_arena_available_.store(false, std::memory_order_release);
     }
 }

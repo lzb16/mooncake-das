@@ -15,6 +15,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(MOONCAKE_WITH_MOONINDEX) && defined(STORE_USE_ETCD)
+#include "moonindex/setup.h"
+#endif
+#include "batch_route_hints.h"
 #include "pyclient.h"
 #include "dummy_client.h"
 #include "real_client.h"
@@ -39,6 +43,64 @@ namespace py = pybind11;
 
 namespace mooncake {
 namespace {
+
+#if defined(MOONCAKE_WITH_MOONINDEX) && defined(STORE_USE_ETCD)
+constexpr bool kMoonIndexRouting = true;
+#else
+constexpr bool kMoonIndexRouting = false;
+#endif
+
+size_t RouteIndex(py::handle value) {
+    if (!PyLong_Check(value.ptr()) || PyBool_Check(value.ptr())) {
+        throw py::type_error("route index must be an integer");
+    }
+    const auto index = PyLong_AsSize_t(value.ptr());
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        throw py::value_error("route index outside size_t range");
+    }
+    return index;
+}
+
+// Copy under the GIL. Store validates ranges and duplicate keys before I/O.
+BatchRouteHints ParseRouteHints(py::handle value) {
+    BatchRouteHints hints;
+    if (value.is_none()) return hints;
+    if (!PyList_Check(value.ptr()) && !PyTuple_Check(value.ptr())) {
+        throw py::type_error("route_hints must be a list or tuple of triples");
+    }
+    const auto ranges = py::reinterpret_borrow<py::sequence>(value);
+    hints.reserve(ranges.size());
+    for (auto item : ranges) {
+        if (!PyTuple_Check(item.ptr()) || PyTuple_GET_SIZE(item.ptr()) != 3) {
+            throw py::type_error(
+                "expected (key, start_idx, end_idx) in route_hints");
+        }
+        const auto range = py::reinterpret_borrow<py::tuple>(item);
+        const auto key = range[0];
+        if (!PyUnicode_Check(key.ptr()) && !PyBytes_Check(key.ptr())) {
+            throw py::type_error("route key must be str or bytes");
+        }
+        hints.push_back({key.cast<std::string>(), RouteIndex(range[1]),
+                         RouteIndex(range[2])});
+    }
+    return hints;
+}
+
+void EnableMoonIndex(ClientOptions &options,
+                     const DistributedStorageConfig &storage,
+                     const std::string &cluster,
+                     const std::string &etcd_endpoints,
+                     const std::string &routing_namespace,
+                     uint32_t timeout_ms) {
+#if defined(MOONCAKE_WITH_MOONINDEX) && defined(STORE_USE_ETCD)
+    ConfigureMoonIndex(options, storage, cluster, etcd_endpoints,
+                       routing_namespace, timeout_ms);
+#else
+    throw std::runtime_error(
+        "MoonIndex routing requires WITH_MOONINDEX and STORE_USE_ETCD");
+#endif
+}
 
 struct PyTensorInfo {
     uintptr_t data_ptr;
@@ -572,10 +634,41 @@ class MooncakeStorePyWrapper {
         return real_client;
     }
 
+    // Copy under the GIL. close() clears store_ while a read can be
+    // running without the GIL, even before it enters RealClient.
+    std::shared_ptr<PyClient> read_client() const {
+        if (!store_) throw std::runtime_error("Client is not initialized");
+        return store_;
+    }
+
     bool is_client_initialized() const {
         // Check if the store and client are initialized
         // Dummy client does not use client_ instance
         return (store_ && (use_dummy_client_ || store_->client_));
+    }
+
+    bool moonindex_enabled() const {
+        return kMoonIndexRouting && real_client_ && store_ == real_client_ &&
+               is_client_initialized() &&
+               real_client_->client_->GetDedicatedDfsBackend() != nullptr;
+    }
+
+    struct Routes {
+        std::shared_ptr<RealClient> client;
+        BatchRouteHints hints;
+    };
+
+    Routes routes(size_t size, py::handle value) const {
+        auto hints = ParseRouteHints(value);
+        if (hints.empty()) return {};
+        if (!size) {
+            throw py::value_error("route_hints require a nonempty batch");
+        }
+        if (!moonindex_enabled()) {
+            throw std::runtime_error(
+                "route_hints require an initialized MoonIndex client");
+        }
+        return {real_client_, std::move(hints)};
     }
 
     int health_check() {
@@ -716,8 +809,9 @@ class MooncakeStorePyWrapper {
         const auto kNullString = pybind11::bytes("\\0", 0);
 
         {
+            auto client = read_client();
             py::gil_scoped_release release_gil;
-            auto buffer_handle = store_->get_buffer(key);
+            auto buffer_handle = client->get_buffer(key);
             if (!buffer_handle) {
                 py::gil_scoped_acquire acquire_gil;
                 return kNullString;
@@ -753,8 +847,9 @@ class MooncakeStorePyWrapper {
         }
 
         {
+            auto client = read_client();
             py::gil_scoped_release release_gil;
-            auto batch_data = store_->batch_get_buffer(keys);
+            auto batch_data = client->batch_get_buffer(keys);
             if (batch_data.empty()) {
                 py::gil_scoped_acquire acquire_gil;
                 return {kNullString};
@@ -818,8 +913,9 @@ class MooncakeStorePyWrapper {
 
         std::shared_ptr<BufferHandle> buffer_handle;
         {
+            auto client = read_client();
             py::gil_scoped_release release_gil;
-            buffer_handle = store_->get_buffer(key);
+            buffer_handle = client->get_buffer(key);
         }
         // Metadata parsing must happen with GIL held
         return buffer_to_tensor(buffer_handle.get(), NULL, 0);
@@ -835,8 +931,9 @@ class MooncakeStorePyWrapper {
 
         std::vector<std::shared_ptr<BufferHandle>> buffer_handles;
         {
+            auto client = read_client();
             py::gil_scoped_release release_gil;
-            buffer_handles = store_->batch_get_buffer(keys);
+            buffer_handles = client->batch_get_buffer(keys);
         }
 
         py::list results_list;
@@ -861,8 +958,9 @@ class MooncakeStorePyWrapper {
 
         int64_t total_length;
         {
+            auto client = read_client();
             py::gil_scoped_release release_gil;
-            total_length = store_->get_into(key, buffer, size);
+            total_length = client->get_into(key, buffer, size);
         }
 
         return buffer_to_tensor(NULL, buffer, total_length);
@@ -905,9 +1003,10 @@ class MooncakeStorePyWrapper {
         // Phase 1: Batch Get Buffers (GIL Released)
         std::vector<int64_t> total_lengths;
         {
+            auto client = read_client();
             py::gil_scoped_release release_gil;
             // This internal call already handles logging for query failures
-            total_lengths = store_->batch_get_into(keys, buffers, sizes);
+            total_lengths = client->batch_get_into(keys, buffers, sizes);
         }
 
         if (total_lengths.size() != keys.size()) {
@@ -935,7 +1034,9 @@ class MooncakeStorePyWrapper {
         if (keys.empty()) return metadata;
 
         const size_t scratch_size = keys.size() * sizeof(TensorMetadata);
-        auto scratch = store_->allocate_client_buffer(scratch_size);
+        auto client = read_client();
+        auto real = real_client_;
+        auto scratch = client->allocate_client_buffer(scratch_size);
         if (!scratch) {
             LOG(ERROR) << context << ": failed to allocate metadata buffer";
             if (errors) {
@@ -961,10 +1062,10 @@ class MooncakeStorePyWrapper {
         std::vector<std::vector<std::vector<int64_t>>> results;
         {
             py::gil_scoped_release release_gil;
-            results = snapshot ? real_client_->get_into_ranges_from_snapshot(
+            results = snapshot ? real->get_into_ranges_from_snapshot(
                                      buffers, all_keys, all_dst_offsets,
                                      all_src_offsets, all_sizes, *snapshot)
-                               : store_->get_into_ranges(
+                               : client->get_into_ranges(
                                      buffers, all_keys, all_dst_offsets,
                                      all_src_offsets, all_sizes, nullptr);
         }
@@ -1023,10 +1124,11 @@ class MooncakeStorePyWrapper {
             if (keys.empty()) return results;
             // Keep both reads on one snapshot. Re-querying between the prefix
             // and payload can select a different version after an upsert.
+            auto real = real_client_;
             PyClient::QueryResultCache snapshot;
             {
                 py::gil_scoped_release release_gil;
-                auto queries = store_->batch_query(keys);
+                auto queries = real->batch_query(keys);
                 if (queries.size() != keys.size()) {
                     return std::vector<int64_t>(
                         keys.size(), to_py_ret(ErrorCode::INTERNAL_ERROR));
@@ -1036,6 +1138,7 @@ class MooncakeStorePyWrapper {
                     snapshot.emplace(keys[i], std::move(queries[i]));
                 }
             }
+            if (real != real_client_) return results;
             auto metadata = batch_get_tensor_metadata_prefixes(
                 keys, context, &snapshot, &results);
             std::vector<void *> buffers;
@@ -1085,7 +1188,7 @@ class MooncakeStorePyWrapper {
             std::vector<std::vector<std::vector<int64_t>>> range_results;
             {
                 py::gil_scoped_release release_gil;
-                range_results = real_client_->get_into_ranges_from_snapshot(
+                range_results = real->get_into_ranges_from_snapshot(
                     buffers, all_keys, all_dst_offsets, all_src_offsets,
                     all_sizes, snapshot);
             }
@@ -1751,9 +1854,10 @@ class MooncakeStorePyWrapper {
         const std::string &key, const std::string &context) const {
         std::shared_ptr<BufferHandle> manifest_handle;
         {
+            auto client = read_client();
             py::gil_scoped_release release_gil;
             manifest_handle =
-                store_->get_buffer(get_parallelism_manifest_key_name(key));
+                client->get_buffer(get_parallelism_manifest_key_name(key));
         }
         auto parsed_manifest =
             parse_writer_shard_manifest(manifest_handle.get());
@@ -2368,7 +2472,12 @@ PYBIND11_MODULE(_store, m) {
         .def(py::init<>())
         .def_readwrite("memcpy_enabled", &ClientOptions::memcpy_enabled)
         .def_readwrite("transfer_engine", &ClientOptions::transfer_engine)
-        .def_static("from_environment", &ClientOptions::FromEnvironment);
+        .def_static("from_environment", &ClientOptions::FromEnvironment)
+        .def("enable_moonindex", &EnableMoonIndex, py::arg("storage"),
+             py::arg("cluster"), py::arg("etcd_endpoints"),
+             py::arg("namespace") = "default", py::arg("timeout_ms") = 3000,
+             "Configure MoonIndex for subsequent setup calls. Each client "
+             "opens its own POSIX bucket backend.");
     m.def("get_dfs_read_trace", &GetDfsReadTraceEnabled);
     m.def("set_dfs_read_trace", &SetDfsReadTraceEnabled, py::arg("enabled"),
           "Set process-wide DFS read tracing; affects every Client.");
@@ -2755,6 +2864,14 @@ PYBIND11_MODULE(_store, m) {
     // methods
     py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")
         .def(py::init<>())
+        .def_static("supports_moonindex_routing",
+                    [] { return kMoonIndexRouting; },
+                    "Whether this extension supports MoonIndex route_hints.")
+        .def("moonindex_enabled", &MooncakeStorePyWrapper::moonindex_enabled,
+             "Whether this client accepts nonempty route_hints. Pass "
+             "(key, start_idx, end_idx) in sorted, non-overlapping "
+             "zero-based [start_idx, end_idx) ranges. Gaps route by full "
+             "object key.")
         .def(
             "get_capabilities",
             [](const MooncakeStorePyWrapper &self) {
@@ -2948,8 +3065,8 @@ PYBIND11_MODULE(_store, m) {
              [](MooncakeStorePyWrapper &self, const std::string &protocol,
                 const std::string &device_name,
                 size_t mount_segment_size = 1024 * 1024 * 16) {
-                 return self.store_->initAll(protocol, device_name,
-                                             mount_segment_size);
+                return self.store_->initAll(protocol, device_name,
+                                            mount_segment_size);
              })
         .def("mount_segment", &MooncakeStorePyWrapper::mount_segment,
              py::arg("path"), py::arg("size"), py::arg("offset") = 0,
@@ -2968,31 +3085,33 @@ PYBIND11_MODULE(_store, m) {
              py::arg("grace_period_seconds") = 0)
         .def("alloc_from_mem_pool",
              [](MooncakeStorePyWrapper &self, size_t size) {
-                 py::gil_scoped_release release;
-                 return self.store_->alloc_from_mem_pool(size);
+                py::gil_scoped_release release;
+                return self.store_->alloc_from_mem_pool(size);
              })
         .def("get", &mooncake::MooncakeStorePyWrapper::get)
         .def("get_batch", &mooncake::MooncakeStorePyWrapper::get_batch)
         .def("get_offload_rpc_read_count",
              [](MooncakeStorePyWrapper &self) -> int64_t {
-                 auto real_client =
-                     std::dynamic_pointer_cast<RealClient>(self.store_);
-                 return real_client ? real_client->get_offload_rpc_read_count()
-                                    : 0;
+                auto real_client =
+                    std::dynamic_pointer_cast<RealClient>(self.store_);
+                return real_client ? real_client->get_offload_rpc_read_count()
+                                   : 0;
              })
         .def(
             "get_buffer",
             [](MooncakeStorePyWrapper &self, const std::string &key) {
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->get_buffer(key);
+                return client->get_buffer(key);
             },
             py::return_value_policy::take_ownership)
         .def(
             "batch_get_buffer",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_buffer(keys);
+                return client->batch_get_buffer(keys);
             },
             py::return_value_policy::take_ownership)
         .def(
@@ -3039,8 +3158,9 @@ PYBIND11_MODULE(_store, m) {
             "is_exist",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                const ExistOptions &options) {
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->isExist(key, options);
+                return client->isExist(key, options);
             },
             py::arg("key"), py::arg("options") = ExistOptions{},
             "Check if an object exists. Returns 1 if exists, 0 if not "
@@ -3052,11 +3172,21 @@ PYBIND11_MODULE(_store, m) {
             "batch_is_exist",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
-               const ExistOptions &options) {
+               const ExistOptions &options,
+               const py::object &route_hints) {
+                auto route = self.routes(keys.size(), route_hints);
+                auto client = self.store_;
+                if (!client) return std::vector<int>{};
                 py::gil_scoped_release release;
-                return self.store_->batchIsExist(keys, options);
+                if (route.client) {
+                    return route.client->batchIsExistWithRouting(keys, options,
+                                                                 route.hints);
+                }
+                return client->batchIsExist(keys, options);
             },
             py::arg("keys"), py::arg("options") = ExistOptions{},
+            py::kw_only(),
+            py::arg("route_hints") = py::none(),
             "Check if multiple objects exist. When options.prefetch_to_memory "
             "is true (and enable_ssd_prefetch is configured), triggers "
             "best-effort SSD-to-DRAM promotion for keys that only have "
@@ -3134,26 +3264,30 @@ PYBIND11_MODULE(_store, m) {
              "Return 1 when Master enabled DFS, 0 when disabled, or a "
              "negative error code. Does not access DFS storage.")
         .def("get_dfs_info", [](MooncakeStorePyWrapper &self) {
-            auto store = self.store_;
-            if (!store) throw std::runtime_error("Mooncake client is not initialized");
-            DfsInfo info;
-            {
-                py::gil_scoped_release release;
-                info = store->get_dfs_info();
-            }
-            if (info.error_code != 0)
-                throw std::runtime_error("Cannot obtain DFS information: " +
-                                         std::to_string(info.error_code));
-            py::dict result;
-            result["enabled"] = py::bool_(info.enabled);
-            if (info.enabled) {
-                result["root"] = info.root;
-                result["fs_adapter"] = info.fs_adapter;
-            } else {
-                result["root"] = py::none();
-                result["fs_adapter"] = py::none();
-            }
-            return result;
+                auto store = self.store_;
+                if (!store)
+                    throw std::runtime_error(
+                        "Mooncake client is not initialized");
+                DfsInfo info;
+                {
+                    py::gil_scoped_release release;
+                    info = store->get_dfs_info();
+                }
+                if (info.error_code != 0)
+                    throw std::runtime_error(
+                        "Cannot obtain DFS "
+                        "information: " +
+                        std::to_string(info.error_code));
+                py::dict result;
+                result["enabled"] = py::bool_(info.enabled);
+                if (info.enabled) {
+                    result["root"] = info.root;
+                    result["fs_adapter"] = info.fs_adapter;
+                } else {
+                    result["root"] = py::none();
+                    result["fs_adapter"] = py::none();
+                }
+                return result;
         }, "Return the Client's effective DFS settings without filesystem I/O. "
            "For a proxy Client, root is in the RealClient mount namespace.")
         .def("probe_dfs_read", &MooncakeStorePyWrapper::probe_dfs_read,
@@ -3175,8 +3309,9 @@ PYBIND11_MODULE(_store, m) {
              "Atomically update DFS read/write access policy.")
         .def("get_size",
              [](MooncakeStorePyWrapper &self, const std::string &key) {
-                 py::gil_scoped_release release;
-                 return self.store_->getSize(key);
+                auto client = self.read_client();
+                py::gil_scoped_release release;
+                return client->getSize(key);
              })
         .def(
             "get_tensor_with_tp", &MooncakeStorePyWrapper::get_tensor_with_tp,
@@ -3494,8 +3629,9 @@ PYBIND11_MODULE(_store, m) {
                uintptr_t buffer_ptr, size_t size) {
                 // Get data directly into user-provided buffer
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->get_into(key, buffer, size);
+                return client->get_into(key, buffer, size);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
             "Get object data directly into a pre-allocated buffer")
@@ -3514,10 +3650,11 @@ PYBIND11_MODULE(_store, m) {
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
                 }
+                auto store = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->get_into_ranges(buffers, all_keys,
-                                                    all_dst_offsets,
-                                                    all_src_offsets, all_sizes);
+                return store->get_into_ranges(buffers, all_keys,
+                                              all_dst_offsets, all_src_offsets,
+                                              all_sizes);
             },
             py::arg("buffer_ptrs"), py::arg("all_keys"),
             py::arg("all_dst_offsets"), py::arg("all_src_offsets"),
@@ -3538,9 +3675,10 @@ PYBIND11_MODULE(_store, m) {
                 for (const auto &key : keys) {
                     if (seen.insert(key).second) unique_keys.push_back(key);
                 }
+                auto client = self.read_client();
                 py::gil_scoped_release release;
                 return std::make_shared<RangedReadSnapshotPy>(
-                    self.store_, std::move(unique_keys));
+                    std::move(client), std::move(unique_keys));
             },
             py::arg("keys"),
             "Prepare a reusable metadata snapshot for ranged reads")
@@ -3589,8 +3727,9 @@ PYBIND11_MODULE(_store, m) {
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
                 }
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_into(keys, buffers, sizes);
+                return client->batch_get_into(keys, buffers, sizes);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
             "Get object data directly into pre-allocated buffers for "
@@ -3719,7 +3858,7 @@ PYBIND11_MODULE(_store, m) {
             py::arg("config") = ReplicateConfig{})
         .def("get_hostname",
              [](MooncakeStorePyWrapper &self) {
-                 return self.store_->get_hostname();
+                return self.store_->get_hostname();
              })
         .def(
             "batch_put_from_multi_buffers",
@@ -3727,17 +3866,27 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const ReplicateConfig &config,
+               const py::object &route_hints) {
+                auto route = self.routes(keys.size(), route_hints);
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batch_put_from_multi_buffers(
+                if (route.client) {
+                    return route.client
+                        ->batch_put_from_multi_buffers_with_routing(
+                            keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
+                            config, route.hints);
+                }
+                return client->batch_put_from_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes, config);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = ReplicateConfig{}, py::kw_only(),
+            py::arg("route_hints") = py::none(),
             "Put object data directly from multiple pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3747,30 +3896,51 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
-               const ReplicateConfig &config) {
+               const ReplicateConfig &config,
+               const py::object &route_hints) {
+                auto route = self.routes(keys.size(), route_hints);
                 if (!self.is_client_initialized()) {
                     return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
                 }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batch_put_from_multi_buffers_with_policy(
+                if (route.client) {
+                    return route.client
+                        ->batch_put_from_multi_buffers_with_policy_and_routing(
+                            keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
+                            config, route.hints);
+                }
+                return client->batch_put_from_multi_buffers_with_policy(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes, config);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
-            py::arg("config"))
+            py::arg("config"), py::kw_only(),
+            py::arg("route_hints") = py::none())
         .def(
             "batch_get_into_multi_buffers",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
-               bool prefer_alloc_in_same_node = false) {
+               bool prefer_alloc_in_same_node,
+               const py::object &route_hints) {
+                auto route = self.routes(keys.size(), route_hints);
+                auto client = self.store_;
+                if (!client) return std::vector<int>{};
                 py::gil_scoped_release release;
-                return self.store_->batch_get_into_multi_buffers(
+                if (route.client) {
+                    return route.client
+                        ->batch_get_into_multi_buffers_with_routing(
+                            keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
+                            prefer_alloc_in_same_node, route.hints);
+                }
+                return client->batch_get_into_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     prefer_alloc_in_same_node);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
-            py::arg("prefer_alloc_in_same_node") = false,
+            py::arg("prefer_alloc_in_same_node") = false, py::kw_only(),
+            py::arg("route_hints") = py::none(),
             "Get object data directly into multiple pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3796,12 +3966,14 @@ PYBIND11_MODULE(_store, m) {
                bool borrowed_sessions, bool adaptive_source, bool pipeline) {
                 if (!self.is_client_initialized())
                     throw std::runtime_error("Client is not initialized");
+                auto client = self.read_client();
                 std::shared_ptr<mooncake::ReadPlan> plan;
                 {
                     py::gil_scoped_release release;
                     plan = std::make_shared<mooncake::ReadPlan>(
-                        self.store_, std::move(layouts), num_groups, reuse_ranges,
-                        page_wise, borrowed_sessions, adaptive_source, pipeline);
+                        client, std::move(layouts), num_groups, reuse_ranges,
+                        page_wise, borrowed_sessions, adaptive_source,
+                        pipeline);
                 }
                 auto object = py::cast(plan);
                 object.attr("_buffer_owners") = std::move(buffer_owners);
@@ -3821,15 +3993,25 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,
-               const std::vector<std::string> &keys) {
+               const std::vector<std::string> &keys,
+               const py::object &route_hints) {
+                auto route = self.routes(keys.size(), route_hints);
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_start(keys);
+                if (route.client) {
+                    return route.client
+                        ->batch_get_session_start_with_routing(
+                            keys, ReadSourcePolicy::DEFAULT, route.hints)
+                        .codes;
+                }
+                return client->batch_get_session_start(keys);
             },
-            py::arg("keys"),
+            py::arg("keys"), py::kw_only(),
+            py::arg("route_hints") = py::none(),
             "Start a get session: query replicas once and cache them. "
             "Returns SESSION_START_LEASE_EXPIRED (-70702) for an expired query.")
         .def(
@@ -3837,8 +4019,9 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
                 if (!self.is_client_initialized()) return false;
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->all_get_sessions_memory(keys);
+                return client->all_get_sessions_memory(keys);
             },
             py::arg("keys"),
             "Inspect selected active session replicas locally; false for missing, "
@@ -3851,8 +4034,9 @@ PYBIND11_MODULE(_store, m) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_refresh(
+                return client->batch_get_session_refresh(
                     keys, static_cast<mooncake::ReadSourcePolicy>(read_policy));
             },
             py::arg("keys"), py::arg("read_policy") = 0,
@@ -3866,37 +4050,54 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "batch_get_session_start_with_sources",
             [](MooncakeStorePyWrapper &self,
-               const std::vector<std::string> &keys) {
+               const std::vector<std::string> &keys,
+               const py::object &route_hints) {
+                auto route = self.routes(keys.size(), route_hints);
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::pair<std::vector<int>,
                                      std::vector<std::string>>{};
                 }
+                auto client = self.store_;
                 py::gil_scoped_release release;
+                const auto policy = ReadSourcePolicy::DEFAULT;
                 auto result =
-                    self.store_->batch_get_session_start_with_sources(keys);
+                    route.client
+                        ? route.client->batch_get_session_start_with_routing(
+                              keys, policy, route.hints)
+                        : client->batch_get_session_start_with_sources(keys);
                 return std::make_pair(std::move(result.codes),
                                       std::move(result.sources));
             },
-            py::arg("keys"),
+            py::arg("keys"), py::kw_only(),
+            py::arg("route_hints") = py::none(),
             "Start get sessions and return each result with its selected "
             "source; expired queries return SESSION_START_LEASE_EXPIRED (-70702).")
         .def(
             "batch_get_session_start_with_policy",
             [](MooncakeStorePyWrapper &self,
-               const std::vector<std::string> &keys, uint8_t read_policy) {
+               const std::vector<std::string> &keys, uint8_t read_policy,
+               const py::object &route_hints) {
+                auto route = self.routes(keys.size(), route_hints);
                 if (!self.is_client_initialized()) {
                     return std::make_pair(
                         std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)),
                         std::vector<std::string>(keys.size(), "unknown"));
                 }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                auto result = self.store_->batch_get_session_start_with_policy(
-                    keys, static_cast<mooncake::ReadSourcePolicy>(read_policy));
+                const auto policy = static_cast<ReadSourcePolicy>(read_policy);
+                auto result =
+                    route.client
+                        ? route.client->batch_get_session_start_with_routing(
+                              keys, policy, route.hints)
+                        : client->batch_get_session_start_with_policy(keys,
+                                                                      policy);
                 return std::make_pair(std::move(result.codes),
                                       std::move(result.sources));
             },
-            py::arg("keys"), py::arg("read_policy"),
+            py::arg("keys"), py::arg("read_policy"), py::kw_only(),
+            py::arg("route_hints") = py::none(),
             "Start get sessions with a source policy: 0 for default selection, "
             "1 for memory only, or 2 for DFS only. "
             "Returns per-key status codes and selected sources. "
@@ -3910,8 +4111,9 @@ PYBIND11_MODULE(_store, m) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_prefetch(keys);
+                return client->batch_get_session_prefetch(keys);
             },
             py::arg("keys"),
             "Synchronously read DFS objects in active get sessions into "
@@ -3929,8 +4131,9 @@ PYBIND11_MODULE(_store, m) {
                 if (!self.is_client_initialized()) {
                     return std::vector<std::vector<int>>{};
                 }
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_prefetch_batch(requests);
+                return client->batch_get_session_prefetch_batch(requests);
             },
             py::arg("requests"),
             "Prefetch queued requests in one read batch, retaining separate "
@@ -3982,8 +4185,9 @@ PYBIND11_MODULE(_store, m) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_into_multi_buffer_ranges(
+                return client->batch_get_into_multi_buffer_ranges(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     all_src_offsets);
             },
@@ -4000,8 +4204,9 @@ PYBIND11_MODULE(_store, m) {
                     LOG(ERROR) << "Client is not initialized";
                     return -1;
                 }
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_end(keys);
+                return client->batch_get_session_end(keys);
             },
             py::arg("keys"),
             "End a get session and drop cached replica metadata")
@@ -4068,16 +4273,18 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "get_replica_desc",
             [](MooncakeStorePyWrapper &self, const std::string &key) {
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->get_replica_desc(key);
+                return client->get_replica_desc(key);
             },
             py::arg("key"))
         .def(
             "batch_get_replica_desc",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
+                auto client = self.read_client();
                 py::gil_scoped_release release;
-                return self.store_->batch_get_replica_desc(keys);
+                return client->batch_get_replica_desc(keys);
             },
             py::arg("keys"))
         .def(

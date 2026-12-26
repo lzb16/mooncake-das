@@ -16,6 +16,7 @@
 #include <chrono>
 #include <unordered_set>
 
+#include "batch_route_hints.h"
 #include "client_metric.h"
 #include "client_options.h"
 #include "ha/leadership/leader_coordinator.h"
@@ -38,6 +39,8 @@ namespace test {
 class DfsBucketClientTest;
 }
 
+class StoreMetadataClient;
+struct BatchRouteContext;
 class PutOperation;
 class DistributedStorageBackend;
 
@@ -188,6 +191,11 @@ class Client {
         return effective_dfs_config_;
     }
     bool IsDfsEnabled() const { return effective_dfs_config_.has_value(); }
+    // A dedicated backend owns its root binding and metadata lifecycle.
+    // FileStorage can share its data path without creating a Master backend.
+    std::shared_ptr<DistributedStorageBackend> GetDedicatedDfsBackend() const {
+        return client_options_.moonindex ? dfs_storage_backend_ : nullptr;
+    }
     // Preserve unrelated base fields while applying local options and the
     // Master-resolved DFS snapshot captured during Client::Create.
     FileStorageConfig BuildFileStorageConfig(FileStorageConfig base = {}) const;
@@ -333,6 +341,12 @@ class Client {
         const std::vector<std::string>& object_keys,
         const std::string& tenant_id,
         ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
+    std::vector<tl::expected<QueryResult, ErrorCode>> BatchQueryWithRouting(
+        const std::vector<std::string>& keys, ReadSourcePolicy policy,
+        const BatchRouteHints& hints);
+    std::vector<tl::expected<QueryResult, ErrorCode>> BatchQueryWithRouting(
+        const std::vector<std::string>& keys, const std::string& tenant,
+        ReadSourcePolicy policy, const BatchRouteHints& hints);
 
     /**
      * @brief Read-only variant of BatchQuery(); see QueryReadOnly() for the
@@ -459,6 +473,22 @@ class Client {
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target);
+
+    // Routing hints are local to MoonIndex. Empty hints preserve old calls.
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithRouting(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& slices, const ReplicateConfig& config,
+        const BatchRouteHints& hints);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithRouting(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& slices, const ReplicateConfig& config,
+        const WriteBufferStager& stager, bool group_by_target,
+        const BatchRouteHints& hints);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithPolicyAndRouting(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& slices, const ReplicateConfig& config,
+        const WriteBufferStager& stager, bool group_by_target,
+        const BatchRouteHints& hints);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
@@ -681,6 +711,9 @@ class Client {
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
         const std::vector<std::string>& keys,
         ReadSourcePolicy source_policy = ReadSourcePolicy::DEFAULT);
+    std::vector<tl::expected<bool, ErrorCode>> BatchIsExistWithRouting(
+        const std::vector<std::string>& keys, ReadSourcePolicy policy,
+        const BatchRouteHints& hints);
     // Read-only typed existence check; does not grant leases, update
     // get/cache-hit metrics, or trigger promotion or dynamic replication.
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExistByReplicaType(
@@ -1241,6 +1274,23 @@ class Client {
         bool group_by_target);
 
     friend class test::DfsBucketClientTest;
+    friend class StoreMetadataClient;
+    friend class RealClient;
+    void StopMissingReports();
+
+    tl::expected<void, ErrorCode> PutImpl(const ObjectKey& key,
+                                          std::vector<Slice>& slices,
+                                          const ReplicateConfig& config);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutImpl(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithPolicyImpl(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target);
 
     /**
      * @brief Internal helper functions for initialization and data transfer
@@ -1363,7 +1413,8 @@ class Client {
         const std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config);
     void StartBatchPut(std::vector<PutOperation>& ops,
-                       const ReplicateConfig& config);
+                       const ReplicateConfig& config,
+                       const BatchRouteContext* route = nullptr);
     void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops);
     void ComputePutObjectChecksum(PutOperation& op,
                                   const std::vector<Slice>& slices,
@@ -1527,6 +1578,7 @@ class Client {
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
     MasterClient master_client_;
+    std::unique_ptr<StoreMetadataClient> metadata_client_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;

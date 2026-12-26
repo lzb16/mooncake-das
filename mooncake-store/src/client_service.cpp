@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "store_metadata.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_root_identity.h"
 
@@ -787,6 +788,7 @@ Client::Client(const std::string& local_hostname,
     if (!options.Validate(false)) {
         throw std::invalid_argument("Invalid Client DFS execution options");
     }
+    metadata_client_ = StoreMetadataClient::Create(*this, client_options);
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -816,7 +818,10 @@ Client::Client(const std::string& local_hostname,
     }
 }
 
+void Client::StopMissingReports() { metadata_client_->StopMissingReports(); }
+
 Client::~Client() {
+    StopMissingReports();
     StopDfsWritesAndBufferLogging();
 
     // The I/O observer holds the metric by value, not `this`, so a late
@@ -1668,9 +1673,14 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         transfer_engine && metadata_connstring.empty()
             ? transfer_engine->getMetadataConnectionString()
             : metadata_connstring;
-    auto client = std::shared_ptr<Client>(
-        new Client(local_hostname, resolved_metadata, protocol, labels,
-                   tenant_id, options, runtime));
+    std::shared_ptr<Client> client;
+    try {
+        client.reset(new Client(local_hostname, resolved_metadata, protocol,
+                                labels, tenant_id, options, runtime));
+    } catch (const std::invalid_argument& e) {
+        LOG(ERROR) << "Invalid client configuration: " << e.what();
+        return std::nullopt;
+    }
     if (!nof_initiator) {
         // nullptr means "use the process default", not "disable NoF" —
         // existing callers keep the pre-parameter behavior. Explicit disable
@@ -1693,7 +1703,8 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     }
     const auto& config = *config_response;
     const auto& master_dfs_config = config.dfs_config.value();
-    if (master_dfs_config.enabled &&
+    if (client->metadata_client_->dfs().master_managed &&
+        master_dfs_config.enabled &&
         !client->ApplyMasterDfsConfig(master_dfs_config))
         return std::nullopt;
     if (config.fsdir.empty()) {
@@ -1836,14 +1847,14 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto result = master_client_.GetReplicaList(object_key);
+    auto result = metadata_client_->GetReplicaList(object_key);
     if (!result) {
         return tl::unexpected(result.error());
     }
+    const auto expiry = metadata_client_->LeaseTimeout(start_time, *result);
     return tl::expected<QueryResult, ErrorCode>(
-        tl::in_place, std::move(result.value().replicas),
-        start_time + std::chrono::milliseconds(result.value().lease_ttl_ms),
-        result.value().object_checksum, result.value().resolved_tenant_id);
+        tl::in_place, std::move(result->replicas), expiry,
+        result->object_checksum, result->resolved_tenant_id);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
@@ -1869,10 +1880,22 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id,
     ReadSourcePolicy source_policy) {
+    return BatchQueryWithRouting(object_keys, tenant_id, source_policy, {});
+}
+
+StoreMetadataClient::Results<QueryResult> Client::BatchQueryWithRouting(
+    const std::vector<std::string>& keys, ReadSourcePolicy policy,
+    const BatchRouteHints& hints) {
+    return BatchQueryWithRouting(keys, tenant_id(), policy, hints);
+}
+
+StoreMetadataClient::Results<QueryResult> Client::BatchQueryWithRouting(
+    const std::vector<std::string>& object_keys, const std::string& tenant_id,
+    ReadSourcePolicy source_policy, const BatchRouteHints& hints) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id,
-                                                       source_policy);
+    auto response = metadata_client_->BatchGetReplicaListWithRouting(
+        object_keys, tenant_id, source_policy, hints);
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -1890,12 +1913,12 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     results.reserve(response.size());
     for (size_t i = 0; i < response.size(); ++i) {
         if (response[i]) {
-            results.emplace_back(
-                tl::in_place, std::move(response[i].value().replicas),
-                start_time +
-                    std::chrono::milliseconds(response[i].value().lease_ttl_ms),
-                response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id);
+            auto& reply = *response[i];
+            const auto expiry =
+                metadata_client_->LeaseTimeout(start_time, reply);
+            results.emplace_back(tl::in_place, std::move(reply.replicas),
+                                 expiry, reply.object_checksum,
+                                 reply.resolved_tenant_id);
         } else {
             results.emplace_back(tl::unexpected(response[i].error()));
         }
@@ -2034,14 +2057,7 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
-    auto result = GetImpl(object_key, query_result, slices);
-    if (result || result.error() != ErrorCode::DFS_STALE_HANDLE) return result;
-    auto refreshed = Query(object_key);
-    if (!refreshed) return tl::make_unexpected(refreshed.error());
-    auto retry = PrepareDfsReadRetry(query_result, *refreshed);
-    if (!retry) return tl::unexpected(retry.error());
-    // Exactly one retry with a fresh lease, preserving the caller's read view.
-    return GetImpl(object_key, *retry, slices);
+    return metadata_client_->Get(object_key, query_result, slices);
 }
 
 tl::expected<void, ErrorCode> Client::GetImpl(const std::string& object_key,
@@ -2072,15 +2088,9 @@ tl::expected<void, ErrorCode> Client::GetImpl(const std::string& object_key,
     }
 
     if (replica.is_dfs_replica() && err == ErrorCode::FILE_NOT_FOUND) {
-        const std::vector<DfsMissingBucketReport> reports{{
-            replica.get_dfs_descriptor().shard_idx}};
-        const auto invalidation_results =
-            master_client_.BatchInvalidateDfsBuckets(reports);
-        if (invalidation_results.size() != 1 ||
-            !invalidation_results.front()) {
-            LOG(WARNING) << "Failed to report missing DFS bucket "
-                         << reports.front().bucket_id;
-        }
+        metadata_client_->ReportMissing(
+            {{object_key, replica.get_dfs_descriptor(), {}, nullptr}},
+            {tl::unexpected(err)});
     }
 
     // Release the cache block after transfer completes (memcpy is done)
@@ -2388,6 +2398,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     auto results =
         BatchGetImpl(object_keys, query_results, batched_slices,
                      prefer_alloc_in_same_node, dfs_buffer_owners, group_by_target);
+    if (!metadata_client_->dfs().retry_stale_reads) return results;
     std::vector<std::string> retry_keys;
     std::vector<size_t> retry_indices;
     for (size_t i = 0; i < results.size(); ++i) {
@@ -2444,7 +2455,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
     std::vector<std::vector<Slice>>& batched_slices,
     bool prefer_alloc_in_same_node,
     const std::vector<std::shared_ptr<void>>* dfs_buffer_owners, bool group_by_target) {
-    if (!transfer_submitter_) {
+    const auto plan = metadata_client_->PlanRead(
+        query_results, prefer_alloc_in_same_node,
+        transfer_submitter_ != nullptr);
+    if (!plan.ready) {
         LOG(ERROR) << "TransferSubmitter not initialized";
         std::vector<tl::expected<void, ErrorCode>> results;
         results.reserve(object_keys.size());
@@ -2485,7 +2499,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
         }
         return results;
     }
-    if (prefer_alloc_in_same_node) {
+    if (plan.same_node) {
         auto results = BatchGetWhenPreferSameNode(
             object_keys, query_results, batched_slices);
         auto now = std::chrono::steady_clock::now();
@@ -2580,6 +2594,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
             dfs_read_requests.push_back(
                 DfsReadRequest{key, desc, object_slices,
                                std::move(buffer_owner)});
+            if (!metadata_client_->dfs().master_managed &&
+                !metadata_client_->PrepareDfsIo(
+                    dfs_read_requests.back().descriptor)) {
+                dfs_read_requests.pop_back();
+                results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
             dfs_read_indices.push_back(i);
             dfs_read_replicas.push_back(replica);
             continue;
@@ -2662,7 +2683,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
         auto* dfs_metric = GetDfsMetricPtr();
         const auto dfs_read_start = std::chrono::steady_clock::now();
         auto dfs_results = dfs_storage_backend_->BatchRead(dfs_read_requests);
-        std::vector<DfsMissingBucketReport> missing_bucket_reports;
         const auto dfs_read_latency_us = elapsed_us_since(dfs_read_start);
         int64_t dfs_success_keys = 0;
         uint64_t dfs_success_bytes = 0;
@@ -2685,14 +2705,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
                 const auto& request = dfs_read_requests[i];
                 if (!dfs_results[i]) {
                     RecordServiceReadFailure(ReplicaType::DFS);
-                    if (dfs_results[i].error() == ErrorCode::FILE_NOT_FOUND) {
-                        if (missing_bucket_reports.empty()) {
-                            missing_bucket_reports.reserve(
-                                dfs_read_requests.size());
-                        }
-                        missing_bucket_reports.push_back(
-                            DfsMissingBucketReport{request.descriptor.shard_idx});
-                    }
                     LOG(WARNING) << "DFS read failed, action=batch_read, key="
                                  << request.key
                                  << ", offset=" << request.descriptor.offset
@@ -2716,9 +2728,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
                 // distinguishable.
                 ++dfs_success_keys;
                 dfs_success_bytes += request.descriptor.object_size;
-                auto checksum_result = VerifyObjectChecksum(
-                    request.key, request.slices, request.descriptor.object_size,
-                    query_results[index].object_checksum);
+                auto checksum_result = metadata_client_->VerifyRead(
+                    request, query_results[index].object_checksum);
                 if (!checksum_result) {
                     RecordServiceReadFailure(ReplicaType::DFS);
                     if (dfs_metric) {
@@ -2730,42 +2741,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
                 }
                 results[index] = {};
             }
-            if (!missing_bucket_reports.empty()) {
-                std::sort(
-                    missing_bucket_reports.begin(), missing_bucket_reports.end(),
-                    [](const auto& lhs, const auto& rhs) {
-                        return lhs.bucket_id < rhs.bucket_id;
-                    });
-                missing_bucket_reports.erase(
-                    std::unique(missing_bucket_reports.begin(),
-                                missing_bucket_reports.end(),
-                                [](const auto& lhs, const auto& rhs) {
-                                    return lhs.bucket_id == rhs.bucket_id;
-                                }),
-                    missing_bucket_reports.end());
-                const auto invalidation_results =
-                    master_client_.BatchInvalidateDfsBuckets(
-                        missing_bucket_reports);
-                if (invalidation_results.size() !=
-                    missing_bucket_reports.size()) {
-                    LOG(WARNING)
-                        << "DFS bucket invalidation response size mismatch: "
-                        << "expected " << missing_bucket_reports.size()
-                        << ", got "
-                        << invalidation_results.size();
-                }
-                const size_t result_count = std::min(
-                    invalidation_results.size(), missing_bucket_reports.size());
-                for (size_t i = 0; i < result_count; ++i) {
-                    if (!invalidation_results[i]) {
-                        LOG(WARNING)
-                            << "Failed to invalidate missing DFS bucket: "
-                            << missing_bucket_reports[i].bucket_id
-                            << ", error: "
-                            << toString(invalidation_results[i].error());
-                    }
-                }
-            }
+            metadata_client_->ReportMissing(dfs_read_requests, dfs_results);
         }
         if (dfs_metric && dfs_success_keys > 0) {
             dfs_metric->ObserveRead(dfs_success_keys,
@@ -2894,6 +2870,12 @@ bool Client::RedirectToHotCache(const std::string& key,
 tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
                                           std::vector<Slice>& slices,
                                           const ReplicateConfig& config) {
+    return metadata_client_->Put(key, slices, config);
+}
+
+tl::expected<void, ErrorCode> Client::PutImpl(const ObjectKey& key,
+                                              std::vector<Slice>& slices,
+                                              const ReplicateConfig& config) {
     ReplicateConfig client_cfg = AttachConfig(config);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -3160,6 +3142,9 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
     ReplicateConfig client_cfg = AttachConfig(config);
+    if (!metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -3660,7 +3645,8 @@ void Client::healDanglingLocalDiskBatchStarts(
 }
 
 void Client::StartBatchPut(std::vector<PutOperation>& ops,
-                           const ReplicateConfig& base_config) {
+                           const ReplicateConfig& base_config,
+                           const BatchRouteContext* route) {
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -3707,8 +3693,26 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         active_config = base_config.ForKeySubset(active_indices);
     }
     const auto& config = active_config ? *active_config : base_config;
-    auto start_responses =
-        master_client_.BatchPutStart(keys, slice_lengths, config);
+    // Both positions and configuration now refer to the compact batch.
+    // Project the original runs even when there are no per-key Store hints.
+    auto start = [&](const ReplicateConfig& cfg) {
+        if (!route) {
+            return metadata_client_->BatchPutStart(keys, slice_lengths, cfg);
+        }
+        if (route->hints.empty() || active_indices.size() == ops.size()) {
+            return metadata_client_->BatchPutStartWithRouting(
+                keys, slice_lengths, cfg, *route);
+        }
+        auto subset =
+            ProjectBatchRouteHints(route->hints, ops.size(), active_indices);
+        if (!subset) {
+            return StoreMetadataClient::Results<StoreMetadataClient::Replicas>(
+                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        }
+        return metadata_client_->BatchPutStartWithRouting(
+            keys, slice_lengths, cfg, {*subset, route->snapshot});
+    };
+    auto start_responses = start(config);
 
     // Ensure response size matches request size
     if (start_responses.size() != active_indices.size()) {
@@ -3762,8 +3766,10 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         }
     }
 
-    healDanglingLocalDiskBatchStarts(ops, active_indices, already_exists, keys,
-                                     slice_lengths, config);
+    if (metadata_client_->dfs().MasterOwnsWrite(config)) {
+        healDanglingLocalDiskBatchStarts(ops, active_indices, already_exists,
+                                         keys, slice_lengths, config);
+    }
     for (size_t i : already_exists) {
         auto& op = ops[active_indices[i]];
         if (!op.IsResolved() && op.replicas.empty()) {
@@ -4298,7 +4304,7 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert,
     const bool async_write =
         allow_async && backend &&
         backend->GetAllocatorType() == DfsAllocatorType::BUCKET;
-    if (!async_write) {
+    if (!async_write || !metadata_client_->dfs().split_writes) {
         std::vector<size_t> all_indices(ops.size());
         std::iota(all_indices.begin(), all_indices.end(), 0);
         SubmitDfsWriteChunk(ops, all_indices, is_upsert, allow_async, deadline,
@@ -5017,6 +5023,47 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    return metadata_client_->BatchPut(keys, batched_slices, config, stager,
+                                      group_by_target, false);
+}
+
+StoreMetadataClient::Results<void> StoreMetadataClient::SubmitDfsOnly(
+    const Keys& keys, const Buffers& slices, const ReplicateConfig& config,
+    const BatchRouteContext& route) {
+    auto ops = client_.CreatePutOperations(keys, slices, config);
+    client_.StartBatchPut(ops, config, &route);
+    client_.SubmitDfsWrites(ops);
+    FinishStaging(ops);
+    return client_.CollectResults(ops);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithRouting(
+    const std::vector<ObjectKey>& keys, StoreMetadataClient::Buffers& slices,
+    const ReplicateConfig& config, const BatchRouteHints& hints) {
+    return BatchPutWithRouting(keys, slices, config, {}, false, hints);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithRouting(
+    const std::vector<ObjectKey>& keys, StoreMetadataClient::Buffers& slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager, bool group,
+    const BatchRouteHints& hints) {
+    return metadata_client_->BatchPutWithRouting(keys, slices, config, stager,
+                                                 group, false, hints);
+}
+
+StoreMetadataClient::Results<void> Client::BatchPutWithPolicyAndRouting(
+    const std::vector<ObjectKey>& keys, StoreMetadataClient::Buffers& slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager, bool group,
+    const BatchRouteHints& hints) {
+    return metadata_client_->BatchPutWithRouting(keys, slices, config, stager,
+                                                 group, true, hints);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutImpl(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -5081,6 +5128,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicy(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target) {
+    return metadata_client_->BatchPut(keys, batched_slices, config, stager,
+                                      group_by_target, true);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithPolicyImpl(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
@@ -5185,6 +5241,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
+    if (!metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices, client_cfg);
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
@@ -5234,6 +5293,9 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
         client_cfg.preferred_segment = local_hostname_;
     }
 
+    if (!metadata_client_->dfs().MasterOwnsWrite(client_cfg)) {
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
+    }
     std::vector<std::vector<Slice>> batched_slices(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         batched_slices[i] = {Slice{nullptr, object_sizes[i]}};
@@ -5695,8 +5757,7 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
 }
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
-    auto result = master_client_.ExistKey(key);
-    return result;
+    return metadata_client_->ExistKey(key);
 }
 
 tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
@@ -5706,11 +5767,18 @@ tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     const std::vector<std::string>& keys, ReadSourcePolicy source_policy) {
+    return BatchIsExistWithRouting(keys, source_policy, {});
+}
+
+std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExistWithRouting(
+    const std::vector<std::string>& keys, ReadSourcePolicy source_policy,
+    const BatchRouteHints& hints) {
     if (!IsValidReadSourcePolicy(source_policy)) {
         return std::vector<tl::expected<bool, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    auto response = master_client_.BatchExistKey(keys, source_policy);
+    auto response =
+        metadata_client_->BatchExistKeyWithRouting(keys, source_policy, hints);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
@@ -5914,6 +5982,10 @@ void Client::SetDfsStorageBackend(
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend,
     const std::string& /*descriptor_root_dir*/) {
+    if (!metadata_client_->dfs().master_managed) {
+        LOG(ERROR) << "Cannot replace a dedicated DFS backend";
+        return;
+    }
     if (backend) {
         backend->SetBatchTimeoutFixedMs(GetDfsBatchTimeoutFixedMs());
         backend->SetMasterEpochProvider(
@@ -6879,6 +6951,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
             results[i] = tl::unexpected(ErrorCode::INVALID_REPLICA);
             continue;
         }
+        if (!metadata_client_->dfs().range_reads) {
+            results[i] = tl::unexpected(ErrorCode::NOT_SUPPORTED);
+            continue;
+        }
         if (!dfs_storage_backend_) {
             LOG(ERROR) << "DFS backend is not initialized";
             results[i] = tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -7538,7 +7614,7 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExistByReplicaType(
     const std::vector<std::string>& keys, ReplicaType replica_type) {
     auto response =
-        master_client_.BatchExistKeyByReplicaType(keys, replica_type);
+        metadata_client_->BatchExistKeyByReplicaType(keys, replica_type);
 
     if (response.size() != keys.size()) {
         LOG(ERROR) << "BatchExistKeyByReplicaType response size mismatch. "
@@ -7834,7 +7910,8 @@ void Client::SubmitDfsWriteChunk(
     // No End may run until the foreground CRC is ready, even if DFS I/O
     // finishes before the memory replicas are finalized.
     bool checksums_ready = true;
-    for (size_t i = 0; i < op_indices.size(); ++i) {
+    const bool compute_crc = metadata_client_->dfs().foreground_checksum;
+    for (size_t i = 0; compute_crc && i < op_indices.size(); ++i) {
         auto& op = ops[op_indices[i]];
         ComputePutObjectChecksum(op, context->slices[i], true);
         context->object_checksums[i] = op.object_checksum;

@@ -163,6 +163,8 @@ DistributedStorageBackend::DistributedStorageBackend(
 }
 
 DistributedStorageBackend::~DistributedStorageBackend() {
+    // Cancel and drain dedicated bucket sweeps before adapter teardown.
+    bucket_resolver_.reset();
     for (auto& [_, shard] : shard_files_) {
         if (shard && fs_adapter_) {
             const int write_fd = shard->write_fd.load();
@@ -278,6 +280,9 @@ DistributedStorageBackend::ResolveTarget(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    if (bucket_resolver_) {
+        return bucket_resolver_->Resolve(descriptor, for_read, prefer_direct);
+    }
     // Read and write each have a dedicated handle type. Direct (O_DIRECT) reads
     // are always their own fd. Buffered reads share the write handle unless the
     // POSIX write context is on, because that mode stamps the write fd with an
@@ -537,7 +542,8 @@ DistributedStorageBackend::BatchWrite(
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWriteBlocking(
     const std::vector<DfsWriteRequest>& requests,
-    DfsWriteStageTimings* timings) {
+    DfsWriteStageTimings* const timings,
+    std::chrono::steady_clock::time_point deadline) {
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
     if (timings != nullptr) {
         *timings = DfsWriteStageTimings{};
@@ -645,7 +651,7 @@ DistributedStorageBackend::BatchWriteBlocking(
         if (timings != nullptr) {
             timings->epoch_validate_us = stage_us();
         }
-        return BatchWriteBucket(requests, timings);
+        return BatchWriteBucket(requests, timings, deadline);
     }
     auto validated = ValidateRootIdentity();
     if (!validated) {
@@ -1070,9 +1076,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         base_timeout_ms, total_bytes,
         batch_timeout_fixed_ms_.load(std::memory_order_acquire));
     const auto admission_deadline =
-        base_timeout_ms == 0
-            ? std::chrono::steady_clock::time_point::max()
-            : DfsIoDeadlineFromNow(timeout_ms);
+        base_timeout_ms == 0 ? std::chrono::steady_clock::time_point::max()
+                             : DfsIoDeadlineFromNow(timeout_ms);
     const ErrorCode admission_result =
         AcquireInflightReadUntil(inflight_bytes, admission_deadline);
     if (admission_result != ErrorCode::OK) {

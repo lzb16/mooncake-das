@@ -1,0 +1,189 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <string_view>
+#include <unordered_map>
+
+#include "batch_route_hints.h"
+#include "moonindex/router.h"
+#include "rpc_types.h"
+
+namespace mooncake {
+
+class MasterClient;
+class ThreadPool;
+class QueryResult;
+class DistributedStorageBackend;
+struct DfsReadRequest;
+struct DfsWriteRequest;
+struct EffectiveDfsConfig;
+
+struct MoonIndexSetup;
+
+// Each client binds its own initialized POSIX backend at construction.
+struct MoonIndexOptions {
+    std::shared_ptr<moonindex::ServerRouter> router;
+    std::shared_ptr<DistributedStorageBackend> backend;
+    uint64_t capacity = 0;
+    uint64_t alignment = 0;
+    uint32_t timeout_ms = 0;
+    std::string routing_namespace = "default";
+    std::shared_ptr<const MoonIndexSetup> setup{};
+};
+
+// L4-only adapter for the Store client.
+class MoonIndexClient : public std::enable_shared_from_this<MoonIndexClient> {
+   public:
+    template <typename T>
+    using Results = std::vector<tl::expected<T, ErrorCode>>;
+    using Keys = std::vector<std::string>;
+    using Replicas = std::vector<Replica::Descriptor>;
+
+    MoonIndexClient(std::shared_ptr<moonindex::ServerRouter> router,
+                    UUID client_id, uint64_t capacity, uint64_t alignment,
+                    uint32_t timeout_ms);
+    MoonIndexClient(std::shared_ptr<moonindex::ServerRouter> router,
+                    UUID client_id, uint64_t capacity, uint64_t alignment,
+                    uint32_t timeout_ms, std::string routing_namespace);
+
+    Results<Replicas> BatchPutStart(
+        const Keys& keys,
+        const std::vector<std::vector<uint64_t>>& slice_lengths,
+        const ReplicateConfig& config);
+    Results<GetReplicaListResponse> BatchGetReplicaList(
+        const Keys& keys, const std::string& tenant_id,
+        ReadSourcePolicy policy = ReadSourcePolicy::DFS_ONLY);
+    Results<bool> BatchExistKey(
+        const Keys& keys,
+        ReadSourcePolicy policy = ReadSourcePolicy::DFS_ONLY);
+
+    // Hints only affect local routing. Empty hints use the full key.
+    Results<Replicas> BatchPutStartWithRouting(
+        const Keys& keys,
+        const std::vector<std::vector<uint64_t>>& slice_lengths,
+        const ReplicateConfig& config, const BatchRouteHints& hints);
+    Results<GetReplicaListResponse> BatchGetReplicaListWithRouting(
+        const Keys& keys, const std::string& tenant, ReadSourcePolicy policy,
+        const BatchRouteHints& hints);
+    Results<bool> BatchExistKeyWithRouting(const Keys& keys,
+                                           ReadSourcePolicy policy,
+                                           const BatchRouteHints& hints);
+    [[nodiscard]] Results<void> BatchPutEndV2(
+        const std::vector<ObjectMetaV2>& items, ReplicaType type,
+        const UUID& dfs_epoch);
+    [[nodiscard]] Results<void> BatchPutRevokeV2(
+        const std::vector<RevokeObjectMetaV2>& items, ReplicaType type,
+        const UUID& dfs_epoch);
+
+    // One instance per allocation batch. Stage the same V2 groups as
+    // MasterClient. The first Flush or Finish sends the staged actions.
+    class PutCompletion {
+       public:
+        PutCompletion(const MoonIndexClient& client, const Keys& keys,
+                      const std::vector<DistributedFSDescriptor>& locations);
+        PutCompletion(const PutCompletion&) = delete;
+        PutCompletion& operator=(const PutCompletion&) = delete;
+
+        void BatchPutEndV2(const std::vector<ObjectMetaV2>& metas,
+                           ReplicaType type, const UUID& epoch);
+        void BatchPutRevokeV2(const std::vector<RevokeObjectMetaV2>& metas,
+                              ReplicaType type, const UUID& epoch);
+        // The result order is the allocation order, not the callback order.
+        enum class State { NotSent, Confirmed, Unknown };
+        struct Outcome {
+            ErrorCode error = ErrorCode::INVALID_PARAMS;
+            State state = State::NotSent;
+        };
+        const std::vector<Outcome>& outcomes() const { return outcomes_; }
+        [[nodiscard]] ErrorCode Flush();
+        void Finish(size_t& end_ok, size_t& revoke_ok, size_t& end_failed,
+                    size_t& revoke_failed);
+
+       private:
+        ErrorCode SendGroups();
+        void Add(const std::string& key, uint64_t generation, ReplicaType type,
+                 const UUID& epoch, moonindex::PutAction action,
+                 std::optional<uint64_t> checksum);
+
+        std::shared_ptr<moonindex::ServerRouter> router_;
+        struct Item {
+            std::string key;
+            UUID owner;
+            uint64_t generation;
+            std::optional<moonindex::PutAction> action;
+            std::optional<uint64_t> checksum;
+        };
+        moonindex::ChannelContext context_;
+        uint32_t timeout_ms_;
+        std::vector<Item> items_;
+        std::vector<Outcome> outcomes_;
+        // Views remain stable after construction.
+        std::unordered_map<std::string_view, size_t> pending_;
+        bool valid_ = true;
+        std::atomic<bool> sealed_{false};
+    };
+
+    [[nodiscard]] Results<moonindex::Verify> BatchInvalidateDfsBucketsV2(
+        const moonindex::Reports& reports, const UUID& dfs_epoch);
+
+    Results<GetReplicaListResponse> Query(MasterClient& master,
+                                          const Keys& keys,
+                                          const std::string& tenant,
+                                          ReadSourcePolicy policy);
+    Results<bool> Exist(MasterClient& master, const Keys& keys,
+                        ReadSourcePolicy policy);
+    Results<GetReplicaListResponse> QueryWithRouting(
+        MasterClient& master, const Keys& keys, const std::string& tenant,
+        ReadSourcePolicy policy, const BatchRouteHints& hints);
+    Results<bool> ExistWithRouting(MasterClient& master, const Keys& keys,
+                                   ReadSourcePolicy policy,
+                                   const BatchRouteHints& hints);
+    Results<void> BatchPut(
+        ReplicateConfig config, size_t count, bool ready,
+        const std::function<Results<void>(const ReplicateConfig&)>& put);
+    bool AttachStorage(DistributedStorageBackend& backend,
+                       EffectiveDfsConfig* effective = nullptr);
+    static bool SameBucketCreator(const DistributedFSDescriptor& left,
+                                  const DistributedFSDescriptor& right);
+    static bool OnlyDfs(const std::vector<QueryResult>& queries);
+    static void ChecksumWrites(
+        const std::vector<DfsWriteRequest>& requests,
+        std::vector<std::optional<uint64_t>>& checksums);
+    static tl::expected<void, ErrorCode> VerifyRead(
+        const DfsReadRequest& request, std::optional<uint64_t> expected);
+
+    // Per client. Other clients can still use the same router.
+    void StopMissingReports() { reports_ = ReportState::Stopped; }
+    void ReportMissing(const std::vector<DfsReadRequest>& requests,
+                       const Results<void>& results, ThreadPool& pool);
+    uint64_t alignment() const { return context_.layout.alignment; }
+
+   private:
+    friend class MoonIndexMetadataClient;
+    using Snapshot = std::shared_ptr<const moonindex::RoutingSnapshot>;
+    Results<Replicas> StartOnSnapshot(
+        const Keys& keys, const std::vector<std::vector<uint64_t>>& lengths,
+        const ReplicateConfig& config, const BatchRouteHints& hints,
+        const Snapshot& snapshot);
+    Results<GetReplicaListResponse> GetOnSnapshot(const Keys& keys,
+                                                  const std::string& tenant,
+                                                  ReadSourcePolicy policy,
+                                                  const BatchRouteHints& hints,
+                                                  const Snapshot& snapshot);
+    Results<bool> ExistOnSnapshot(const Keys& keys, ReadSourcePolicy policy,
+                                  const BatchRouteHints& hints,
+                                  const Snapshot& snapshot);
+    struct BucketFiles;
+    void Revoke(Keys keys, std::vector<DistributedFSDescriptor> locations,
+                ThreadPool& pool);
+    std::shared_ptr<moonindex::ServerRouter> router_;
+    moonindex::ChannelContext context_;
+    uint32_t timeout_ms_;
+    const std::string routing_namespace_;
+    enum class ReportState { Idle, Pending, Stopped };
+    std::atomic<ReportState> reports_{ReportState::Idle};
+    void FinishReports();
+};
+
+}  // namespace mooncake
