@@ -175,8 +175,8 @@ class RpcChannel final : public Channel {
             return Errors<QueryResponse>(count, reply->status);
         }
         if (reply->items.size() != count) return Malformed();
-        // The reader measures from before lookup. Never treat absolute
-        // server Unix seconds as the client's remaining lease duration.
+        // Preserve the wire field for interoperability. It does not set
+        // the immutable bucket's DFS I/O deadline.
         const auto ttl = reply->read_protection_window_ms;
         Batch<QueryResponse> results;
         results.reserve(count);
@@ -260,7 +260,7 @@ class RpcChannel final : public Channel {
         if (epoch == UUID{} || tenant != "default") return results;
         BatchInvalidateDfsBucketsRequest request;
         request.client_id = UuidToString(client.client_id);
-        request.reason = "dfs_read_missing_before_lease_deadline";
+        request.reason = "dfs_read_missing";
         const auto owner = ServerEpochBytes(epoch);
         std::vector<size_t> indices;
         for (size_t i = 0; i < reports.size(); ++i) {

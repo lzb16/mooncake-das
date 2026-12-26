@@ -227,7 +227,7 @@ class MockServer {
     BatchInvalidateDfsBucketsResponse Missing(
         const BatchInvalidateDfsBucketsRequest& req) {
         EXPECT_EQ(req.client_id, UuidToString(kReader));
-        EXPECT_FALSE(req.reason.empty());
+        EXPECT_EQ(req.reason, "dfs_read_missing");
         std::unique_lock lock(mutex);
         ++record.feedback;
         record.reports = req.reports;
@@ -380,14 +380,14 @@ TEST_F(RpcChannelTest, M01OrderedStartGetExist) {
     EXPECT_EQ(server.exists.load(), 1);
 }
 
-TEST_F(RpcChannelTest, WindowCanOnlyShortenLocalReadProtection) {
+TEST_F(RpcChannelTest, PreservesCompatibleReadWindowField) {
     for (uint64_t ttl : {1u, 5000u, 25000u, 60000u, UINT32_MAX}) {
         server.window_ms = ttl;
         const auto read = Lookup();
         ASSERT_EQ(read.size(), 3u);
         for (auto i : {0, 2}) {
             ASSERT_TRUE(read[i]);
-            EXPECT_EQ(read[i]->lease_ttl_ms, std::min<uint64_t>(ttl, 25000));
+            EXPECT_EQ(read[i]->lease_ttl_ms, ttl);
         }
         EXPECT_EQ(read[1].error(), E::OBJECT_NOT_FOUND);
     }
@@ -979,7 +979,7 @@ TEST_F(RpcChannelTest, MalformedV2RepliesAreNotSuccess) {
     EXPECT_EQ(server.Calls().feedback, 2);
 }
 
-TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndSkipsExpiredRequests) {
+TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndFiltersNonMissingErrors) {
     MockServer second;
     second.owner = kNext;
     ASSERT_TRUE(second.Start());
@@ -991,26 +991,26 @@ TEST_F(RpcChannelTest, FeedbackGroupsByOwnerAndSkipsExpiredRequests) {
         request.descriptor.file_path =
             FormatServerEpoch(ServerEpochBytes(id)).value();
         request.descriptor.shard_idx = bucket;
-        request.read_deadline = Clock::now() + 10s;
         return request;
     };
-    auto expired = make(kOwner, 9);
-    expired.read_deadline = Clock::now() - 1s;
     const auto missing = tl::make_unexpected(E::FILE_NOT_FOUND);
     const auto stale = tl::make_unexpected(E::DFS_STALE_HANDLE);
     ThreadPool workers(1);
     api->ReportMissing({make(kOwner, 7), make(kNext, 7), make(kOwner, 7),
-                        expired, make(kOwner, 10), make(kOwner, 8)},
+                        make(kOwner, 9), make(kOwner, 10), make(kOwner, 8)},
                        {missing, missing, missing, missing, stale,
                         tl::make_unexpected(E::CHECKSUM_MISMATCH)},
                        workers);
     workers.stop();
-    for (auto* service : {&server, &second}) {
-        auto calls = service->Calls();
-        EXPECT_EQ(calls.feedback, 1);
-        ASSERT_EQ(calls.reports.size(), 1u);
-        EXPECT_EQ(calls.reports[0].bucket_id, 7);
-    }
+    const auto first = server.Calls();
+    EXPECT_EQ(first.feedback, 1);
+    ASSERT_EQ(first.reports.size(), 2u);
+    EXPECT_EQ(first.reports[0].bucket_id, 7);
+    EXPECT_EQ(first.reports[1].bucket_id, 9);
+    const auto other = second.Calls();
+    EXPECT_EQ(other.feedback, 1);
+    ASSERT_EQ(other.reports.size(), 1u);
+    EXPECT_EQ(other.reports[0].bucket_id, 7);
 }
 
 }  // namespace

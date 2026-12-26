@@ -78,7 +78,7 @@ Client 仅订阅 `servers/`，完全不感知或发现 `gc_leader`。
 | `BatchPut` 后台写盘完成 | `BatchPutEnd` | 固定发回原分配进程（核对同代 UUID），逐项执行 `END` 发布或 `REVOKE` 撤回 |
 | `BatchQuery`、`BatchGet` | `BatchGetReplicaList` | 发往 HRW 第一名，单跳返回已发布位置与可选校验值，命中计热 |
 | `BatchIsExist` | `BatchExistKey` | 发往 HRW 第一名，仅判断存在性，不读文件、不计热 |
-| 读保护期内遇 `ENOENT`/`ESTALE` | `BatchInvalidateDfsBuckets` | 异步定向发回原返回位置的属主 Server，核验挂载与 `stat==ENOENT` 后本机置 `RETIRING` |
+| 读桶文件遇 `ENOENT`/`ESTALE` | `BatchInvalidateDfsBuckets` | 异步定向发回原返回位置的属主 Server，核验挂载与 `stat==ENOENT` 后本机置 `RETIRING` |
 | 容量与热度分布上报 | `ReportBucketSummary` | 属主每 5 秒上报计数和等深代表 |
 | 全局策略下发 | `ApplyEvictionPolicy` | Leader 指定各自快照，属主执行同一边界 |
 
@@ -138,7 +138,7 @@ sequenceDiagram
 
 1. **单跳查本机内存。** Client 按同一窗口 HRW 规则向目标 Server 发出扁平化的 `BatchGetReplicaList` 或 `BatchExistKey`。Server 在 Read Pool 中按完整 key 查询本机 `ObjectIndex`：仅当记录为 `COMMITTED` 且对应本机桶处于 `ACTIVE` 或 `SEALED` 时命中；缺失、`PENDING` 或桶已进入 `RETIRING` 均直接返回未命中（`MISS`），永不向其他节点二次跳查。
 2. **本机直接计热。** 只有 `BatchGetReplicaList` 命中时，Server 原子刷新本机桶表中该桶的 `last_hit_sec`；`BatchExistKey` 不计热、不读文件。无需跨机热度写回或数据库事务。
-3. **直读 DFS 与缺失反馈。** Client 收到 `file_path`（属主 UUID 文本）与 `shard_idx`（本地 `bucket_id`）后，在自首次查询前起算的 25 秒读保护窗口内，按 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 合并同桶连续区间直读 ParaStor，校验读取长度与可选 CRC-32C，按原下标还原顺序返回。若保护期内遇 `ENOENT`/`ESTALE`，清理本地 fd 缓存后异步限流定向反馈给原属主 Server 复核。详见 [读路径详细设计](read-path.md)。
+3. **直读 DFS 与缺失反馈。** Client 收到 `file_path`（属主 UUID 文本）与 `shard_idx`（本地 `bucket_id`）后，沿用 Store 动态读超时，按 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 合并同桶连续区间直读 ParaStor，校验读取长度与可选 CRC-32C，按原下标还原顺序返回。桶文件遇 `ENOENT`/`ESTALE` 时按原代际异步反馈，查询耗时不影响反馈资格。详见 [读路径详细设计](read-path.md)。
 
 ## 5. 全局容量控制、本机闭环回收与双层对账
 
@@ -161,7 +161,7 @@ flowchart TD
   每 16 桶取第 8 个作代表，尾组按实长取下中位项。Leader 用每台的最新快照
   计算容量缺口和加权分位点。各机按同一复合边界、本机报告序号和最新热度执行。
   常规策略不传桶号，不再请求临界区间明细。在线对账仍核对具体桶文件。
-- **一步逻辑失效与双路并行回收。** 因集群内无其他节点引用该桶，属主在本机桶锁内将桶置为 `RETIRING` 并等待微秒级在途查表退出即完成全群逻辑失效，无需两级位图或全员 ACK。随后两条本地路径并行推进：异步扫 `BucketArena` 清理仍指向 `(本桶, 原偏移)` 的正向记录（保护退役后重写到新桶的同名 key），以及自排空时刻起按本机单调时钟等满 30 秒直接 `unlink` 文件（覆盖已发出的 25 秒读窗口）。删盘失败留在本机 `CLEANING` 退避队列幂等重试。
+- **一步逻辑失效与双路并行回收。** 因集群内无其他节点引用该桶，属主在本机桶锁内将桶置为 `RETIRING` 并等待微秒级在途查表退出即完成全群逻辑失效，无需两级位图或全员 ACK。随后两条本地路径并行推进：异步扫 `BucketArena` 清理仍指向 `(本桶, 原偏移)` 的正向记录（保护退役后重写到新桶的同名 key），以及自排空时刻起按本机单调时钟等满 30 秒直接 `unlink` 文件（慢读可能仍在进行）。删盘失败留在本机 `CLEANING` 退避队列幂等重试。
 - **双层目录对账。** 依托 `root/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 分层布局：每 30 秒随 GC 周期低成本扫描顶层 `epoch_*` 目录并线性一致核对 etcd `epochs/`，确认离线 UUID 满本机单调时钟 30 秒（叠加旧进程提前 3 秒自停）后整批删除目录；在线桶文件的残留与缺失核对独立按低频周期（默认 30 分钟，可配置）执行，并设挂载健康校验、根目录身份校验与差异熔断保护。详见 [淘汰与 GC 详细设计](eviction.md)。
 
 ## 6. 评审边界
@@ -169,4 +169,4 @@ flowchart TD
 - **两个写入可见性时点。** `BatchPut` 返回“已接收”（数据拷贝入 Client 统一 Buffer）与属主完成 `BatchPutEnd`（对其他 Client 可查）是两个不同时点；不存在备索引复制滞后窗口。
 - **单副本故障取舍。** 单台宕机或重启直接丢失该机内存索引（约 5.0% 窗口），其余 95.0% 窗口无影响；成员视图短时不一致时允许不同节点重复回填同一不可变 key，旧记录按原位置清理或随冷桶自然淘汰。
 - **逻辑失效与物理释放分离。** 桶置 `RETIRING` 立即停止发放旧位置，但内存归还依赖异步清表、磁盘释放需等满 30 秒保护期；系统须分别监控待清内存、待删桶积压与实际磁盘释放速率。
-- **关键实测验证项。** 单节点（含最热节点）故障下的真实连续前缀截断与 TTFT P99 影响、单机 96 B 紧凑布局的实测 RSS 与碎片率、热点偏斜下 85%/95% 两档内存自保的收敛表现，以及 ParaStor 慢 I/O 下 `3 秒提前停服 + 30 秒删盘保护期` 的安全余量。
+- **关键实测验证项。** 单节点（含最热节点）故障下的真实连续前缀截断与 TTFT P99 影响、单机 96 B 紧凑布局的实测 RSS 与碎片率、热点偏斜下 85%/95% 两档内存自保的收敛表现，以及 ParaStor 慢读跨过删盘时刻的结果与资源回收。

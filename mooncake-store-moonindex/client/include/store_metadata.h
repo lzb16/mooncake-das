@@ -102,15 +102,6 @@ class StoreMetadataClient {
     struct ReadPlan {
         bool ready;
         bool same_node;
-        bool enforce_lease = false;
-        std::optional<std::chrono::steady_clock::time_point> Deadline(
-            const QueryResult& query) const {
-            if (!enforce_lease) {
-                return std::chrono::steady_clock::time_point::max();
-            }
-            if (query.IsLeaseExpired()) return std::nullopt;
-            return query.lease_timeout;
-        }
     };
     virtual ReadPlan PlanRead(const std::vector<QueryResult>&, bool same_node,
                               bool has_submitter) const {
@@ -129,6 +120,18 @@ class StoreMetadataClient {
         }
     };
     const DfsPolicy& dfs() const { return policy_; }
+
+    // Only MoonIndex's immutable DFS locations are unleased. Preserve the
+    // Master's original lease for L3 hits, including mixed batches.
+    using TimePoint = std::chrono::steady_clock::time_point;
+    TimePoint LeaseTimeout(TimePoint start,
+                           const GetReplicaListResponse& reply) const {
+        if (!policy_.master_managed && reply.replicas.size() == 1 &&
+            reply.replicas.front().is_dfs_replica()) {
+            return TimePoint::max();
+        }
+        return start + std::chrono::milliseconds(reply.lease_ttl_ms);
+    }
 
    protected:
     DfsPolicy policy_;

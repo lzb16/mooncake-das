@@ -263,7 +263,8 @@ struct Directory {
 ClientOptions Setup(const Directory& dir,
                     const std::shared_ptr<mi::ServerRouter>& router,
                     std::unique_ptr<TestFs> fs = std::make_unique<TestFs>(),
-                    bool direct = false, size_t inflight = 8) {
+                    bool direct = false, size_t inflight = 8,
+                    std::optional<uint64_t> timeout_ms = {}) {
     DistributedStorageConfig config;
     config.fsdir = dir.root.string();
     config.fs_adapter_type = "posix";
@@ -274,6 +275,7 @@ ClientOptions Setup(const Directory& dir,
     config.direct_write_enabled = true;
     config.direct_read_enabled = direct;
     config.batch_get_max_inflight_batches = inflight;
+    if (timeout_ms) config.batch_get_timeout_ms = *timeout_ms;
     auto storage = std::make_shared<DistributedStorageBackend>(
         FileStorageConfig{}, config, std::move(fs), dir.identity);
     Check(storage->Init().has_value(), "storage init");
@@ -477,14 +479,11 @@ void CheckRouting() {
     Check(client->IsExist("a").value_or(false), "single-key L4 fallback");
     Select(router, true);
     server->read_ms = 60000;
-    const auto before = std::chrono::steady_clock::now();
     auto fallback = client->Query("other");
     Check(fallback && fallback->replicas.front().is_dfs_replica(),
           "single-key DFS query");
-    const auto limit = std::chrono::steady_clock::now() + 25s;
-    Check(fallback->lease_timeout >= before + 25s &&
-              fallback->lease_timeout <= limit,
-          "single query exceeded local protection");
+    constexpr auto unleased = std::chrono::steady_clock::time_point::max();
+    Check(fallback->lease_timeout == unleased, "single DFS lease");
     server->read_ms = 25000;
 
     Select(router, false);
@@ -511,6 +510,19 @@ void CheckRouting() {
               query[1]->replicas.front().is_dfs_replica() &&
               server->looked_up == std::vector<std::string>{"other"},
           "only L3 misses reach MoonIndex");
+    Check(query[0]->lease_timeout != unleased &&
+              query[1]->lease_timeout == unleased,
+          "mixed query changed L3 lease or timed a DFS location");
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& item : query) {
+        const auto cached = to_cached_query_result_response(item, now);
+        const auto restored =
+            from_cached_query_result_response(cached, now + 60s);
+        Check(restored && !restored->IsLeaseExpired() &&
+                  (restored->lease_timeout == unleased) ==
+                      item->replicas.front().is_dfs_replica(),
+              "cached query lost lease policy");
+    }
     char a[4]{}, b[4]{};
     std::vector<std::vector<Slice>> out{{{a, 3}}, {{b, 3}}};
     auto read = client->BatchGet(keys, {*query[0], *query[1]}, out, true);
@@ -649,13 +661,13 @@ void RoundTrip(bool enabled) {
     Check(results[0] && results[1] && std::string(a) == "abc" &&
               std::string(b) == "xyz",
           "two epochs sharing local bucket 1");
+    const auto old = std::chrono::steady_clock::now() - 60s;
     QueryResult expired(std::vector<Replica::Descriptor>(query[0]->replicas),
-                        std::chrono::steady_clock::now(), server->crc);
+                        old, server->crc);
+    a[0] = 0;
     results = reader.BatchGet(keys, {expired, *query[1]}, outputs);
-    Check(!results[0] &&
-              results[0].error() == ErrorCode::BATCH_GET_LEASE_EXPIRED &&
-              results[1],
-          "expired position does not block a valid read");
+    Check(results[0] && results[1] && std::string(a) == "abc",
+          "old DFS position rejected in a mixed batch");
     server->crc = Crc32cValue("abc", 3) + 1;
     auto corrupt = query_both();
     results = reader.BatchGet(keys, {*corrupt[0], *corrupt[1]}, outputs);
@@ -681,7 +693,7 @@ void RoundTrip(bool enabled) {
     auto report = server->reported.get_future();
     auto descriptors = legacy[0]->replicas;
     descriptors.front().get_dfs_descriptor().shard_idx = 2;
-    QueryResult missing(std::move(descriptors), legacy[0]->lease_timeout);
+    QueryResult missing(std::move(descriptors), old);
     auto failed = reader.Get("missing", missing, outputs[0]);
     Check(!failed && failed.error() == ErrorCode::FILE_NOT_FOUND,
           "missing bucket");
@@ -839,8 +851,8 @@ void CheckContiguousBatch(uint32_t count, size_t bytes, bool merge_reads) {
     check_ranges(dfe.available());
 
     std::reverse(keys.begin(), keys.end());
-    // Positions from one lookup have one clock origin.
-    const auto until = std::chrono::steady_clock::now() + 25s;
+    // Reused positions must not split an otherwise contiguous read.
+    const auto until = std::chrono::steady_clock::now() - 60s;
     std::vector<QueryResult> locations;
     std::vector<std::string> out(count, std::string(bytes + 1, '!'));
     std::vector<std::vector<Slice>> buffers;
@@ -850,8 +862,8 @@ void CheckContiguousBatch(uint32_t count, size_t bytes, bool merge_reads) {
             end[slot].key == keys[i] &&
                 end[slot].dfs_generation == kBucketOne + slot * bytes / kBlock,
             "write results out of order");
-        locations.push_back(
-            ReadSlot(dir, kEpoch, 1, slot * bytes, bytes, until));
+        locations.push_back(ReadSlot(dir, kEpoch, 1, slot * bytes, bytes,
+                                     until + std::chrono::seconds(i % 2)));
         buffers.push_back({{out[i].data(), bytes}});
     }
     const auto get = client.BatchGet(keys, locations, buffers);
@@ -1444,35 +1456,55 @@ void CheckReadBudget() {
         });
         Await(io->blocked);
 
-        // One in-flight slot. The queued read expires without opening the
-        // missing bucket, and reusing its QueryResult cannot extend it.
-        server->read_ms = 80;
-        auto short_read = client.BatchQuery({"a"}, disk);
-        Check(short_read.at(0).has_value(), "short lookup");
-        const auto& original = *short_read[0];
-        auto replicas = original.replicas;
-        replicas[0].get_dfs_descriptor().shard_idx = 2;
-        QueryResult missing(std::move(replicas), original.lease_timeout);
+        // Reuse a position after its old TTL, including time queued for
+        // the only available DFS slot. Admission must still wait for it.
+        server->read_ms = 10;
+        auto second = client.BatchQuery({"a"}, disk);
+        Check(second.at(0).has_value(), "second lookup");
+        const auto& original = *second[0];
         char out[4] = "???";
         std::vector<Slice> slices{{out, 3}};
-        const auto opens = io->opens.load();
         const auto reads = io->reads.load();
-        const auto queued = client.Get("missing", missing, slices);
+        auto queued = std::async(std::launch::async, [&] {
+            return client.Get("a", original, slices);
+        });
+        const auto status = queued.wait_for(80ms);
         io->release.set_value();
         Check(first.get().has_value(), "blocking read failed");
-        const auto expired = ErrorCode::BATCH_GET_LEASE_EXPIRED;
-        Check(original.IsLeaseExpired(), "read did not wait for admission");
-        Check(!queued && queued.error() == expired,
-              "admission ignored the remaining window");
-        const auto reused = client.Get("a", original, slices);
-        Check(!reused && reused.error() == expired && io->opens == opens &&
-                  io->reads == reads && std::string_view(out) == "???",
-              "expired result reached storage");
-        Check(client.Get("a", *query[0], slices) &&
-                  std::string_view(out) == "!!!",
-              "lease expiry latched a backend timeout");
+        Check(status == std::future_status::timeout && queued.get() &&
+                  std::string_view(out) == "!!!" && io->reads == reads + 1,
+              "queued read used the old metadata deadline");
+        Check(client.Get("a", original, slices) && io->reads == reads + 2,
+              "old DFS position could not be reused");
     }
-    Check(!server->feedback, "expired read reported a bucket");
+    {
+        // With a buffer owner, the original size-scaled DFS timeout still
+        // stops waiting. A slow read is not a missing bucket or lease error.
+        auto fs = std::make_unique<PausedReadFs>();
+        auto* io = fs.get();
+        DfsOptions dfs = TestOptions();
+        dfs.dfs_batch_timeout_fixed_ms = 0;
+        TestClient client(Setup(dir, router, std::move(fs), false, 1, 100),
+                          8 << 20, dfs);
+        auto query = client.BatchQuery({"a"}, ReadSourcePolicy::DFS_ONLY);
+        Check(query.at(0).has_value(), "timed lookup");
+        auto bytes = std::make_shared<std::string>(3, '?');
+        std::vector<std::shared_ptr<void>> owners{bytes};
+        std::vector<std::vector<Slice>> out{{{bytes->data(), 3}}};
+        io->pause = true;
+        auto read = std::async(std::launch::async, [&] {
+            return client.BatchGet({"a"}, {*query[0]}, out, false, &owners);
+        });
+        Await(io->blocked);
+        const auto status = read.wait_for(3s);
+        io->release.set_value();
+        const auto result = read.get();
+        Check(status == std::future_status::ready && !result.at(0) &&
+                  result[0].error() == ErrorCode::DFS_BATCH_GET_TIMEOUT &&
+                  io->reads == 1,
+              "DFS dynamic timeout was lost or replaced by metadata TTL");
+    }
+    Check(!server->feedback, "successful or timed-out read reported a bucket");
 }
 
 class ReadFaultFs final : public TestFs {
@@ -1483,7 +1515,7 @@ class ReadFaultFs final : public TestFs {
         Unsupported,
         Short,
         Io,
-        ExpiredFallback
+        DelayedFallback
     };
     explicit ReadFaultFs(Fault fault) : fault(fault) {}
     Fault fault;
@@ -1504,7 +1536,7 @@ class ReadFaultFs final : public TestFs {
         ++direct_reads;
         if (offset) return PosixFsAdapter::ReadAt(fd, iov, count, offset);
         switch (fault) {
-            case ExpiredFallback:
+            case DelayedFallback:
                 std::this_thread::sleep_until(deadline);
                 [[fallthrough]];
             case BadBuffer:
@@ -1525,30 +1557,27 @@ void CheckReadFailures() {
     using E = ErrorCode;
     Directory dir;
     for (auto fault : {F::OpenUnsupported, F::BadBuffer, F::Unsupported,
-                       F::Short, F::Io, F::ExpiredFallback}) {
+                       F::Short, F::Io, F::DelayedFallback}) {
         WritePeers peers;
         {
             auto fs = std::make_unique<F>(fault);
             auto* io = fs.get();
             TestClient client(Setup(dir, peers.router, std::move(fs), true));
-            const bool late = fault == F::ExpiredFallback;
+            const bool late = fault == F::DelayedFallback;
             io->deadline =
                 std::chrono::steady_clock::now() + (late ? 80ms : 5s);
             const auto first = ReadSlot(dir, kEpoch, 1, 0, 3, io->deadline);
             const auto until = late ? io->deadline + 5s : io->deadline;
             const auto second = ReadSlot(dir, kEpoch, 1, 8192, 3, until);
             char a[] = "???", b[] = "???";
-            // Put the shorter window last. Grouping by deadline must
-            // preserve the original error and destination indices.
+            // The first location can age while direct I/O is in progress.
             std::vector<std::vector<Slice>> out{{{b, 3}}, {{a, 3}}};
             const auto result =
                 client.BatchGet({"b", "a"}, {second, first}, out);
             Check(result.at(0) && std::string_view(b) == "!!!",
                   "unrelated object lost after direct read error");
-            if (fault == F::Short || fault == F::Io || late) {
-                const auto code =
-                    late ? E::BATCH_GET_LEASE_EXPIRED : E::FILE_READ_FAIL;
-                Check(!result.at(1) && result[1].error() == code &&
+            if (fault == F::Short || fault == F::Io) {
+                Check(!result[1] && result[1].error() == E::FILE_READ_FAIL &&
                           io->direct_reads == 2 && !io->reads && !io->opens,
                       "unexpected short read retry or buffered fallback");
             } else {
@@ -1562,19 +1591,16 @@ void CheckReadFailures() {
                 std::getenv("MOONCAKE_DFS_BATCH_READ_THREADS");
             if (late && ext::DfeProvider::Instance().available() && threads &&
                 std::string_view(threads) == "1") {
-                // With a common deadline and one DFE worker the first
-                // range consumes the budget. The second must not issue I/O.
+                // The second range still runs after the old metadata
+                // deadline, even when both share one DFE worker.
                 const int calls = io->direct_reads;
                 io->deadline = std::chrono::steady_clock::now() + 100ms;
                 const auto x = ReadSlot(dir, kEpoch, 1, 0, 3, io->deadline);
                 const auto y = ReadSlot(dir, kEpoch, 1, 8192, 3, io->deadline);
                 const auto queued = client.BatchGet({"b", "a"}, {y, x}, out);
-                for (const auto& item : queued) {
-                    Check(!item && item.error() == E::BATCH_GET_LEASE_EXPIRED,
-                          "DFE queue extended the read deadline");
-                }
-                Check(io->direct_reads == calls + 1 && !io->reads,
-                      "expired DFE range reached the adapter");
+                Check(queued.at(0) && queued.at(1) &&
+                          io->direct_reads == calls + 2 && io->reads == 2,
+                      "metadata age limited queued DFE reads");
             }
         }
         Check(!peers.a->feedback && !peers.b->feedback,
@@ -1744,14 +1770,14 @@ void CheckDelayedLookup() {
     std::this_thread::sleep_for(40ms);
     peer->release.set_value();
     const auto reply = lookup.get();
-    Check(reply.at(0) && reply[0]->IsLeaseExpired(),
-          "lookup time excluded from read budget");
+    Check(reply.at(0) && !reply[0]->IsLeaseExpired(),
+          "lookup time limited DFS read");
     char value[3]{};
     std::vector<Slice> slices{{value, 3}};
     const auto read = client.Get("a", *reply[0], slices);
-    Check(!read && read.error() == ErrorCode::BATCH_GET_LEASE_EXPIRED &&
-              !io->opens && !io->reads && peer->gets == 1 && !peer->feedback,
-          "delayed lookup caused I/O, refresh or feedback");
+    Check(read && std::string_view(value, 3) == "!!!" && io->reads == 1 &&
+              peer->gets == 1 && !peer->feedback,
+          "delayed lookup blocked I/O or caused a refresh");
 }
 
 void CheckLatePrefetch(RealClient& real, PausedReadFs& io) {
@@ -1967,23 +1993,28 @@ void CheckRoutedSessions() {
           "old refresh replaced newer session");
     Check(!real->batch_get_session_end(one), "end replacement");
     CheckLatePrefetch(*real, *io);
-    left->read_ms = 120;
+    left->read_ms = 10;
     reads = io->reads.load();
-    const auto start = std::chrono::steady_clock::now();
-    auto short_session =
+    auto session =
         real->batch_get_session_start_with_routing(one, disk, {{"K1", 0, 1}});
-    Check(short_session.codes.at(0) == 0, "short session");
-    const auto until = real->get_sessions_.at("K3").lease_timeout;
-    Check(until >= start + 120ms &&
-              until <= std::chrono::steady_clock::now() + 120ms,
-          "prefetch session enlarged the read window");
+    Check(session.codes.at(0) == 0, "DFS session");
+    std::this_thread::sleep_for(30ms);
     const int lookups = left->gets;
-    std::this_thread::sleep_until(until);
     auto late = real->batch_get_session_prefetch(one);
-    Check(late.at(0) == toInt(ErrorCode::SESSION_PREFETCH_LEASE_EXPIRED) &&
-              io->reads == reads && left->gets == lookups && !left->feedback &&
-              real->get_session_prefetch_cache_.empty(),
-          "prefetch renewed or used an expired location");
+    Check(late.at(0) == 0 && io->reads > reads && left->gets == lookups &&
+              !left->feedback && real->get_session_prefetch_cache_.count("K3"),
+          "old metadata blocked prefetch or forced a lookup");
+    reads = io->reads.load();
+    Check(real->batch_get_session_refresh(one, disk).at(0) == 0,
+          "refresh after the legacy TTL");
+    std::this_thread::sleep_for(30ms);
+    const std::vector<std::vector<void*>> dst{{output}};
+    const auto cached =
+        real->batch_get_into_multi_buffer_ranges(one, dst, {{3}}, {{0}});
+    Check(cached.at(0) == 3 && std::string_view(output, 3) == "abc" &&
+              io->reads == reads && left->gets == lookups + 1,
+          "cached range read lost after refresh");
+    Check(!real->batch_get_session_end(one), "end delayed session");
     left->read_ms = 25000;
     right->stale = false;
     std::memset(output, 0, sizeof(output));
@@ -2298,7 +2329,7 @@ int main(int argc, char** argv) {
         CheckReadBudget();
         CheckReadFailures();
         CheckWriteProgress();
-        std::cout << "Read deadlines and I/O failures OK\n";
+        std::cout << "Store DFS read timeouts and I/O failures OK\n";
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "batch") {

@@ -161,7 +161,7 @@ class MoonIndexMetadataClient final : public StoreMetadataClient {
                         [](const auto& r) { return r.is_dfs_replica(); });
                 });
         }
-        return {has_submitter || index_->OnlyDfs(queries), same_node, true};
+        return {has_submitter || index_->OnlyDfs(queries), same_node};
     }
 
     Result<void> Get(const std::string& key, const QueryResult& query,
@@ -459,38 +459,29 @@ void MoonIndexClient::ReportMissing(
     const std::vector<DfsReadRequest>& requests, const Results<void>& results,
     ThreadPool& pool) {
     if (results.size() != requests.size() || reporting_.load()) return;
-    using Pending = std::map<int, moonindex::Deadline>;
-    std::map<UUID, Pending> reports;
+    std::map<UUID, moonindex::Reports> reports;
     for (size_t i = 0; i < results.size(); ++i) {
         // A stale root binding is not evidence that a bucket disappeared.
         // The POSIX bucket reader maps file-level ESTALE to FILE_NOT_FOUND.
-        if (results[i] || results[i].error() != ErrorCode::FILE_NOT_FOUND ||
-            std::chrono::steady_clock::now() >= requests[i].read_deadline) {
+        if (results[i] || results[i].error() != ErrorCode::FILE_NOT_FOUND) {
             continue;
         }
         const auto& desc = requests[i].descriptor;
         auto epoch = moonindex::ParseServerEpoch(desc.file_path);
         if (epoch && desc.shard_idx > 0) {
-            auto& until =
-                reports[moonindex::StoreEpoch(*epoch)][desc.shard_idx];
-            until = std::max(until, requests[i].read_deadline);
+            auto& batch = reports[moonindex::StoreEpoch(*epoch)];
+            batch.push_back({desc.shard_idx});
         }
     }
     // Best effort, at most one pending report per client.
     if (reports.empty() || reporting_.exchange(true)) return;
     try {
-        pool.enqueue([self = shared_from_this(),
-                      reports = std::move(reports)]() mutable {
-            for (const auto& [owner, buckets] : reports) {
+        pool.enqueue([self = shared_from_this(), groups = std::move(reports)] {
+            for (const auto& [owner, buckets] : groups) {
                 try {
-                    moonindex::Reports batch;
-                    const auto now = std::chrono::steady_clock::now();
-                    for (const auto& [id, until] : buckets) {
-                        if (now < until) batch.push_back({id});
-                    }
-                    if (batch.empty()) continue;
+                    // V2 deduplicates bucket IDs and verifies the owner.
                     auto replies =
-                        self->BatchInvalidateDfsBucketsV2(batch, owner);
+                        self->BatchInvalidateDfsBucketsV2(buckets, owner);
                     for (const auto& item : replies) {
                         if (!item) {
                             LOG(WARNING) << "MoonIndex missing bucket RPC: "
