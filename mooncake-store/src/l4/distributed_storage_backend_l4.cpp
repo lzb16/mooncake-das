@@ -84,6 +84,11 @@ bool ExtStatusNeedsBaselineFallback(int32_t status) {
            status == MOONCAKE_EXT_STATUS_UNAVAILABLE;
 }
 
+bool MissingBucketFile(const mooncake_ext_io_result& result) {
+    return result.status == MOONCAKE_EXT_STATUS_IO_ERROR &&
+           (result.error_code == ENOENT || result.error_code == ESTALE);
+}
+
 ErrorCode MapExtReadFailure(int32_t status, int32_t error_code) {
     switch (status) {
         case MOONCAKE_EXT_STATUS_NO_SPACE:
@@ -1310,6 +1315,11 @@ DistributedStorageBackend::BatchWriteBucket(
                                     static_cast<int64_t>(item.offset + written));
             if (!result) {
                 error = result.error();
+                if (io.immutable && error == ErrorCode::FILE_NOT_FOUND) {
+                    CheckBucketError(item.target, error);
+                    // Preserve the public write error and revoke path.
+                    error = ErrorCode::FILE_WRITE_FAIL;
+                }
                 break;
             }
             if (!io.ValidProgress(*result, iov.iov_len, true, direct_write)) {
@@ -1394,6 +1404,9 @@ DistributedStorageBackend::BatchWriteBucket(
                     tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
                 continue;
             }
+            if (io.immutable && MissingBucketFile(io_results[i])) {
+                CheckBucketError(item.target, ErrorCode::FILE_NOT_FOUND);
+            }
             results[item.index] = tl::make_unexpected(
                 MapExtWriteFailure(io_results[i].status,
                                    io_results[i].error_code));
@@ -1452,6 +1465,7 @@ DistributedStorageBackend::PrepareReadTasks(
             }
             read_bytes = capacity;
             auto size = fs_adapter_->GetFileSize(target->keepalive->path);
+            if (!size) CheckBucketError(*target, size.error());
             if (!size || *size < request.descriptor.offset +
                                     request.descriptor.object_size) {
                 results[i] = tl::make_unexpected(
@@ -1502,10 +1516,15 @@ DistributedStorageBackend::ResolveBufferedReadFallback(
 tl::expected<size_t, ErrorCode> DistributedStorageBackend::ReadTaskAt(
     const ReadTask& task, const DfsReadRequest& request, iovec* iov,
     int iovcnt, int64_t offset) {
-    if (!task.direct_read) {
-        return fs_adapter_->ReadAt(task.target.fd, iov, iovcnt, offset);
-    }
-    auto direct = fs_adapter_->DirectReadAt(task.target.fd, iov, iovcnt, offset);
+    auto buffered = [&](const ResolvedTarget& target) {
+        auto result = fs_adapter_->ReadAt(target.fd, iov, iovcnt, offset);
+        if (!result) CheckBucketError(target, result.error());
+        return result;
+    };
+    if (!task.direct_read) return buffered(task.target);
+    auto direct =
+        fs_adapter_->DirectReadAt(task.target.fd, iov, iovcnt, offset);
+    if (!direct) CheckBucketError(task.target, direct.error());
     if (direct ||
         (direct.error() != ErrorCode::FILE_INVALID_BUFFER &&
          !(bucket_resolver_ && direct.error() == ErrorCode::NOT_SUPPORTED)) ||
@@ -1516,7 +1535,7 @@ tl::expected<size_t, ErrorCode> DistributedStorageBackend::ReadTaskAt(
     // Let the kernel validate the same destination on the buffered path.
     auto target = ResolveBufferedReadFallback(request);
     if (!target) return tl::make_unexpected(target.error());
-    return fs_adapter_->ReadAt(target->fd, iov, iovcnt, offset);
+    return buffered(*target);
 }
 
 void DistributedStorageBackend::ExecuteSingleReadTask(
@@ -1733,8 +1752,13 @@ void DistributedStorageBackend::ExecuteReadTasks(
             buffered_fallback.push_back(i);
             continue;
         }
-        results[task.entries.front().request_index] = tl::make_unexpected(
-            MapExtReadFailure(io_results[i].status, io_results[i].error_code));
+        auto error = MapExtReadFailure(result.status, result.error_code);
+        if (io.immutable && MissingBucketFile(result)) {
+            error = ErrorCode::FILE_NOT_FOUND;
+            CheckBucketError(task.target, error);
+        }
+        results[task.entries.front().request_index] =
+            tl::make_unexpected(error);
     }
     if (!fallback.empty()) {
         LogDfeBaselineFallback("read", fallback.size());

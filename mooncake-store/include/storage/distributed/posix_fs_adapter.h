@@ -10,7 +10,8 @@ namespace mooncake {
 
 class PosixFsAdapter : public FileSystemAdapter {
    public:
-    // Set once when attaching a dedicated immutable bucket reader.
+    // Set once when attaching a dedicated immutable bucket backend.
+    // Keep file absence distinct for reads, range checks and direct writes.
     // Ordinary Master-backed adapters keep their existing error semantics.
     void EnableImmutableBucketReads() { immutable_bucket_reads_ = true; }
 
@@ -34,6 +35,9 @@ class PosixFsAdapter : public FileSystemAdapter {
     tl::expected<void, ErrorCode> DeleteFile(const std::string& path) override;
 
     tl::expected<bool, ErrorCode> FileExists(const std::string& path) override;
+
+    tl::expected<size_t, ErrorCode> GetFileSize(
+        const std::string& path) override;
 
     tl::expected<std::vector<std::string>, ErrorCode> ListFiles(
         const std::string& dir) override;

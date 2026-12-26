@@ -126,7 +126,7 @@ stateDiagram-v2
 
 1. **25 秒写盘预算**：从 Client 发起 `BatchPutStart` 前记录本地单调时钟 `t_start`，默认 25 秒（`batch_write_deadline_ms = 25000`）覆盖 RPC、暂存、排队与文件写入。到期后停止启动新 DFS I/O，未完成项统一标为 `REVOKE`。
 2. **可选 CRC-32C**：仅当开启 `MOONCAKE_STORE_CHECKSUM` 时，在暂存 Host Buffer 上对每个对象的 `object_size` 有效字节（不含对齐填充）计算 32 位 CRC-32C；关闭时 `object_checksum` 置 `std::nullopt`。
-3. **分层路径打开与写 fd 缓存**：按 `(file_path, shard_idx)` 索引写 fd 缓存（LRU + 空闲 TTL 自动关闭，避免久持已 `unlink` 的文件）；冷打开时按 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 打开**已有文件，严禁携带 `O_CREAT`**。
+3. **分层路径打开与写 fd 缓存**：按 `(file_path, shard_idx)` 索引独立的写句柄 LRU。冷打开时按 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data` 打开**已有文件，严禁携带 `O_CREAT`**。
 4. **相邻区间合并与跨客户端可见性**：
    - 按同 `(server_epoch, bucket_id)` 且 `offset` 连续合并对齐写段（遵守 `IOV_MAX = 1024`），循环处理 `EINTR` 与合法短写；
    - **默认强制 `O_DIRECT` + `pwritev` 直写，严禁静默降级为 Buffered**（遇到未对齐或 `EINVAL`/`EOPNOTSUPP` 直接放弃受影响项并告警）；仅当部署配置显式关闭 `direct_write_enabled` 时才允许走 Buffered 写入并强制执行 `fdatasync` 保证跨节点可见（注：当前 [client/src/bucket_files.cpp](../../../client/src/bucket_files.cpp) 仅开放 `direct_write_enabled = true`，后续按需放开配置）；
@@ -219,7 +219,7 @@ flowchart LR
 | | 15 | 占位满 30 秒被新写覆盖后旧 `End` 晚到 | 核对完整 key、桶号和偏移 | 位置不匹配返回 INVALID_WRITE，保护新占位 | 守住 I4、I8 |
 | | 16 | 桶置 `RETIRING` 后迟到 `BatchPutEnd` 到达 | 桶共享准入校验 | 见 `RETIRING` 跳过不发布，避免向已失效桶发布新可读项 | 守住 I8 |
 | | 17 | 跨节点或本机墙钟回退 | `now_s >= put_start_time_s` 预检 | 负时间差不触发 30 秒覆盖，防止无符号下溢 | 守住 I4 |
-| **DFS 文件系统** | 18 | 冷打开遇 `ENOENT` / `ESTALE` | `open` 报错 | 清理本地写 fd 缓存，相关项标 `REVOKE`，严禁 `O_CREAT` | 守住 I1 |
+| **DFS 文件系统** | 18 | 冷打开遇 `ENOENT` / `ESTALE` | `open` 报错 | 相关项标 `REVOKE`，严禁 `O_CREAT`，不清理并发打开的句柄 | 守住 I1 |
 | | 19 | `O_DIRECT` 遇 `EINVAL`/`EOPNOTSUPP` | `pwritev` 报错 | 放弃受影响写段标 `REVOKE` 并告警，禁止静默降级 Buffered | 守住 I1 |
 | | 20 | 写入报错、异常短写、刷盘失败或超 25 秒预算 | I/O 结果 / 单调时钟 | 受影响项标 `REVOKE`，迟到完成不改状态，其他独立成功写段照常 `END` | 守住 I1、I7 |
 
@@ -236,7 +236,14 @@ flowchart LR
 | 内存防线 | `local_mem_evict_watermark` / `hard_reject_watermark` | `85%`（170 GB）/ `95%`（190 GB） | 双口径取大值；95% 仅拒新 `BatchPutStart` |
 | 占位与写盘 | `pending_ttl_ms` / `batch_write_deadline_ms` | `30000 ms` / `25000 ms` | 30 秒允许覆盖；25 秒单调时钟写盘预算 |
 | 数据面 | `direct_write_enabled` / `MOONCAKE_STORE_CHECKSUM` | `true` / 可选 | 默认 `O_DIRECT` 禁静默降级；CRC-32C 0 值合法 |
-| Client fd 缓存 | 写 fd LRU 上限 / 空闲 TTL | `256～512` / `30～120 s` | 按 `(file_path, shard_idx)` 索引（现有 `bucket_files.cpp` 为 256 / 30 s） |
+| Client 写句柄 | `MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY` | 1024 项 | 新写集中在 ACTIVE 桶。容量不足时仅淘汰写句柄，不影响读缓存 |
+| 空闲超时 | `MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS` | 60000 ms | 从实际取用写句柄开始计时，独立于写入超时 |
+
+Client 不查询封桶状态。换桶后，旧写句柄仍按本地 LRU 和空闲时间淘汰。
+已开始的写入持有自己的引用，淘汰缓存不会中断写入或触发撤销。
+直接写或 DFE 合并写遇到 `ENOENT` 或 `ESTALE`，仅移除仍指向本次失败对象的写缓存项。
+对外保留写失败和原分配撤销语义。普通写失败、超时和对齐错误不触发句柄失效。
+配置校验与清理周期见[读路径第 7.1 节](read-path.md)。
 
 ### 7.2 核心可观测性指标
 

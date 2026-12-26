@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | **对外 API 与 L3 分流** | 完整保持 `Get`、`BatchGet`、`BatchQuery`、`BatchQueryReadOnly`、`IsExist`、`BatchIsExist`、`BatchIsExistByReplicaType` 签名与语义 | 适配层（[adapter.cpp](../../../client/src/adapter.cpp)）在 `DEFAULT` 策略下先查 L3，仅 `OBJECT_NOT_FOUND`/`false` 透传 L4；将命中项映射为 `QueryResult`（保留 `file_path` UUID 与 `shard_idx` 桶号） |
 | **路由与 RPC** | 进程内 `ServerRouter` / `ConnectionManager`（每 30 秒全量查询 + 按目标限流） | `BatchGetReplicaList` / `BatchExistKey` 按 `W = 8` 前缀窗口无权 HRW 第一名扁平合批（**固定单次直发，绝不重试**）；`BatchInvalidateDfsBuckets` 按 `server_epoch` 分组异步定向发回原属主 Server |
-| **DFS 数据面** | 复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、同桶相邻区间合并、在途准入与超时防 UAF）、可选 CRC-32C 校验与 `RealClient` Buffer/Prefetch | 按 `(file_path, shard_idx)` 缓存只读 fd（LRU + 空闲 TTL 自动关闭），路径构造为 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data`；沿用 Store 的准入等待和动态读超时 |
+| **DFS 数据面** | 复用 `DistributedStorageBackend::BatchRead`（`O_DIRECT` 优先 + `EFAULT` Buffered 回退、同桶相邻区间合并、在途准入与超时防 UAF）、可选 CRC-32C 校验与 `RealClient` Buffer/Prefetch | 按 `(file_path, shard_idx, 实际读模式)` 缓存只读 fd，路径构造为 `{root}/epoch_{server_epoch}/bucket_{bucket_id:06d}.data`；沿用 Store 的准入等待和动态读超时 |
 | **Server 读侧** | 参考 `CheckDfsMount` 的挂载健康检查逻辑 | Read Pool 批内去重查本机 `ObjectIndex`、单向锁序值拷贝与原子计热、属主侧缺失桶 `stat` 复核置 `RETIRING` |
 
 ## 2. 核心语义与安全不变量
@@ -152,7 +152,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    ERR["Client 直读 DFS 遇到 ENOENT 或 ESTALE"] --> EVICT["按 (UUID, bucket_id) 失效本地只读 fd · 单项返 FILE_NOT_FOUND"]
+    ERR["Client 直读 DFS 遇到 ENOENT 或 ESTALE"] --> EVICT["仅移除实际报错的读句柄 · 单项返 FILE_NOT_FOUND"]
     EVICT --> DEDUP_C["Client 按 (UUID, bucket_id) 批内去重，最多一个反馈任务在途"]
     DEDUP_C --> OWNER{"原属主 (server_id, server_epoch) 仍在当前成员表中?"}
     OWNER -->|"否 (属主已离线, 由 Leader 30s 目录清理兜底)"| DROP["丢弃上报"]
@@ -205,7 +205,7 @@ flowchart LR
 | | 12 | 查到 `PENDING` 或桶已 `RETIRING` | 槽位状态 / 桶共享准入 | 严格返回 `OBJECT_NOT_FOUND`（`Exist` 返 `0`），不计热 | 守住 R1、R6 |
 | | 13 | 写入洪峰或单机达 95% 内存硬上限 | 独立 Read Pool | 95% 仅拒新 `BatchPutStart`，读路径照常查表服务 | 守住 20 ms 读延迟基线 |
 | **DFS 读超时与缺失复核** | 14 | 已取得准入名额的可计时读超时 | Store 动态 I/O 截止时间 | 返回 `DFS_BATCH_GET_TIMEOUT`，保留缓冲区直到实际读取结束，不上报缺桶 | 守住 R5 |
-| | 15 | 极端慢读越过 30 秒删盘保护期撞上已 `unlink` 文件 | `open` 返 `ENOENT`/`ESTALE` | 清理本地只读 fd，单项返 `FILE_NOT_FOUND`，仍按原代际异步反馈 | 守住 R3、R4 |
+| | 15 | 极端慢读越过 30 秒删盘保护期撞上已 `unlink` 文件 | `open` 返 `ENOENT`/`ESTALE` | 单项返 `FILE_NOT_FOUND`，按原代际异步反馈。冷打开失败不移除并发打开的句柄 | 守住 R3、R4 |
 | | 16 | 单 Client 节点挂载异常误报缺失桶 | 属主 `CheckDfsMount` 健康且 `stat == 0` | 返回 `STILL_EXISTS_ON_DFS` 并告警，绝不置 `RETIRING` | 守住 R7，零误伤健康桶 |
 | | 17 | 属主挂载异常或已重启换代收到缺失上报 | `CheckDfsMount` 异常或 `epoch != local_uuid` | 返回 `VERIFY_UNAVAILABLE`，不改桶状态 | 守住 R7 |
 | | 18 | 确认文件缺失 | 属主挂载健康且 `stat == ENOENT` | 属主本机桶锁置 `RETIRING` 排空并异步清表（无需删文件） | 守住 R7，快速摘除悬空索引 |
@@ -214,7 +214,7 @@ flowchart LR
 | | 21 | `O_DIRECT` 读遇 `EFAULT` 或不支持 | `DirectReadAt` 报错 | 自动回退 Buffered 只读句柄重读（复用 `DistributedStorageBackend`） | 兼容异构内存布局 |
 | | 22 | `preadv` 返 `EIO` 或异常短读 | 读结果校验 | 仅对应 key 返回 `FILE_READ_FAIL`，不影响同批其他 key | 守住 R2、R4 |
 | | 23 | 开启校验后数据 CRC-32C 不匹配 | `VerifyRead` 失败 | 仅对应 key 返回 `CHECKSUM_MISMATCH`，绝不交付脏数据 | 守住 R2、R4 |
-| | 24 | 慢盘读超时 / 长期持有已 `unlink` 桶 fd | 在途准入 + `shared_ptr<BufferHandle>` + fd LRU/TTL | 超时防 UAF；LRU（256～512）+ 空闲 TTL（30～120 s）自动关冷 fd 释放块 | 内存安全与空间回收 |
+| | 24 | 慢盘读超时 / 长期持有已 `unlink` 桶 fd | 在途准入 + `shared_ptr<BufferHandle>` + fd LRU/TTL | 读写独立淘汰，移除缓存后由最后一个在途引用释放句柄。实际空间释放时间单独验证 | 内存安全与空间回收 |
 
 ## 7. 关键配置参数、可观测性与故障注入验证
 
@@ -228,7 +228,28 @@ flowchart LR
 | 删盘延迟（R5） | `gc_retire_grace_period_ms` | `30000 ms`（30 秒） | 属主置 `RETIRING` 排空微秒级查表后到 `unlink` 的最短等待 |
 | 数据校验 | `MOONCAKE_STORE_CHECKSUM` | 可选 | 开启且对象带校验值时校验有效字节 CRC-32C，`0` 合法 |
 | 缺失桶复核 | `server_missing_bucket_cooldown_ms` | 10000 ms | 属主按桶冷却。Client 沿用批内去重和单在途 |
-| Client fd 缓存 | 只读 fd LRU 上限 / 空闲 TTL | `256～512` / `30～120 s` | 按 `(file_path, shard_idx)` 索引（现有 `bucket_files.cpp` 为 256 / 30 s） |
+| Client 读句柄 | `MOONCAKE_MOONINDEX_FD_READ_CAPACITY` | 65536 项 | 每个专用后端的直接读与缓冲读合计，按实际模式分别缓存 |
+| Client 写句柄 | `MOONCAKE_MOONINDEX_FD_WRITE_CAPACITY` | 1024 项 | 独立的写 LRU，读写额度互不借用 |
+| 空闲超时 | `MOONCAKE_MOONINDEX_FD_IDLE_TIMEOUT_MS` | 60000 ms | 两侧共用时长，各句柄从最近一次取用起计时 |
+| 主动清理周期 | `MOONCAKE_MOONINDEX_FD_SWEEP_INTERVAL_MS` | 5000 ms | 没有业务请求时也分别检查读写 LRU 表尾 |
+
+[专用后端](../../../client/src/bucket_files.cpp)初始化时读取一次配置。
+缺省项使用默认值，显式配置须为正的 32 位无符号整数，非法值会使本次初始化失败。
+访问时先移除本侧已到期的句柄，再按最近使用顺序淘汰。到期边界包含等于空闲超时的时刻。
+只查询元数据、命中内存或完成先前的 I/O 都不刷新空闲时间。
+
+[定时清理](../../../client/src/bucket_fd_sweeper.h)优先复用 FileStorage 的 Buffer GC 线程，在释放 Buffer 锁后检查到期时间。
+没有该线程或 GC 周期无法整除清理周期时，使用进程共享的 Store `DeadlineScheduler`。
+两种入口互斥。停止 GC 后仍有外部引用的后端恢复独立调度，后端析构时取消待执行任务并等待当前清理结束。
+默认无新访问时约在最后取用后 60～65 秒移除缓存引用，另计调度延迟。
+移除和关闭分开处理，最后一个在途引用释放后才关闭。文件被删除后，仍可使用的旧句柄可能继续被取用。
+
+读盘或范围读已有的文件长度检查明确返回 `ENOENT`、`ESTALE` 时，
+仅在创建者 UUID、桶号、实际读模式和句柄对象都匹配时移除缓存项。直接读回退后由缓冲读句柄承担自身的错误。
+迟到的错误不能移除同键新句柄。定时清理不发 RPC、不探测文件状态，也不触发缺桶反馈。
+
+容量限制缓存持有的引用，文件按需打开。默认读写缓存同时满载时每个后端共 66560 项。
+部署时应核对进程文件描述符上限，为其他后端、网络连接、并发打开和在途 I/O 预留余量。
 
 ### 7.2 核心可观测性指标
 

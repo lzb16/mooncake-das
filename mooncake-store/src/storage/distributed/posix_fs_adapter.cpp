@@ -222,6 +222,16 @@ tl::expected<bool, ErrorCode> PosixFsAdapter::FileExists(
     return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
 }
 
+tl::expected<size_t, ErrorCode> PosixFsAdapter::GetFileSize(
+    const std::string& path) {
+    if (!immutable_bucket_reads_) return FileSystemAdapter::GetFileSize(path);
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) {
+        return tl::unexpected(ReadError(errno, true, FsIoPath::kBuffered));
+    }
+    return static_cast<size_t>(st.st_size);
+}
+
 tl::expected<std::vector<std::string>, ErrorCode> PosixFsAdapter::ListFiles(
     const std::string& dir) {
     DIR* d = ::opendir(dir.c_str());
@@ -408,6 +418,10 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectWriteAt(
     if (ret < 0) {
         const int saved_errno = errno;
         scope.MarkSuccess(false);
+        if (immutable_bucket_reads_ &&
+            (saved_errno == ENOENT || saved_errno == ESTALE)) {
+            return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
+        }
         if (saved_errno == EINVAL || saved_errno == EOPNOTSUPP ||
             saved_errno == ENOTSUP) {
             return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
