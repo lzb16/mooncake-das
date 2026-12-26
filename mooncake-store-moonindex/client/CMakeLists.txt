@@ -89,6 +89,7 @@ if(BUILD_UNIT_TESTS)
     add_test(NAME moonindex_posix_test COMMAND moonindex_posix_test)
 
     add_executable(moonindex_rpc_resource_test tests/rpc_resource_test.cpp)
+    target_include_directories(moonindex_rpc_resource_test PRIVATE src)
     target_link_libraries(moonindex_rpc_resource_test PRIVATE mooncake_store
                                                               gtest_main)
     add_test(NAME moonindex_rpc_resource_test

@@ -117,7 +117,12 @@ sequenceDiagram
 | `Get(key, slices)` / `BatchGet(keys, slices)` | 先经 `BatchQuery` 获取 `QueryResult`，再复用 `DistributedStorageBackend::BatchRead` 执行 DFS 直读与可选 CRC-32C 校验 |
 | `BatchGet(keys, query_results, slices)` | 复用原位置，按 `(file_path, shard_idx)` 合并同桶相邻区间直读 DFS 并校验 |
 | `IsExist` / `BatchIsExist` / `BatchIsExistByReplicaType(..., DFS)` | `DEFAULT` 先查 L3，仅 `false` 项透传调用 `BatchExistKey`（`DFS` 专用接口直调），逐 key 返回布尔值，**不更新桶热度、不触发文件 I/O** |
-| `BatchQueryReadOnly` | **待确认项**：沿用既有文档标注，只读查询接口能否直接用于后续文件读取以及是否计入 Get 热度，后续在适配层统一确认 |
+| `BatchQueryReadOnly` | 保留 Master 只读查询。当前生产调用来自本地 SSD 预取，筛选 `LOCAL_DISK` 副本。DFS 读取与 Session 预取不调用该接口，不增加 MoonIndex RPC 或计热 |
+
+与 Store 一致，`BatchGetReplicaList` 和 `BatchExistKey` 不按 key 个数限制单个目标的子批。
+路由后发往同一 Server 的 key 仍合为一次 RPC，超过 4096 项也不拆包。保留逐项回填、
+单个 key 的长度校验、传输层报文约束、队列容量及超时控制。老版本 Server 仍可能拒绝大批次，
+混合部署时先升级 Server，再放开发往该目标的批量。
 
 ## 4. 端到端正常读取与缺失桶定向复核
 
@@ -185,13 +190,13 @@ flowchart LR
 ```
 
 - **物理资源隔离**：Read Pool、Write Pool 与后台缺失桶复核/清表使用独立线程池与有界队列。单机内存触及 95% 硬上限拒写 `BatchPutStart` 时，**读路径完全不受影响**，仍以微秒级内存查找保障 ≤ 20 ms 读均值基线。
-- **入口与出队预算剪枝**：入口检查 `READY`、12 秒本地租约安全截止点、`max_read_batch_keys`（默认 `4096`）及队列深度（满则直返 `UNAVAILABLE_IN_CURRENT_STATUS`）；出队时若请求的 `rpc_timeout_ms` 预算耗尽，直接放弃查表返回超时。
+- **入口与出队预算剪枝**　入口检查 `READY`、12 秒本地租约安全截止点、批次非空、单个 key 长度及队列深度。队满直返 `UNAVAILABLE_IN_CURRENT_STATUS`。出队时若请求的 `rpc_timeout_ms` 预算耗尽，直接放弃查表返回超时。
 
 ## 6. 异常场景汇总矩阵
 
 | 分类 | # | 异常场景 | 检测手段 | 处理与恢复动作 | 最终状态与不变量 |
 | --- | --- | --- | --- | --- | --- |
-| **Client 路由与前台** | 1 | 非法入参（空批、空 key、超 `max_read_batch_keys`） | Client / Server 校验 | 立即返回 `INVALID_PARAMS`，不重试 | 防止异常大请求耗尽资源 |
+| **Client 路由与前台** | 1 | 空批、空 key 或单个 key 超长 | Client / Server 校验 | Client 空批直接返回空结果。Server 收到空批或非法 key 时返回 `INVALID_PARAMS`，不重试 | 保留原有参数校验 |
 | | 2 | 无可用 `READY` Server（候选为空） | `ServerRouter` 候选为空 | 立即返回 `DFS_SERVICE_UNAVAILABLE`（不阻塞等 etcd） | 保护前台延迟 |
 | | 3 | 跨多目标并发读时某一个子批失败/超时/断连 | 子批 RPC 结果 | 网络错误后对原目标按需限流，仅该子批下标返错（**不转 `MISS`**），其余成功子批照常读盘 | 守住 R4，杜绝重试风暴 |
 | | 4 | Client 快照略陈旧，命中 `DRAINING` Server | Server 返 `UNAVAILABLE_IN_CURRENT_STATUS` | 当次直返，不重试，不触发网络限流 | 读到状态变化后再调整选址 |
@@ -222,7 +227,7 @@ flowchart LR
 
 | 模块 | 参数名 | 推荐默认值 | 说明与硬约束 |
 | --- | --- | --- | --- |
-| 服务端查询 | `max_read_batch_keys` | `4096` | 单次 `BatchGetReplicaList` / `BatchExistKey` 最大 key 数 |
+| 兼容旧配置 | `max_read_batch_keys` | `0` | 已停用。旧配置字段和命令行参数仍可传入，任何值均不限制 Get 或 Exist 的 key 数量 |
 | 服务端隔离 | `read_pool_threads` / `read_pool_queue_size` | 如 `32` 线程 / 队列 `2048` | 与 Write Pool 及后台任务完全隔离 |
 | DFS 读（R5） | `batch_get_timeout_ms` / `batch_timeout_fixed_ms` | 10000 / 70000 ms | 按请求字节数计算，见 §3.3 |
 | 删盘延迟（R5） | `gc_retire_grace_period_ms` | `30000 ms`（30 秒） | 属主置 `RETIRING` 排空微秒级查表后到 `unlink` 的最短等待 |
