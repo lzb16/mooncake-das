@@ -15,6 +15,7 @@
 #include "real_client.h"
 #include "test_location.h"
 #include "host_buffers.h"
+#include "storage/distributed/dfs_read_probe.h"
 #include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/distributed_storage_backend.h"
@@ -1411,6 +1412,10 @@ void CheckBucketPaths() {
     Check(!changed && changed.error() == ErrorCode::DFS_SERVICE_UNAVAILABLE &&
               io->reads == reads,
           "read reached a cached bucket after the root changed");
+    const auto opens = io->opens.load();
+    std::ofstream(dir.root / kDfsRootIdentityFileName) << dir.identity;
+    Check(client.Get("last", high, slices) && io->opens == opens,
+          "root mismatch evicted a valid bucket");
 }
 
 using mi::test::EnableHostBuffers;
@@ -1504,6 +1509,21 @@ void CheckReadBudget() {
                   result[0].error() == ErrorCode::DFS_BATCH_GET_TIMEOUT &&
                   io->reads == 1,
               "DFS dynamic timeout was lost or replaced by metadata TTL");
+        char next[3]{};
+        std::vector<Slice> slices{{next, 3}};
+        auto latched = client.Get("a", *query[0], slices);
+        Check(!latched && latched.error() == ErrorCode::DFS_BATCH_GET_TIMEOUT,
+              "DFS timeout must block reads until a successful probe");
+        for (size_t i = 0; i < kDfsReadProbeDirectoryNames.size(); ++i) {
+            const auto path = dir.root / kDfsReadProbeDirectoryNames[i];
+            fs::create_directories(path);
+            std::ofstream(path / kDfsReadProbeFileName)
+                << BuildDfsReadProbeContents(dir.identity, i);
+        }
+        Check(client.GetDedicatedDfsBackend()->ProbeRead().has_value(),
+              "recover DFS timeout before checking cached FD");
+        Check(client.Get("a", *query[0], slices) && io->opens == 1,
+              "DFS timeout evicted an existing FD");
     }
     Check(!server->feedback, "successful or timed-out read reported a bucket");
 }
@@ -1521,10 +1541,12 @@ class ReadFaultFs final : public TestFs {
     explicit ReadFaultFs(Fault fault) : fault(fault) {}
     Fault fault;
     std::atomic<int> direct_reads{0};
+    std::atomic<size_t> direct_opens{0};
     std::chrono::steady_clock::time_point deadline;
 
     tl::expected<int, ErrorCode> OpenFileDirect(
         const std::string& path) override {
+        ++direct_opens;
         if (fault == OpenUnsupported) {
             return tl::unexpected(ErrorCode::NOT_SUPPORTED);
         }
@@ -1552,6 +1574,69 @@ class ReadFaultFs final : public TestFs {
         }
     }
 };
+
+// The CTest environment limits this backend to two reads and one write.
+// Fail direct reads at offset zero to exercise the actual buffered fallback.
+void CheckFdCaches() {
+    Directory dir;
+    WritePeers peers;
+    auto fs = std::make_unique<ReadFaultFs>(ReadFaultFs::BadBuffer);
+    auto* io = fs.get();
+    auto opts = Setup(dir, peers.router, std::move(fs), true, 8, 0);
+    TestClient client(opts);
+    const auto backend = client.GetDedicatedDfsBackend();
+    auto slot = [&](const char* epoch, size_t offset) {
+        return ReadSlot(dir, epoch, 1, offset, 3, mi::Deadline::max());
+    };
+    auto write = [&](const char* epoch, bool cold) {
+        const auto opens = io->opens.load();
+        const auto query = slot(epoch, 0);
+        auto d = query.replicas.front().get_dfs_descriptor();
+        // BatchWrite consumes the descriptor after PrepareDfsIo: the
+        // bucket UUID lives in file_path, without a Store Master epoch.
+        d.master_epoch = UUID{};
+        char payload[] = "abc";
+        auto result = backend->BatchWrite({{"write", d, {{payload, 3}}}});
+        Check(result.at(0).has_value(), "write to existing bucket");
+        Check(io->opens == opens + cold, "write FD reuse or eviction");
+    };
+    auto read = [&](const char* epoch, size_t offset, bool direct_open,
+                    bool buffered_open) {
+        const auto direct = io->direct_opens.load();
+        const auto buffered = io->opens.load();
+        char bytes[3]{};
+        std::vector<Slice> slices{{bytes, 3}};
+        auto result = client.Get("read", slot(epoch, offset), slices);
+        Check(result && io->direct_opens == direct + direct_open &&
+                  io->opens == buffered + buffered_open,
+              "read FD reuse or eviction");
+        if (!offset) {
+            Check(std::string_view(bytes, 3) == "abc", "wrong cached data");
+        }
+    };
+
+    write(kEpoch, true);
+    read(kEpoch, 0, true, true);
+    read(kEpoch, 0, false, false);
+    // The fallback is most recent. B evicts A's direct read only.
+    read(kOther, kBlock, true, false);
+    write(kEpoch, false);
+    write(kOther, true);
+    read(kOther, kBlock, false, false);
+    read(kEpoch, 0, true, true);
+
+    // Borrowing a different offset hits the same direct FD. Now the
+    // buffered FD is the oldest, and only it must reopen on fallback.
+    read(kEpoch, kBlock, false, false);
+    read(kOther, kBlock, true, false);
+    client.SetDfsBatchTimeoutFixedMs(123);
+    read(kEpoch, 0, false, true);
+    write(kOther, false);
+    write(kEpoch, true);
+    Check(!peers.a->feedback && !peers.b->feedback && !peers.a->revokes &&
+              !peers.b->revokes,
+          "capacity eviction sent a report or revoke");
+}
 
 void CheckReadFailures() {
     using F = ReadFaultFs;
@@ -2341,6 +2426,276 @@ class PayloadServer final : public BucketServer {
     }
 };
 
+class FdFaultFs final : public TestFs {
+   public:
+    using E = ErrorCode;
+    std::atomic<int> direct_opens{0}, closes{0};
+    E direct = E::OK, buffered = E::OK, write = E::OK;
+    std::atomic<bool> pause_read{false}, pause_write{false};
+    std::promise<void> reading, writing, resume;
+    std::shared_future<void> gate = resume.get_future();
+
+    tl::expected<int, E> OpenFileDirect(const std::string& path) override {
+        ++direct_opens;
+        return PosixFsAdapter::OpenFileReadOnly(path);
+    }
+
+    tl::expected<void, E> CloseFile(int fd) override {
+        auto result = TestFs::CloseFile(fd);
+        ++closes;
+        return result;
+    }
+
+    tl::expected<size_t, E> DirectReadAt(int fd, iovec* iov, int count,
+                                         int64_t offset) override {
+        if (direct != E::OK) return tl::unexpected(direct);
+        return TestFs::ReadAt(fd, iov, count, offset);
+    }
+
+    tl::expected<size_t, E> ReadAt(int fd, iovec* iov, int count,
+                                   int64_t offset) override {
+        if (pause_read.exchange(false)) {
+            reading.set_value();
+            gate.wait_for(8s);
+            return tl::unexpected(E::FILE_NOT_FOUND);
+        }
+        if (buffered != E::OK) return tl::unexpected(buffered);
+        return TestFs::ReadAt(fd, iov, count, offset);
+    }
+
+    tl::expected<size_t, E> DirectWriteAt(int fd, const iovec* iov, int count,
+                                          int64_t offset) override {
+        if (pause_write.exchange(false)) {
+            writing.set_value();
+            gate.wait_for(8s);
+            return tl::unexpected(E::FILE_NOT_FOUND);
+        }
+        if (write != E::OK) return tl::unexpected(write);
+        return TestFs::DirectWriteAt(fd, iov, count, offset);
+    }
+
+    void WaitForCloses(int expected) {
+        for (int i = 0; i < 400 && closes < expected; ++i) {
+            std::this_thread::sleep_for(10ms);
+        }
+        Check(closes == expected, "wrong idle close count");
+    }
+};
+
+auto FdSlot(const Directory& dir, const char* epoch = kEpoch,
+            size_t offset = 0) {
+    auto slot = ReadSlot(dir, epoch, 1, offset, 3, mi::Deadline::max());
+    auto d = slot.replicas.front().get_dfs_descriptor();
+    d.master_epoch = UUID{};
+    return d;
+}
+
+void CheckFdIdle(bool with_storage) {
+    Directory dir;
+    WritePeers peers;
+    auto fs = std::make_unique<FdFaultFs>();
+    auto* io = fs.get();
+    auto opts = Setup(dir, peers.router, std::move(fs), false, 8, 0);
+    std::unique_ptr<TestClient> client;
+    auto real = RealClient::create();
+    if (with_storage) {
+        EnableHostBuffers();
+        OpenReadClient(*real, opts);
+    } else {
+        client = std::make_unique<TestClient>(opts);
+    }
+    const auto backend = opts.moonindex->backend;
+    const auto slot = FdSlot(dir);
+    auto read = [&] {
+        char out[3]{};
+        return backend->BatchRead({{"a", slot, {{out, 3}}, {}}}).at(0);
+    };
+    auto write = [&] {
+        char data[] = "new";
+        return backend->BatchWrite({{"a", slot, {{data, 3}}}}).at(0);
+    };
+    const int base = io->closes;
+    Check(write() && read(), "warm idle caches");
+    io->WaitForCloses(base + 2);
+    Check(!peers.a->feedback && !peers.b->feedback && !peers.a->revokes &&
+              !peers.b->revokes && !peers.a->starts && !peers.b->starts,
+          "idle cleanup issued RPC");
+    if (with_storage) {
+        Check(!real->tearDownAll(), "detach FileStorage GC");
+        // The independently retained backend must resume local scheduling.
+        Check(read().has_value(), "read after GC detach");
+        io->WaitForCloses(base + 3);
+        return;
+    }
+
+    // Block the old I/O across a sweep. Another idle bucket closing
+    // demonstrates that the sweep ran without any foreground requests.
+    io->pause_read = io->pause_write = true;
+    auto old_read = std::async(std::launch::async, read);
+    auto old_write = std::async(std::launch::async, write);
+    Await(io->reading);
+    Await(io->writing);
+    char out[3]{};
+    const auto other = FdSlot(dir, kOther);
+    auto probe = backend->BatchRead({{"other", other, {{out, 3}}, {}}});
+    Check(probe.at(0).has_value(), "warm other epoch");
+    io->WaitForCloses(base + 3);
+    const auto before = io->opens.load();
+    Check(read() && write() && io->opens == before + 2,
+          "sweep failed to retire both borrowed handles");
+    io->resume.set_value();
+    auto r = old_read.get();
+    auto w = old_write.get();
+    Check(!r && r.error() == ErrorCode::FILE_NOT_FOUND && !w &&
+              w.error() == ErrorCode::FILE_WRITE_FAIL,
+          "late file errors not preserved");
+    Check(
+        io->closes == base + 5 && read() && write() && io->opens == before + 2,
+        "late errors evicted replacements or closed twice");
+    io->WaitForCloses(base + 7);
+}
+
+void CheckFdErrors() {
+    using E = ErrorCode;
+    Directory dir;
+    WritePeers peers;
+    Select(peers.router, false);
+    auto fs = std::make_unique<FdFaultFs>();
+    auto* io = fs.get();
+    TestClient client(Setup(dir, peers.router, std::move(fs), true, 8, 0));
+    const auto backend = client.GetDedicatedDfsBackend();
+    const auto a = FdSlot(dir), b = FdSlot(dir, kOther);
+    char out[3]{}, extra[3]{}, data[] = "abc";
+    DfsReadRequest read{"a", a, {{out, 3}}, {}};
+    DfsReadRequest other{"b", b, {{extra, 3}}, {}};
+    DfsReadRequest tail{"tail", FdSlot(dir, kEpoch, kBlock), {{extra, 3}}, {}};
+    DfsWriteRequest write{"a", a, {{data, 3}}};
+    auto get = [&] { return backend->BatchRead({read}).at(0); };
+    auto put = [&] { return backend->BatchWrite({write}).at(0); };
+    Check(put() && get() && backend->BatchRead({other}).at(0),
+          "warm epoch and mode handles");
+    io->direct = E::FILE_INVALID_BUFFER;
+    Check(get() && io->opens == 2 && io->direct_opens == 2, "warm fallback");
+
+    // A buffered failure after a direct retry must spare the direct FD.
+    io->buffered = E::FILE_NOT_FOUND;
+    auto failed = backend->BatchRead({read, tail});
+    for (auto& result : failed) {
+        Check(!result && result.error() == E::FILE_NOT_FOUND,
+              "fallback lost file error");
+    }
+    io->buffered = E::OK;
+    // Both workers can borrow the same FD or the second can arrive
+    // after the first invalidates it. The next read must always reopen.
+    const auto warm = io->opens.load() + 1;
+    Check((warm == 3 || warm == 4) && get() && io->direct_opens == 2 &&
+              io->opens == warm,
+          "wrong fallback invalidation");
+
+    io->direct = E::FILE_READ_FAIL;
+    io->write = E::FILE_WRITE_FAIL;
+    Check(!get() && !put(), "generic failure injection");
+    io->direct = io->write = E::OK;
+    Check(get() && put() && io->direct_opens == 2 && io->opens == warm,
+          "generic errors evicted handles");
+    io->direct = E::FILE_NOT_FOUND;
+    auto missing = backend->BatchRead({read, tail});
+    Check(!missing[0] && !missing[1], "missing direct read succeeded");
+    io->direct = E::OK;
+    Check(backend->BatchRead({other}).at(0) && io->direct_opens == 2,
+          "same bucket in another epoch evicted");
+    io->direct = E::NOT_SUPPORTED;
+    Check(get() && put() && io->direct_opens == 3 && io->opens == warm,
+          "direct error evicted buffered or write mode");
+
+    io->write = E::FILE_NOT_FOUND;
+    ExpectWriteRevoke(client, *peers.a);
+    io->write = E::OK;
+    Check(put() && get() && io->opens == warm + 1 && io->direct_opens == 3,
+          "write error evicted wrong mode");
+    io->direct = E::OK;
+    read.range_read = true;
+    Check(fs::remove(dir.File(kEpoch)), "unlink range target");
+    auto gone = get();
+    Check(!gone && gone.error() == E::FILE_NOT_FOUND, "missing range file");
+    dir.Create(kEpoch, 1, "new");
+    Check(get() && io->direct_opens == 4 && std::string_view(out, 3) == "new",
+          "range reused unlinked inode");
+
+    io->direct = E::FILE_NOT_FOUND;
+    std::vector<Slice> slices{{out, 3}};
+    auto query = ReadSlot(dir, kEpoch, 1, 0, 3, mi::Deadline::max());
+    auto result = client.Get("a", query, slices);
+    Check(!result && result.error() == E::FILE_NOT_FOUND,
+          "read error not propagated");
+    auto report = Await(peers.a->reported);
+    Check(peers.a->feedback == 1 && !peers.b->feedback &&
+              report.owner == mi::StoreEpoch(*mi::ParseServerEpoch(kEpoch)),
+          "missing read not reported to original owner");
+}
+
+void CheckFdSession() {
+    EnableHostBuffers();
+    Directory dir;
+    dir.Create(kEpoch, 2, "bbb");
+    dir.Create(kEpoch, 3, "ccc");
+    auto peer = std::make_shared<PayloadServer>();
+    const mi::Keys keys{"a", "b", "c"};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const int id = static_cast<int>(i + 1);
+        auto slot = mi::test::Location(
+            kEpoch, id, 0, 3, ReplicaStatus::COMPLETE, {}, id * kBucketOne);
+        peer->items.emplace(
+            keys[i], mi::QueryResponse{std::move(slot), 25000, std::nullopt});
+    }
+    auto router = std::make_shared<mi::ServerRouter>(
+        [peer](const mi::Member&) { return peer; });
+    Select(router, false);
+    auto fs = std::make_unique<TestFs>();
+    auto* io = fs.get();
+    auto real = RealClient::create();
+    OpenReadClient(*real, Setup(dir, router, std::move(fs)));
+    const auto disk = ReadSourcePolicy::DFS_ONLY;
+    char out[3]{};
+    Check(!real->register_buffer(out, 3), "register FD cache output");
+    auto read = [&](const char* key, bool cold) {
+        const auto opens = io->opens.load();
+        Check(real->get_into(key, out, 3) == 3 && io->opens == opens + cold,
+              "wrong read cache recency");
+    };
+
+    auto start = real->batch_get_session_start_with_policy(keys, disk);
+    Check(start.codes == std::vector<int>(3, 0) && !io->opens,
+          "metadata lookup opened a file");
+    Check(!real->batch_get_session_prefetch({"a"}).at(0) && io->opens == 1,
+          "prefetch did not cache the read FD");
+    read("b", true);
+    auto reads = io->reads.load();
+    Check(real->batchIsExist({"a"}, ExistOptions{false, disk}).at(0) == 1 &&
+              !real->batch_get_session_refresh({"a"}, disk).at(0),
+          "exist or refresh");
+    auto cached =
+        real->batch_get_into_multi_buffer_ranges({"a"}, {{out}}, {{3}}, {{0}});
+    Check(cached.at(0) == 3 && std::string_view(out, 3) == "!!!" &&
+              io->reads == reads,
+          "cached Session read used DFS");
+    // Neither metadata nor a memory hit refreshed A. C evicts A.
+    read("c", true);
+    read("b", false);
+    read("a", true);
+    // B is now oldest. A real Session prefetch of B makes A oldest.
+    reads = io->reads.load();
+    auto opens = io->opens.load();
+    auto prefetch = real->batch_get_session_prefetch({"b"});
+    Check(!prefetch.at(0) && io->reads > reads && io->opens == opens,
+          "Session prefetch did not reuse B");
+    read("c", true);
+    read("b", false);
+    Check(!real->batch_get_session_end(keys), "end FD cache sessions");
+    Check(!real->unregister_buffer(out) && !real->tearDownAll(),
+          "FD cache session teardown");
+}
+
 // Read the same objects through the ordinary and Session paths. Put a
 // guard on both sides of each destination, including failed objects.
 void CheckPayloadReads(RealClient& real, TestFs& io, const mi::Keys& keys,
@@ -2517,6 +2872,7 @@ void CheckPayloadChecksums(bool enabled) {
     values.resize(small);
     CheckPayloadReads(*real, *io, large_keys, large);
     CheckPayloadReads(*real, *io, keys, values);
+    const auto warm_opens = io->opens.load();
 
     std::fstream file(dir.File(kEpoch), std::ios::in | std::ios::out);
     auto change = [&](size_t i, size_t offset, char byte) {
@@ -2541,6 +2897,7 @@ void CheckPayloadChecksums(bool enabled) {
         change(i, values[i].size() - 1, byte);
     }
     Check(!server->feedback, "checksum failure reported a missing bucket");
+    Check(io->opens == warm_opens, "checksum error evicted a bucket FD");
     const auto usage = real->file_storage_->UnifiedBufferUsageTracker();
     Check(usage && !usage->Snapshot().total_bytes, "prefetch buffer leak");
     Check(!real->tearDownAll(), "payload client teardown");
@@ -2617,6 +2974,15 @@ void CheckUnifiedBuffer() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "idle") {
+        CheckFdIdle(false);
+        CheckFdIdle(true);
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "fd_errors") {
+        CheckFdErrors();
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "payload") {
         CheckPayloadChecksums(std::string_view(argv[2]) == "1");
         return 0;
@@ -2656,6 +3022,11 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "prefetch") {
         CheckUnifiedBuffer();
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "fds") {
+        CheckFdCaches();
+        CheckFdSession();
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "paths") {

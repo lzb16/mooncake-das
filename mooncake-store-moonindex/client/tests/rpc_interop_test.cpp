@@ -641,8 +641,7 @@ TEST(RoutedRpc, ThreeWindowsUseTwoServersAndFinishOnOriginalOwners) {
     EXPECT_TRUE(router->Shutdown());
 }
 
-TEST_F(RpcInterop, DefaultReadLimitAndPerKeyStatus) {
-    ASSERT_EQ(config.max_read_batch_keys, 4096u);
+TEST_F(RpcInterop, LargeReadBatchesKeepOneRpcAndPerKeyStatus) {
     std::atomic<int> gets{}, exists{};
     handlers.batch_get_replica_list =
         [&](const RpcCallContext&, const BatchGetReplicaListRequest& req) {
@@ -668,35 +667,36 @@ TEST_F(RpcInterop, DefaultReadLimitAndPerKeyStatus) {
         out.key_status = std::move(codes);
         return out;
     };
-    constexpr size_t count = 4096;
-    constexpr size_t capacity = count * 4096;
+    constexpr size_t capacity = 16384 * 4096;
     ASSERT_NO_FATAL_FAILURE(Start(4096, capacity));
     MoonIndexClient reader(router, kClient, capacity, 4096, 5000);
-    Keys keys;
-    for (size_t i = 0; i < count; ++i) keys.push_back(std::to_string(i));
-    const auto get = reader.BatchGetReplicaList(keys, "default");
-    const auto hit = reader.BatchExistKey(keys);
-    ASSERT_EQ(get.size(), count);
-    ASSERT_EQ(hit.size(), count);
-    for (size_t i = 0; i < count; ++i) {
-        if (i == 1) {
-            ASSERT_FALSE(get[i]);
-            EXPECT_EQ(get[i].error(), E::OBJECT_NOT_FOUND);
-            ASSERT_TRUE(hit[i]);
-            EXPECT_FALSE(*hit[i]);
-        } else if (i == 2) {
-            ASSERT_FALSE(get[i]);
-            ASSERT_FALSE(hit[i]);
-            EXPECT_EQ(get[i].error(), E::DFS_NETWORK_TIMEOUT);
-            EXPECT_EQ(hit[i].error(), E::DFS_NETWORK_TIMEOUT);
-        } else {
-            ASSERT_TRUE(get[i] && hit[i] && *hit[i]) << i;
-            const auto& d = get[i]->replicas.at(0).get_dfs_descriptor();
-            EXPECT_EQ(d.offset, i * 4096);
-            EXPECT_EQ(get[i]->object_checksum, 0u);
+    for (size_t count : {4096u, 4097u, 16384u}) {
+        SCOPED_TRACE(count);
+        Keys keys;
+        for (size_t i = 0; i < count; ++i) keys.push_back(std::to_string(i));
+        const auto get = reader.BatchGetReplicaList(keys, "default");
+        const auto hit = reader.BatchExistKey(keys);
+        ASSERT_EQ(get.size(), count);
+        ASSERT_EQ(hit.size(), count);
+        for (size_t i = 0; i < count; ++i) {
+            if (i == 1) {
+                ASSERT_FALSE(get[i]);
+                EXPECT_EQ(get[i].error(), E::OBJECT_NOT_FOUND);
+                ASSERT_TRUE(hit[i]);
+                EXPECT_FALSE(*hit[i]);
+            } else if (i == 2) {
+                ASSERT_FALSE(get[i]);
+                ASSERT_FALSE(hit[i]);
+                EXPECT_EQ(get[i].error(), E::DFS_NETWORK_TIMEOUT);
+                EXPECT_EQ(hit[i].error(), E::DFS_NETWORK_TIMEOUT);
+            } else {
+                ASSERT_TRUE(get[i] && hit[i] && *hit[i]) << i;
+                const auto& d = get[i]->replicas.at(0).get_dfs_descriptor();
+                EXPECT_EQ(d.offset, i * 4096);
+                EXPECT_EQ(get[i]->object_checksum, 0u);
+            }
         }
     }
-
     auto reject = [&](const Keys& bad) {
         const auto read = reader.BatchGetReplicaList(bad, "default");
         const auto flags = reader.BatchExistKey(bad);
@@ -709,12 +709,13 @@ TEST_F(RpcInterop, DefaultReadLimitAndPerKeyStatus) {
             EXPECT_EQ(flags[i].error(), E::INVALID_PARAMS);
         }
     };
-    keys.push_back("overflow");
-    reject(keys);
+    Keys bad_tail(4097, "valid");
+    bad_tail.back().clear();
+    reject(bad_tail);
     reject({"valid", "", "after"});
     reject({"valid", std::string(kMaxObjectKeyLength + 1, 'x'), "after"});
-    EXPECT_EQ(gets, 1);
-    EXPECT_EQ(exists, 1);
+    EXPECT_EQ(gets, 3);
+    EXPECT_EQ(exists, 3);
 }
 
 TEST_F(RpcInterop, MalformedReadReplyIsIsolatedToOneTarget) {
