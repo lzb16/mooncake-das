@@ -923,6 +923,17 @@ void MasterService::ProcessInvalidatedDfsBucketsForTesting() {
     ProcessInvalidatedDfsBuckets();
 }
 
+tl::expected<int64_t, ErrorCode> MasterService::GetDfsMaxBucketCount() const {
+    auto* allocator = bucket_allocator_.get();
+    if (!allocator) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    if (!allocator->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return allocator->GetMaxBucketCount();
+}
+
 tl::expected<int64_t, ErrorCode> MasterService::SetDfsMaxBucketCount(
     int64_t new_max_bucket_count) {
     std::unique_lock<std::mutex> runtime_tuning_lock(

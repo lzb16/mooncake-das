@@ -273,6 +273,12 @@ MIGRATED_PYTHON_MODULES=(
     cli.py
     cli_bench.py
     cli_client.py
+    cli_main.py
+    admin_client.py
+    cli_runtime.py
+    config_reference.py
+    config_reference_l3.py
+    config_reference_l4.py
     transfer_engine_topology_dump.py
     buffer_pool.py
     mooncake_config.py

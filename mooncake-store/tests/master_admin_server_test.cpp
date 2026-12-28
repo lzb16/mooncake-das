@@ -2178,6 +2178,102 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
     std::unique_ptr<ScopedEnvVar> single_tenant_;
 };
 
+TEST_F(DfsBucketTuningAdminTest, UnifiedConfigUsesLiveServiceValues) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    const std::string path = "/api/v1/config";
+    EXPECT_EQ(HttpGet(port, path).http_status, 503);
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    const auto all = HttpGet(port, path);
+    ASSERT_EQ(all.http_status, 200);
+    for (const auto* name : {"MOONCAKE_DFS_MAX_BUCKET_COUNT",
+                             "MOONCAKE_OFFLOAD_DFS_HEARTBEAT_INTERVAL_SECONDS",
+                             "MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS",
+                             "MOONCAKE_DFS_READY_BUCKET_COUNT",
+                             "MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS",
+                             "MOONCAKE_DFS_EVICTION_HIGH_WATERMARK",
+                             "MOONCAKE_DFS_EVICTION_LOW_WATERMARK",
+                             "MOONCAKE_DFS_EVICTION_CHECK_INTERVAL",
+                             "DFS_FILTER_MODE"}) {
+        EXPECT_NE(all.body.find(name), std::string::npos);
+    }
+    const auto ready = HttpGet(port, path + "?name=MOONCAKE_DFS_READY_BUCKET_COUNT");
+    EXPECT_NE(ready.body.find(R"("mutable":false)"), std::string::npos);
+    EXPECT_NE(ready.body.find(R"("current":0)"), std::string::npos);
+    EXPECT_NE(ready.body.find(R"("default":4)"), std::string::npos);
+    EXPECT_EQ(ready.body.find("DFS_FILTER_MODE"), std::string::npos);
+
+    ASSERT_EQ(HttpPutJson(port, "/api/v1/dfs/max_bucket_count",
+                          R"({"max_bucket_count":12})").http_status, 200);
+    auto limit = HttpGet(port, path + "?name=MOONCAKE_DFS_MAX_BUCKET_COUNT");
+    EXPECT_NE(limit.body.find(R"("current":12)"), std::string::npos);
+    auto updated = HttpPutJson(port, path,
+        R"({"name":"MOONCAKE_DFS_MAX_BUCKET_COUNT","value":16})");
+    ASSERT_EQ(updated.http_status, 200);
+    EXPECT_NE(updated.body.find(R"("previous":12)"), std::string::npos);
+    EXPECT_EQ(service->GetDfsMaxBucketCount().value(), 16);
+
+    ASSERT_EQ(HttpPutJson(port, path,
+        R"({"name":"MOONCAKE_DFS_EVICTION_CHECK_INTERVAL","value":3})").http_status, 200);
+    HttpDfsBucketTuningResponse tuning;
+    auto legacy = HttpGet(port, "/api/v1/dfs/bucket_tuning");
+    struct_json::from_json(tuning, legacy.body);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 3);
+    ASSERT_EQ(HttpPutJson(port, path,
+        R"({"name":"MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS","value":0})").http_status, 200);
+    EXPECT_EQ(service->GetDfsBatchTimeoutFixedMs(), 0);
+    ASSERT_EQ(HttpPutJson(port, path,
+        R"({"name":"MOONCAKE_OFFLOAD_DFS_HEARTBEAT_INTERVAL_SECONDS","value":7})").http_status, 200);
+    EXPECT_EQ(service->GetDfsHeartbeatInterval(), 7);
+    ASSERT_EQ(HttpPutJson(port, path,
+        R"({"name":"DFS_FILTER_MODE","value":1})").http_status, 200);
+    EXPECT_EQ(service->GetDfsFilterMode(), 1);
+    admin.Stop();
+}
+
+TEST_F(DfsBucketTuningAdminTest, UnifiedConfigRejectsInvalidWrites) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+    const std::string path = "/api/v1/config";
+    EXPECT_EQ(HttpGet(port, path + "?name=unknown").http_status, 404);
+    EXPECT_EQ(HttpPutJson(port, path, R"({"name":"unknown","value":1})").http_status, 404);
+    for (const auto* body : {
+             "{}", "not-json",
+             R"({"name":"DFS_FILTER_MODE","value":0,"value":1})",
+             R"({"name":"DFS_FILTER_MODE","value":1,"extra":2})",
+             R"({"name":"DFS_FILTER_MODE","value":true})",
+             R"({"name":"DFS_FILTER_MODE","value":256})",
+             R"({"name":"MOONCAKE_DFS_MAX_BUCKET_COUNT","value":0})",
+             R"({"name":"MOONCAKE_DFS_MAX_BUCKET_COUNT","value":1.5})",
+             R"({"name":"MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS","value":-1})",
+             R"({"name":"MOONCAKE_DFS_EVICTION_HIGH_WATERMARK","value":0.6})",
+             R"({"name":"MOONCAKE_DFS_EVICTION_LOW_WATERMARK","value":0.95})",
+             R"({"name":"MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS","value":600001})"}) {
+        EXPECT_EQ(HttpPutJson(port, path, body).http_status, 400) << body;
+    }
+    EXPECT_EQ(HttpPutJson(port, path,
+        R"({"name":"MOONCAKE_DFS_READY_BUCKET_COUNT","value":1})").http_status, 409);
+    EXPECT_EQ(service->GetDfsMaxBucketCount().value(), 8);
+    EXPECT_DOUBLE_EQ(service->GetDfsBucketTuning()->eviction_high_watermark, 0.9);
+    admin.Stop();
+}
+
 TEST_F(DfsBucketTuningAdminTest, GetReportsCurrentValues) {
     WrappedMasterServiceConfig config;
     config.default_kv_lease_ttl = 5000;
