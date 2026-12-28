@@ -72,6 +72,26 @@ struct ObjectRouteTestPeer {
         return stripe.slots.bucket_count();
     }
 
+    // The bucket count reserved for one stripe's map; zero without a reserve.
+    static size_t StripeBucketFloor(const route::ObjectRoute& route,
+                                    size_t stripe_idx) {
+        const route::Stripe& stripe = route.stripes_[stripe_idx];
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        return stripe.bucket_floor;
+    }
+
+    // The bucket counts of every stripe, in stripe order.
+    static std::vector<size_t> AllStripeBucketCounts(
+        const route::ObjectRoute& route) {
+        std::vector<size_t> counts;
+        counts.reserve(route.stripes_.size());
+        for (const auto& stripe : route.stripes_) {
+            std::shared_lock<std::shared_mutex> lock(stripe.lock);
+            counts.push_back(stripe.slots.bucket_count());
+        }
+        return counts;
+    }
+
     // A handle on `key`'s slot, empty when the route has none. Holding it
     // keeps an empty slot in the map.
     static route::SlotHandle SlotRef(const route::ObjectRoute& route,

@@ -8189,6 +8189,68 @@ TEST_F(MasterServiceTest, CompiledMetadataStripeCountAppliesToMemoryAndDfs) {
     std::filesystem::remove_all(root);
 }
 
+// Reserving the default namespace touches stripe_count × floor × 8 bytes, so
+// a build with a large --dfs-hash-count would turn this into a gigabyte
+// allocation; the reservation itself is covered by the allocator and route
+// suites at any stripe count.
+TEST_F(MasterServiceTest, ExpectedKeyCountReservesDefaultNamespace) {
+    // 100 keys per stripe: the floor is 100 + 6 * sqrt(100) = 160.
+    constexpr uint64_t kKeysPerStripe = 100;
+    const size_t floor = ComputeStripeBucketFloor(
+        kKeysPerStripe * route::ObjectRoute::kDefaultStripeCount,
+        route::ObjectRoute::kDefaultStripeCount);
+    if (route::ObjectRoute::kDefaultStripeCount * floor * sizeof(void*) >
+        (size_t{64} << 20)) {
+        GTEST_SKIP() << "stripe reservation too large for a unit test at "
+                     << route::ObjectRoute::kDefaultStripeCount
+                     << " stripes";
+    }
+    ScopedEnvVar expected_key_count(
+        "MOONCAKE_DFS_EXPECTED_KEY_COUNT",
+        std::to_string(kKeysPerStripe *
+                       route::ObjectRoute::kDefaultStripeCount));
+    MasterService service;
+    EXPECT_EQ(MasterServiceTestPeer::MetadataStripeBucketFloor(service),
+              160u);
+    // Single-tenant mode builds the default namespace with its reserved
+    // stripes at startup, so no first write pays for them.
+    const auto* ns = MasterServiceTestPeer::Namespaces(service).Lookup(
+        TenantId::Default());
+    ASSERT_NE(ns, nullptr);
+    const size_t stripes = ObjectRouteTestPeer::StripeCount(ns->objects);
+    ASSERT_EQ(stripes, route::ObjectRoute::kDefaultStripeCount);
+    for (size_t i = 0; i < stripes; ++i) {
+        EXPECT_GE(ObjectRouteTestPeer::StripeBucketCount(ns->objects, i),
+                  floor);
+    }
+}
+
+TEST_F(MasterServiceTest, InvalidExpectedKeyCountReservesNothing) {
+    ScopedEnvVar expected_key_count("MOONCAKE_DFS_EXPECTED_KEY_COUNT",
+                                    "not-a-number");
+    MasterService service;
+    EXPECT_EQ(MasterServiceTestPeer::MetadataStripeBucketFloor(service), 0u);
+    EXPECT_EQ(MasterServiceTestPeer::Namespaces(service).Lookup(
+                  TenantId::Default()),
+              nullptr);
+}
+
+TEST_F(MasterServiceTest,
+       ExpectedKeyCountLeavesTheDefaultNamespaceLazyUnderMultiTenancy) {
+    // Creating a namespace under multi-tenancy registers a quota account for
+    // its tenant, so the default namespace is still built by its first write.
+    // No namespace is built here, so the reserve costs nothing at any stripe
+    // count.
+    ScopedEnvVar expected_key_count(
+        "MOONCAKE_DFS_EXPECTED_KEY_COUNT",
+        std::to_string(100 * route::ObjectRoute::kDefaultStripeCount));
+    MasterService service(MakeStrictTenantConfig({"left"}));
+    EXPECT_GT(MasterServiceTestPeer::MetadataStripeBucketFloor(service), 0u);
+    EXPECT_EQ(MasterServiceTestPeer::Namespaces(service).Lookup(
+                  TenantId::Default()),
+              nullptr);
+}
+
 TEST_F(MasterServiceTest, DfsBatchRouteAllocationFailureLeavesNoReservation) {
     const auto root = MakeDfsTestRoot("batch_namespace_failure");
     {

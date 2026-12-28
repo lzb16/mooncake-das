@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -827,7 +828,26 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
             mutable std::shared_mutex lock;
             ShardMap map;
             std::atomic<bool> shrink_pending{false};
+            // Bucket count reserved up front (see Reserve); a shard is never
+            // shrunk below it. Zero without a reserve.
+            size_t bucket_floor{0};
         };
+
+        // Gives every shard's map at least `floor` buckets before any key is
+        // indexed, so indexing the keys a deployment expects never rehashes a
+        // shard under its lock. Only raises the floor: a later call with a
+        // smaller value leaves the shards alone. Called from Init() and
+        // recovery, while no other thread reaches the index.
+        void Reserve(size_t floor) {
+            if (floor == 0) return;
+            std::unique_lock table_lock(shard_table_mutex_);
+            for (Shard& shard : shards_) {
+                std::unique_lock<std::shared_mutex> lock(shard.lock);
+                if (floor <= shard.bucket_floor) continue;
+                shard.map.rehash(floor);
+                shard.bucket_floor = shard.map.bucket_count();
+            }
+        }
 
         template <typename Apply>
         bool EraseIfMatchesAndApply(std::string_view key, int64_t bucket_id,
@@ -860,7 +880,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                                                    std::memory_order_acq_rel))
                     continue;
                 std::unique_lock<std::shared_mutex> lock(shard.lock);
-                ShrinkBucketsIfSparse(shard.map);
+                ShrinkBucketsIfSparse(shard.map, shard.bucket_floor);
                 ++processed;
             }
         }
@@ -927,7 +947,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                 return false;
             }
             shard.map.erase(it);
-            ShrinkBucketsIfSparse(shard.map);
+            ShrinkBucketsIfSparse(shard.map, shard.bucket_floor);
             return true;
         }
 
@@ -972,7 +992,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
        private:
         static void RequestShrink(Shard& shard) {
-            if (shard.map.bucket_count() > kShrinkMinBucketCount &&
+            // A reserved shard sits at its floor while it holds few keys; it
+            // is not sparse, so it must not keep asking for a shrink that
+            // ShrinkBucketsIfSparse would decline.
+            if (shard.map.bucket_count() >
+                    std::max(kShrinkMinBucketCount, shard.bucket_floor) &&
                 shard.map.size() < shard.map.bucket_count() / 4) {
                 shard.shrink_pending.store(true, std::memory_order_release);
             }

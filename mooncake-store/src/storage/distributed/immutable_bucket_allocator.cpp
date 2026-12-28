@@ -386,6 +386,20 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         return marker_result;
     }
 
+    const size_t configured_floor = ComputeStripeBucketFloor(
+        config.expected_key_count, ShardedKeyIndex::kShards);
+    if (configured_floor > 0) {
+        const auto start = std::chrono::steady_clock::now();
+        key_index_.Reserve(configured_floor);
+        LOG(INFO) << "DFS key index reserved " << configured_floor
+                  << " buckets per shard for expected_key_count="
+                  << config.expected_key_count << " in "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count()
+                  << " ms";
+    }
+
     auto recovered = RecoverFromDisk(bucket_recovery_enabled_);
     if (!recovered) {
         fs_adapter_->Shutdown();
@@ -3942,6 +3956,18 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
         AddUsedBytes(bucket->append_offset.load(std::memory_order_relaxed));
         buckets_.emplace(bucket_id, std::move(bucket));
         SyncBucketCountLocked();
+    }
+
+    // The winners are exactly the keys about to be indexed. Their shard bucket
+    // arrays are given first, so indexing them rehashes no shard; Reserve only
+    // raises the floor, so a larger configured floor still stands.
+    const size_t recovery_floor = ComputeStripeBucketFloor(
+        static_cast<uint64_t>(winners.size()), ShardedKeyIndex::kShards);
+    if (recovery_floor > 0) {
+        key_index_.Reserve(recovery_floor);
+        LOG(INFO) << "DFS key index reserved " << recovery_floor
+                  << " buckets per shard for " << winners.size()
+                  << " recovered keys";
     }
 
     // Drop entries that lost the duplicate-key race, then index the winners.

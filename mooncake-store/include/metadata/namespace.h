@@ -45,11 +45,12 @@ class Namespace final : private route::RouteObserver {
         TenantId id = {}, NamespacePolicy* policy = nullptr,
         std::unique_ptr<PolicyAttachment> attachment = nullptr,
         std::unique_ptr<EvictionIndex> eviction_index = nullptr,
-        size_t stripe_count = route::ObjectRoute::kDefaultStripeCount)
+        size_t stripe_count = route::ObjectRoute::kDefaultStripeCount,
+        size_t stripe_bucket_floor = 0)
         // The route is built first, so it reads the index before it moves.
         : objects(this,
                   eviction_index != nullptr && eviction_index->observes_reads(),
-                  stripe_count),
+                  stripe_count, stripe_bucket_floor),
           id_(std::move(id)),
           policy_(policy),
           attachment_(std::move(attachment)),

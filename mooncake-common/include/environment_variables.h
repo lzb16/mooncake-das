@@ -169,6 +169,9 @@ struct DistributedStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_BUCKET_CREATE_CONCURRENCY);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_BUCKET_DELETE_CONCURRENCY);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_EVICTION_CONCURRENCY);
+    // Master only: expected steady-state key count used to reserve the hash
+    // stripe bucket arrays up front. Zero disables the reservation.
+    MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_DFS_EXPECTED_KEY_COUNT);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS);
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_DFS_DIRECT_READ_ENABLED);
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_DFS_DIRECT_WRITE_ENABLED);

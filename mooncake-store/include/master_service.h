@@ -1420,6 +1420,13 @@ class MasterService {
     MasterService(const MasterServiceConfig& config,
                   size_t metadata_stripe_count);
     const size_t metadata_stripe_count_;
+    // MOONCAKE_DFS_EXPECTED_KEY_COUNT as read once at construction; zero
+    // disables the reservation.
+    const uint64_t metadata_expected_key_count_;
+    // Bucket count reserved in every stripe of every namespace's route at
+    // construction, derived from the expected key count; zero reserves
+    // nothing and keeps the lazy rehash behavior.
+    const size_t metadata_stripe_bucket_floor_;
     // Test injection before the namespace is allocated.
     std::function<void()> before_namespace_create_hook_;
 
@@ -1431,7 +1438,7 @@ class MasterService {
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
                                : policy_->OnNamespaceCreated(tenant_id),
-            nullptr, metadata_stripe_count_);
+            nullptr, metadata_stripe_count_, metadata_stripe_bucket_floor_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,

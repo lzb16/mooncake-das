@@ -229,6 +229,9 @@ using SlotMap = std::unordered_map<std::string, KeySlot, TransparentStringHash,
 struct Stripe {
     mutable std::shared_mutex lock;
     SlotMap slots;
+    // Bucket count reserved up front; ShrinkBucketsIfSparse never shrinks
+    // the map below it. Zero when nothing was reserved.
+    size_t bucket_floor{0};
 };
 
 // A counted hold on a slot. A slot that holds no object stays in the route's
@@ -296,8 +299,8 @@ inline void SlotHandle::reset() noexcept {
         // far more slots than it does now would keep its high-water buckets
         // for good. Rehashing moves no node, so the slots guards point at stay
         // put; only map iterators, which a cursor holds under the shared
-        // stripe lock, are invalidated.
-        ShrinkBucketsIfSparse(stripe->slots);
+        // stripe lock, are invalidated. A reserved stripe keeps its floor.
+        ShrinkBucketsIfSparse(stripe->slots, stripe->bucket_floor);
     }
 }
 
@@ -442,14 +445,20 @@ class ObjectRoute {
     }
 
     // `observer`, when set, outlives the route; it hears of read releases
-    // only when `report_reads` is set.
+    // only when `report_reads` is set. `stripe_bucket_floor`, when positive,
+    // is the bucket count every stripe's map is given up front (see
+    // ComputeStripeBucketFloor), so a route that stays within its budget
+    // never rehashes a stripe on the request path.
     explicit ObjectRoute(RouteObserver* observer = nullptr,
                          bool report_reads = false,
-                         size_t stripe_count = kDefaultStripeCount)
+                         size_t stripe_count = kDefaultStripeCount,
+                         size_t stripe_bucket_floor = 0)
         : observer_(observer),
           report_reads_(observer != nullptr && report_reads),
           stripe_count_(ValidateStripeCount(stripe_count)),
-          stripes_(stripe_count_) {}
+          stripes_(stripe_count_) {
+        ReserveStripeBuckets(stripe_bucket_floor);
+    }
     ObjectRoute(const ObjectRoute&) = delete;
     ObjectRoute& operator=(const ObjectRoute&) = delete;
 
@@ -553,6 +562,18 @@ class ObjectRoute {
                 "ObjectRoute stripe count out of range");
         }
         return count;
+    }
+
+    // Called from the constructor only, while no guard or cursor can reach
+    // the route, so no stripe lock is taken. The floor records the bucket
+    // count the map actually got, which rehash() may round above the request,
+    // so a stripe at its floor is never seen as shrinkable.
+    void ReserveStripeBuckets(size_t floor) {
+        if (floor == 0) return;
+        for (Stripe& stripe : stripes_) {
+            stripe.slots.rehash(floor);
+            stripe.bucket_floor = stripe.slots.bucket_count();
+        }
     }
 
     [[nodiscard]] Stripe& StripeOf(std::string_view key) const {

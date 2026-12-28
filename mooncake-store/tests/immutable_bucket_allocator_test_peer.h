@@ -65,6 +65,28 @@ class ImmutableBucketAllocatorTestPeer {
         return index.shards_.capacity();
     }
 
+    // The bucket floor reserved for `key`'s shard; zero without a reserve.
+    static size_t IndexShardBucketFloor(
+        const ImmutableBucketAllocator& allocator, const std::string& key) {
+        const auto& index = allocator.key_index_;
+        std::shared_lock table_lock(index.shard_table_mutex_);
+        if (index.shards_.empty()) return 0;
+        const auto& shard = index.shards_[index.ShardIndex(key)];
+        std::shared_lock<std::shared_mutex> lock(shard.lock);
+        return shard.bucket_floor;
+    }
+
+    // Whether `key`'s shard has a shrink pending for the maintenance tick.
+    static bool IndexShrinkPending(const ImmutableBucketAllocator& allocator,
+                                   const std::string& key) {
+        const auto& index = allocator.key_index_;
+        std::shared_lock table_lock(index.shard_table_mutex_);
+        if (index.shards_.empty()) return false;
+        const auto& shard = index.shards_[index.ShardIndex(key)];
+        std::shared_lock<std::shared_mutex> lock(shard.lock);
+        return shard.shrink_pending.load(std::memory_order_acquire);
+    }
+
     static void SetBeforeReplacementAllocatorHook(
         ImmutableBucketAllocator& allocator, std::function<void()> hook) {
         allocator.before_replacement_allocator_hook_for_testing_ =

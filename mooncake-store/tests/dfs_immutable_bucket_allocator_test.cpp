@@ -4493,6 +4493,150 @@ TEST(ImmutableBucketAllocatorTest, FreeDefersIndexRehashUntilMaintenance) {
               capacity);
 }
 
+// Reserving the key index touches kShards × floor × 8 bytes, so a build with
+// a large --dfs-hash-count would turn these unit tests into gigabyte
+// allocations. They run only while the reservation fits this budget.
+constexpr size_t kIndexReserveTestBudgetBytes = size_t{64} << 20;
+
+bool IndexReserveFitsBudget(size_t floor) {
+    return kDefaultDfsHashStripeCount * floor * sizeof(void*) <=
+           kIndexReserveTestBudgetBytes;
+}
+
+TEST(ImmutableBucketAllocatorTest, ExpectedKeyCountReservesTheKeyIndexAtInit) {
+    TempDir tmp("bucket_index_reserve");
+    auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+    config.bucket_recovery_enabled = false;
+    // 100 keys per shard: the floor is 100 + 6 * sqrt(100) = 160.
+    constexpr uint64_t kKeysPerShard = 100;
+    config.expected_key_count = kKeysPerShard * kDefaultDfsHashStripeCount;
+    const size_t floor =
+        ComputeStripeBucketFloor(config.expected_key_count,
+                                 kDefaultDfsHashStripeCount);
+    ASSERT_EQ(floor, 160u);
+    if (!IndexReserveFitsBudget(floor)) {
+        GTEST_SKIP() << "key index reservation too large for a unit test at "
+                     << kDefaultDfsHashStripeCount << " shards";
+    }
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+
+    auto entry = alloc.Allocate("reserved", 128);
+    ASSERT_TRUE(entry);
+    const size_t reserved =
+        ImmutableBucketAllocatorTestPeer::IndexCapacity(alloc, "reserved");
+    EXPECT_GE(reserved, floor);
+    // The floor records what the map got, so a shard at it is never asked to
+    // shrink, which would only make the maintenance tick lock it for nothing.
+    EXPECT_EQ(ImmutableBucketAllocatorTestPeer::IndexShardBucketFloor(
+                  alloc, "reserved"),
+              reserved);
+    alloc.Free("reserved", *entry);
+    EXPECT_FALSE(ImmutableBucketAllocatorTestPeer::IndexShrinkPending(
+        alloc, "reserved"));
+    alloc.MaintainKeyIndex();
+    EXPECT_EQ(
+        ImmutableBucketAllocatorTestPeer::IndexCapacity(alloc, "reserved"),
+        reserved);
+}
+
+TEST(ImmutableBucketAllocatorTest, ReservedShardKeepsItsFloorOnceItThinsOut) {
+    TempDir tmp("bucket_index_reserve_shrink");
+    // 1000 keys per shard: the floor is 1000 + 6 * sqrt(1000) = 1190, above
+    // kShrinkMinBucketCount so the floor, not the constant, decides.
+    constexpr uint64_t kKeysPerShard = 1000;
+    const size_t floor = ComputeStripeBucketFloor(
+        kKeysPerShard * kDefaultDfsHashStripeCount,
+        kDefaultDfsHashStripeCount);
+    ASSERT_GT(floor, kShrinkMinBucketCount);
+    if (!IndexReserveFitsBudget(floor)) {
+        GTEST_SKIP() << "key index reservation too large for a unit test at "
+                     << kDefaultDfsHashStripeCount << " shards";
+    }
+    auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+    config.bucket_recovery_enabled = false;
+    config.expected_key_count = kKeysPerShard * kDefaultDfsHashStripeCount;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_EQ(
+        ImmutableBucketAllocatorTestPeer::IndexShardBucketFloor(alloc, "x"),
+        ImmutableBucketAllocatorTestPeer::IndexCapacity(alloc, "x"));
+
+    // Grow one shard's map far past its floor, as indexing many keys would,
+    // then index a single key in it.
+    const size_t high_water = ImmutableBucketAllocatorTestPeer::IndexCapacity(
+        alloc, "thins", 2 * kShrinkMinBucketCount);
+    ASSERT_GT(high_water, floor);
+    auto entry = alloc.Allocate("thins", 128);
+    ASSERT_TRUE(entry);
+
+    // Freeing shrinks the shard once the tick runs, but never below its floor.
+    alloc.Free("thins", *entry);
+    EXPECT_TRUE(ImmutableBucketAllocatorTestPeer::IndexShrinkPending(
+        alloc, "thins"));
+    alloc.MaintainKeyIndex();
+    const size_t thinned =
+        ImmutableBucketAllocatorTestPeer::IndexCapacity(alloc, "thins");
+    EXPECT_GE(thinned, floor);
+    EXPECT_LT(thinned, high_water);
+    EXPECT_EQ(ImmutableBucketAllocatorTestPeer::IndexShardBucketFloor(
+                  alloc, "thins"),
+              thinned);
+    // At its floor the shard no longer asks to shrink.
+    EXPECT_FALSE(ImmutableBucketAllocatorTestPeer::IndexShrinkPending(
+        alloc, "thins"));
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     RecoveryReservesTheKeyIndexForTheRecoveredKeys) {
+    TempDir tmp("bucket_recover_reserve");
+    // 20 keys per shard: the recovery floor is 20 + 6 * sqrt(20) = 47, which
+    // no shard reaches by growth alone from 20 keys.
+    constexpr size_t kKeysPerShard = 20;
+    const size_t key_count = kKeysPerShard * kDefaultDfsHashStripeCount;
+    const size_t floor =
+        ComputeStripeBucketFloor(key_count, kDefaultDfsHashStripeCount);
+    ASSERT_EQ(floor, 47u);
+    // Sealing that many entries is linear in the shard count; keep the test
+    // short on large --dfs-hash-count builds.
+    if (key_count > 50000) {
+        GTEST_SKIP() << key_count << " recovered keys is too many for a unit "
+                        "test";
+    }
+    const uint64_t capacity = (key_count + 2) * kAlignment;
+    {
+        ImmutableBucketAllocator alloc;
+        ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), capacity, 8)));
+        for (size_t i = 0; i < key_count; ++i) {
+            const std::string key = "recovered_" + std::to_string(i);
+            auto entry = alloc.Allocate(key, 128);
+            ASSERT_TRUE(entry);
+            ASSERT_TRUE(alloc.MarkCommitted(key, *entry));
+        }
+        // Seal the bucket so its metadata reaches disk.
+        ASSERT_TRUE(
+            RollOverActiveBucket(alloc, "filler", capacity).has_value());
+    }
+
+    ImmutableBucketAllocator recovered;
+    ASSERT_TRUE(recovered.Init(MakeBucketConfig(tmp.path(), capacity, 8)));
+    ASSERT_EQ(recovered.TakeRecoveredReplicas().size(), key_count);
+    // No configured floor: the reserve came from the recovered key count.
+    for (const std::string key : {"recovered_0", "recovered_1", "recovered_2",
+                                  "recovered_3", "recovered_4", "recovered_5",
+                                  "recovered_6", "recovered_7"}) {
+        EXPECT_GE(
+            ImmutableBucketAllocatorTestPeer::IndexCapacity(recovered, key),
+            floor)
+            << key;
+        EXPECT_EQ(
+            ImmutableBucketAllocatorTestPeer::IndexShardBucketFloor(recovered,
+                                                                   key),
+            ImmutableBucketAllocatorTestPeer::IndexCapacity(recovered, key))
+            << key;
+    }
+}
+
 TEST(ImmutableBucketAllocatorTest,
      EvictionScanFindsVictimPast256PendingBuckets) {
     TempDir tmp("bucket_eviction_budget");

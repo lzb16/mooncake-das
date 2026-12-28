@@ -1132,6 +1132,7 @@ is required.
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
 | `MOONCAKE_DFS_EVICTION_CONCURRENCY` | Master | `8` | Number of worker threads for parallel per-key validation and metadata erasure during DFS bucket eviction (set to `0` or `1` to run inline on the eviction thread). |
+| `MOONCAKE_DFS_EXPECTED_KEY_COUNT` | Master | `0` | Expected steady-state key count. When set, every hash stripe's bucket array is reserved for that many keys (divided by the stripe count, plus a statistical margin) when the master starts, so neither the metadata route nor the bucket allocator key index rehashes a stripe while the key count stays within the budget. `0` disables the reservation. |
 
 Set the hash stripe count for both the per-tenant L3/L4 metadata route and the
 L4 immutable bucket allocator's key index at build time with CMake
@@ -1144,8 +1145,8 @@ binary and restart the master with it.
 Budget `N × sizeof(route::Stripe)` per tenant namespace and
 `N × sizeof(ShardedKeyIndex::Shard)` for the active immutable bucket allocator.
 On a typical 64-bit Linux build with libstdc++, these structures are about
-112 and 120 bytes per stripe, respectively. That is about 112 KiB per tenant
-and 120 KiB for the allocator at `1024`, or 56 MiB per tenant and 60 MiB for the
+120 and 128 bytes per stripe, respectively. That is about 120 KiB per tenant
+and 128 KiB for the allocator at `1024`, or 60 MiB per tenant and 64 MiB for the
 allocator at `524288`. These estimates cover the tables themselves. Keys,
 objects, and hash map storage add to the total.
 
@@ -1159,6 +1160,27 @@ Start with `1024`. A practical tuning range is `256` to `4096`: use the lower
 end when many tenant namespaces share a master, and test the upper end when
 profiling shows stripe-lock contention. Before using larger counts, measure
 contention and budget for all tenants and the recovery peak.
+
+Each stripe's map still grows by rehashing under the stripe's exclusive lock,
+which stalls every reader of that stripe for the length of the rehash. Set
+`MOONCAKE_DFS_EXPECTED_KEY_COUNT` to reserve each stripe's bucket array up
+front instead: the master divides the count by the stripe count, adds a
+six-sigma margin for the hash distribution, and gives every stripe's map that
+many buckets as the namespace is built, so a table that stays within the
+budget never rehashes on the request path. The bucket allocator's key index
+receives the same reservation at startup and, from the recovered key count,
+again before it indexes recovered entries. The reservation moves memory to
+startup rather than adding to it: a table that grows to the same size holds
+the same bucket array, only rehashed into place over time. Budget
+`N × F × 8` bytes per tenant namespace and the same again for the allocator,
+where `F` is about `T / N + 6 × sqrt(T / N)`; at `200000000` keys and `32768`
+stripes that is about 1.7 GB each. The count is per namespace: under
+multi-tenancy every tenant's namespace is reserved for the full count when
+its first key is written, so scale the value to a tenant rather than to the
+cluster; that first write carries the reservation time, and if the memory
+cannot be allocated the write fails with an allocation error and the
+namespace is not created. In single-tenant mode the default namespace is
+built at master startup so the first write does not pay for the reservation.
 
 `MOONCAKE_DFS_SHARD_COUNT` configures physical shard files for the shard
 allocator separately.

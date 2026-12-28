@@ -67,6 +67,10 @@ struct DistributedStorageConfig {
     // validation and metadata erasure during DFS bucket eviction. Set to 1
     // to execute inline on the calling thread.
     int eviction_concurrency = 8;
+    // Master only: expected steady-state key count. The bucket allocator's
+    // key index reserves its shard bucket arrays for that many keys up front
+    // so indexing them never rehashes a shard. Zero reserves nothing.
+    uint64_t expected_key_count = 0;
     // Shared wait budget for one BatchAllocate, not a filesystem I/O timeout.
     // Tune against healthy pool-wait/create latency; must be positive. Direct
     // synchronous creation (ready_bucket_target == 0) is not interruptible.

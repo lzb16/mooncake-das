@@ -260,6 +260,8 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.eviction_concurrency = Environ::ReadOr(
         Variables::MOONCAKE_DFS_EVICTION_CONCURRENCY,
         config.eviction_concurrency);
+    config.expected_key_count = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_EXPECTED_KEY_COUNT, config.expected_key_count);
     config.bucket_allocation_timeout_ms =
         Environ::ReadOr(Variables::MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS,
                         config.bucket_allocation_timeout_ms);
@@ -307,6 +309,7 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", bucket_create_concurrency=" << bucket_create_concurrency
         << ", bucket_delete_concurrency=" << bucket_delete_concurrency
         << ", eviction_concurrency=" << eviction_concurrency
+        << ", expected_key_count=" << expected_key_count
         << ", bucket_allocation_timeout_ms=" << bucket_allocation_timeout_ms
         << ", direct_read_enabled=" << direct_read_enabled
         << ", direct_write_enabled=" << direct_write_enabled

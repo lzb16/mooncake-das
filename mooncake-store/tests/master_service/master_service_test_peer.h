@@ -469,6 +469,10 @@ class MasterServiceTestPeer {
     static const auto& Namespaces(const MasterService& service) {
         return service.namespaces_;
     }
+    // Bucket count reserved in every namespace stripe; zero without a reserve.
+    static size_t MetadataStripeBucketFloor(const MasterService& service) {
+        return service.metadata_stripe_bucket_floor_;
+    }
 
     static void SetBeforeNamespaceCreateHook(MasterService& service,
                                              std::function<void()> hook) {

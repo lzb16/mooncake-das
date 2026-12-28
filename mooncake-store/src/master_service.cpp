@@ -39,6 +39,7 @@
 #include "http_metadata_server.h"
 #include "master_metric_manager.h"
 #include "common.h"
+#include "common/dfs_hash_stripe_count.h"
 #include "common/network.h"
 #include "config/dfs_enablement_config.h"
 #include "config/master_metadata_config.h"
@@ -517,6 +518,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
 MasterService::MasterService(const MasterServiceConfig& config,
                              size_t metadata_stripe_count)
     : metadata_stripe_count_(metadata_stripe_count),
+      metadata_expected_key_count_(Environ::ReadOr(
+          DistributedStorageEnvironmentVariables::
+              MOONCAKE_DFS_EXPECTED_KEY_COUNT,
+          uint64_t{0})),
+      metadata_stripe_bucket_floor_(ComputeStripeBucketFloor(
+          metadata_expected_key_count_, metadata_stripe_count)),
       graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
               auto result =
@@ -816,6 +823,32 @@ MasterService::MasterService(const MasterServiceConfig& config,
         false);
     LOG(INFO) << "L3/DFS master metadata hash stripe count="
               << metadata_stripe_count_;
+    if (metadata_stripe_bucket_floor_ > 0) {
+        const uint64_t reserved_bucket_bytes =
+            static_cast<uint64_t>(metadata_stripe_count_) *
+            static_cast<uint64_t>(metadata_stripe_bucket_floor_) *
+            sizeof(void*);
+        LOG(INFO) << "L3/DFS master metadata stripe bucket floor="
+                  << metadata_stripe_bucket_floor_
+                  << ", expected_key_count=" << metadata_expected_key_count_
+                  << ", reserved_bucket_bytes_per_namespace_approx="
+                  << reserved_bucket_bytes;
+        // A namespace reserves its stripe tables as it is built. In
+        // single-tenant mode the default namespace is built here so the first
+        // write does not pay for it. Under multi-tenancy creating a namespace
+        // registers a quota account for its tenant, so there each tenant's
+        // first write builds its namespace instead.
+        if (!enable_multi_tenants_) {
+            const auto start = std::chrono::steady_clock::now();
+            (void)namespaces_.GetOrCreate(TenantId::Default());
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            LOG(INFO) << "Default namespace metadata stripes reserved in "
+                      << elapsed_ms << " ms";
+        }
+    }
     InitDfsAllocatorFromEnvironment(config);
     kv_event_publisher_ =
         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));

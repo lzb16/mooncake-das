@@ -87,6 +87,7 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar max_inflight_bytes{
         "MOONCAKE_DFS_BATCH_GET_MAX_INFLIGHT_BYTES"};
     ScopedEnvVar force_replica{"MOONCAKE_DFS_FORCE_ONE_REPLICA"};
+    ScopedEnvVar expected_key_count{"MOONCAKE_DFS_EXPECTED_KEY_COUNT"};
 };
 
 void ExpectDefaultConfig(const DistributedStorageConfig& config) {
@@ -102,6 +103,7 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_DOUBLE_EQ(config.eviction_low_watermark, 0.7);
     EXPECT_EQ(config.deferred_free_duration, std::chrono::seconds(30));
     EXPECT_EQ(config.eviction_check_interval, std::chrono::seconds(5));
+    EXPECT_EQ(config.expected_key_count, 0u);
     EXPECT_TRUE(config.direct_read_enabled);
     EXPECT_TRUE(config.direct_write_enabled);
     EXPECT_TRUE(config.object_storage_config_path.empty());
@@ -240,6 +242,21 @@ TEST_F(DistributedStorageConfigTest, ReadsValidEnvironmentValues) {
     EXPECT_NE(formatted.find("shard_count=8"), std::string::npos);
     EXPECT_NE(formatted.find("eviction_high_watermark=0.85"),
               std::string::npos);
+}
+
+TEST_F(DistributedStorageConfigTest, ReadsExpectedKeyCount) {
+    env.expected_key_count.Set("200000000");
+    auto config = DistributedStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.expected_key_count, 200000000u);
+    EXPECT_NE(config.FormatStr().find("expected_key_count=200000000"),
+              std::string::npos);
+
+    // An invalid value warns and falls back to no reservation.
+    testing::internal::CaptureStderr();
+    env.expected_key_count.Set("not-a-number");
+    config = DistributedStorageConfig::FromEnvironment();
+    testing::internal::GetCapturedStderr();
+    EXPECT_EQ(config.expected_key_count, 0u);
 }
 
 TEST_F(DistributedStorageConfigTest, PreservesAliasPrecedence) {

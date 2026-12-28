@@ -565,6 +565,81 @@ TEST(ObjectRouteTest, AStripeGivesItsBucketsBackAsItsSlotsGo) {
     EXPECT_TRUE(route.Contains(keys.front()));
 }
 
+TEST(ObjectRouteTest, ReserveGivesEveryStripeItsFloor) {
+    ObjectRoute route(nullptr, false, 64, 5000);
+    ASSERT_EQ(ObjectRouteTestPeer::StripeCount(route), 64u);
+    for (size_t i = 0; i < 64; ++i) {
+        EXPECT_GE(ObjectRouteTestPeer::StripeBucketCount(route, i), 5000u);
+        // The floor is what the map got, so a stripe at it is never seen as
+        // shrinkable even when rehash() rounded the request up.
+        EXPECT_EQ(ObjectRouteTestPeer::StripeBucketFloor(route, i),
+                  ObjectRouteTestPeer::StripeBucketCount(route, i));
+    }
+}
+
+TEST(ObjectRouteTest, WithoutAReserveNoStripeHasAFloor) {
+    ObjectRoute route;
+    for (size_t i = 0; i < ObjectRouteTestPeer::StripeCount(route); ++i) {
+        EXPECT_EQ(ObjectRouteTestPeer::StripeBucketFloor(route, i), 0u);
+    }
+}
+
+TEST(ObjectRouteTest, ReservedStripesDoNotRehashUpToTheBudget) {
+    // 64 stripes, 4096 keys: 64 per stripe on average with the 6-sigma floor.
+    constexpr size_t kStripes = 64;
+    constexpr size_t kKeys = kStripes * 64;
+    const size_t floor = ComputeStripeBucketFloor(kKeys, kStripes);
+    ASSERT_GT(floor, 64u);
+    ObjectRoute route(nullptr, false, kStripes, floor);
+    const auto before = ObjectRouteTestPeer::AllStripeBucketCounts(route);
+
+    std::vector<std::string> keys;
+    keys.reserve(kKeys);
+    for (size_t i = 0; i < kKeys; ++i) {
+        keys.push_back("reserve_" + std::to_string(i));
+        ASSERT_NE(PublishObject(route, keys.back()), 0u);
+    }
+    EXPECT_EQ(route.ObjectCount(), kKeys);
+    // No stripe grew: the whole budget fit in the reserved bucket arrays.
+    EXPECT_EQ(ObjectRouteTestPeer::AllStripeBucketCounts(route), before);
+
+    for (const auto& key : keys) {
+        ASSERT_TRUE(TearDownKey(route, key));
+    }
+    EXPECT_EQ(ObjectRouteTestPeer::AllStripeBucketCounts(route), before);
+}
+
+TEST(ObjectRouteTest, AReservedStripeKeepsItsFloorAsItsSlotsGo) {
+    constexpr size_t kFloor = 5000;
+    ObjectRoute route(nullptr, false, 64, kFloor);
+    // Keys that all land in one stripe, enough to grow its map far past the
+    // floor.
+    const size_t stripe = route.StripeIndex("reserved_shrink_0");
+    std::vector<std::string> keys;
+    for (size_t i = 0; keys.size() < 4 * kFloor;) {
+        std::string key = "reserved_shrink_" + std::to_string(i++);
+        if (route.StripeIndex(key) == stripe) {
+            keys.push_back(std::move(key));
+        }
+    }
+    for (const auto& key : keys) {
+        ASSERT_NE(PublishObject(route, key), 0u);
+    }
+    const size_t high_water =
+        ObjectRouteTestPeer::StripeBucketCount(route, stripe);
+    ASSERT_GT(high_water, kFloor);
+
+    // Tearing the objects down shrinks the stripe, but never below its floor.
+    for (const auto& key : keys) {
+        ASSERT_TRUE(TearDownKey(route, key));
+    }
+    EXPECT_GE(ObjectRouteTestPeer::StripeBucketCount(route, stripe), kFloor);
+    EXPECT_LT(ObjectRouteTestPeer::StripeBucketCount(route, stripe),
+              high_water);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketFloor(route, stripe),
+              ObjectRouteTestPeer::StripeBucketCount(route, stripe));
+}
+
 // --- Cursors -----------------------------------------------------------------
 
 TEST(ObjectRouteTest, ReadCursorVisitsEveryObjectOnce) {
