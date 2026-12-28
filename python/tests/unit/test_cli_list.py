@@ -108,8 +108,22 @@ class ListTest(unittest.TestCase):
         self.assertNotIn("Environment Variables", output)
         self.assertIn("No matching", self.query("args", "-r", "client", "--optional"))
 
+    def test_bucket_recovery_warning(self):
+        output = self.query("env", "-b", "l4", "-r", "master", "--optional")
+        row = output.split("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", 1)[1].split("\n\n")[0]
+        text = " ".join(row.split())
+        self.assertIn("startup cleanup deletes existing bucket files", text)
+        self.assertIn("new buckets do not write .meta files", text)
+
+    def test_mount_allowlist_roles(self):
+        for role in ("master", "embedded-client"):
+            output = self.query("env", "-b", "l4", "-r", role, "--optional")
+            self.assertIn("MOONCAKE_DFS_ALLOWED_FS_TYPES", output)
+            self.assertIn("nfs4", output)
+
     def test_shared_roles(self):
-        self.assertIn("MC_STORE_MEMCPY", self.query("env", "-r", "embedded-client", "--required"))
+        required = self.query("env", "-b", "l4", "-r", "embedded-client", "--required")
+        self.assertRegex(required, r"MC_STORE_MEMCPY\s+bool\s+auto\s+Set to 1\.")
         client = self.query("env", "-r", "client")
         for name in ("MC_STORE_MEMCPY", "MOONCAKE_DFS_FORCE_ONE_REPLICA",
                      "MOONCAKE_OFFLOAD_ENABLED", "MC_STORE_DFS_READ_TRACE"):

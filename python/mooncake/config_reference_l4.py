@@ -44,9 +44,11 @@ L4_CONFIGS = (
     ),
     Config(
         "MOONCAKE_DFS_ALLOWED_FS_TYPES", "string",
-        "parastor,storage,kingstorage,hdcfs,storage_uni", MASTER_OPTIONAL,
-        "Comma-separated filesystem types accepted by Master mount checks. "
-        "Include the actual mounted type. Vendor source checks still apply.",
+        "parastor,storage,kingstorage,hdcfs,storage_uni",
+        {"master": "optional", "embedded-client": "optional"},
+        "Each process reads its own comma-separated allowlist for DFS mount "
+        "checks. Set it on both Master and embedded clients. Filesystem types "
+        "must match exactly (for example, nfs4). Vendor source checks still apply.",
     ),
     Config(
         "MOONCAKE_DFS_ALIGNMENT", "uint64", "4096", ALL_OPTIONAL,
@@ -137,8 +139,9 @@ L4_CONFIGS = (
     ),
     Config(
         "MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "bool", "false", MASTER_OPTIONAL,
-        "Recover replicas from old buckets on restart. When disabled, old "
-        "files are retained but their replicas are not recovered.",
+        "Enable bucket metadata persistence and replica recovery on Master "
+        "restart. When disabled, startup cleanup deletes existing bucket files "
+        "and new buckets do not write .meta files.",
     ),
     Config(
         "--enable_offload", "bool", "false", {"master": "required", "client": "required"},
@@ -249,9 +252,10 @@ L4_CONFIGS = (
         "I/O requests.",
     ),
     Config(
-        "MC_STORE_MEMCPY", "bool", "0", EMBEDDED_REQUIRED,
-        "Set to 1. Allow same-process copies through a local staging buffer instead "
-        "of remote transfers during DFS restore.",
+        "MC_STORE_MEMCPY", "bool", "auto", EMBEDDED_REQUIRED,
+        "Set to 1. Allow same-process copies through a local staging buffer "
+        "during DFS restore. When unset, memcpy is enabled only for TCP-only "
+        "transports and disabled when non-TCP transports are available.",
     ),
     # Shared pinned backing replaces the separate restore/prefetch/write arenas.
     Config(
