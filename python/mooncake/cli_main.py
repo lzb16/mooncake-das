@@ -7,6 +7,8 @@ import sys
 import textwrap
 from itertools import zip_longest
 
+from .admin_client import AdminError
+from .cli_runtime import register_runtime_commands
 from .config_reference_l3 import L3_CONFIGS
 from .config_reference_l4 import L4_CONFIGS
 
@@ -80,7 +82,13 @@ def main(argv=None):
             f"--{key}", dest="requirement", action="store_const", const=key,
             help=f"Show only {key} settings",
         )
+    register_runtime_commands(commands)
     args = parser.parse_args(argv)
+    if hasattr(args, "handler"):
+        try:
+            return args.handler(args)
+        except (AdminError, EOFError) as exc:
+            parser.exit(1, f"Error: {exc}\n")
     width = shutil.get_terminal_size(fallback=(160, 24)).columns
     groups = [
         (key.upper(), configs) for key, configs in BACKENDS.items()

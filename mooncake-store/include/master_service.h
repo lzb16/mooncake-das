@@ -174,6 +174,17 @@ class MasterService {
         uint32_t new_interval_seconds);
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
 
+    static constexpr uint32_t kDefaultDfsHeartbeatSeconds = 30;
+    static constexpr uint8_t kDefaultDfsFilterMode = 0;
+
+    tl::expected<int64_t, ErrorCode> GetDfsMaxBucketCount() const;
+    uint32_t GetDfsHeartbeatInterval() const {
+        return dfs_heartbeat_interval_seconds_.load(std::memory_order_acquire);
+    }
+    uint64_t GetDfsBatchTimeoutFixedMs() const {
+        return dfs_batch_timeout_fixed_ms_.load(std::memory_order_acquire);
+    }
+
     // 1 filters DFS allocation and existence checks; Get may still read DFS.
     uint8_t GetDfsFilterMode() const {
         return dfs_filter_mode_.load(std::memory_order_acquire);
@@ -2353,7 +2364,7 @@ class MasterService {
 
     bool use_disk_replica_{false};
     std::atomic<bool> enable_dfs_{false};
-    std::atomic<uint8_t> dfs_filter_mode_{0};
+    std::atomic<uint8_t> dfs_filter_mode_{kDefaultDfsFilterMode};
     bool enable_dfs_bucket_recovery_{false};
     bool dfs_restore_from_bucket_metadata_{true};
     double dfs_bucket_low_utilization_threshold_{0.05};
@@ -2375,7 +2386,7 @@ class MasterService {
     // the bucket-specific lifecycle calls (MarkCommitted, two-phase eviction,
     // recovery, deferred metadata flush) that are not part of the common
     // interface.
-    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
+    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{kDefaultDfsHeartbeatSeconds};
     std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
         kDefaultDfsBatchTimeoutFixedMs};
     // Published UUIDs are immutable. Keep their addresses valid until all

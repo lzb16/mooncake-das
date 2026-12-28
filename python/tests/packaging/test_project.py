@@ -16,6 +16,8 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 CLI_MODULES = (
     "cli.py",
     "cli_main.py",
+    "admin_client.py",
+    "cli_runtime.py",
     "config_reference.py",
     "config_reference_l3.py",
     "config_reference_l4.py",

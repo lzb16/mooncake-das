@@ -284,6 +284,15 @@ class WrappedMasterService {
         uint32_t new_interval_seconds);
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
+    tl::expected<int64_t, ErrorCode> GetDfsMaxBucketCount() const {
+        return master_service_.GetDfsMaxBucketCount();
+    }
+    uint32_t GetDfsHeartbeatInterval() const {
+        return master_service_.GetDfsHeartbeatInterval();
+    }
+    uint64_t GetDfsBatchTimeoutFixedMs() const {
+        return master_service_.GetDfsBatchTimeoutFixedMs();
+    }
     uint8_t GetDfsFilterMode() const;
     tl::expected<MasterService::DfsBucketTuning, ErrorCode>
     GetDfsBucketTuning() const;
