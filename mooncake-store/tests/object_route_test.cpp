@@ -127,6 +127,84 @@ TEST(ObjectRouteTest, WriteKeyHoldsAnExistingObject) {
     EXPECT_EQ(route.Read("k1")->generation(), generation);
 }
 
+TEST(ObjectRouteTest, BoundedSamplingResumesWithoutHoldingKeys) {
+    ObjectRoute objects;
+    std::vector<std::string> expected;
+    for (int i = 0; i < 300; ++i) {
+        expected.push_back("sample-" + std::to_string(i));
+        ASSERT_NE(PublishObject(objects, expected.back()), 0u);
+    }
+
+    ObjectRoute::SamplePosition pos;
+    std::vector<std::string> actual;
+    size_t batches = 0;
+    while (pos.stripe < ObjectRoute::kStripeCount) {
+        ASSERT_LT(++batches, 10000u);
+        std::vector<ObjectRef> refs;
+        objects.Sample(pos, 7,
+                       [&](const std::string& key, Generation generation,
+                           const ObjectMetadata&, const route::ObjectState&) {
+                           refs.push_back({key, generation});
+                           return true;
+                       });
+        ASSERT_LE(refs.size(), 7u);
+        for (const auto& ref : refs) {
+            auto hold = objects.TryWrite(ref.key);
+            ASSERT_TRUE(hold);
+            EXPECT_EQ(hold->generation(), ref.generation);
+            actual.push_back(ref.key);
+        }
+    }
+    EXPECT_EQ(Sorted(actual), Sorted(expected));
+}
+
+// A visitor that returns false stops the walk on that entry without
+// consuming it: the next window starts from the same entry.
+TEST(ObjectRouteTest, SampleStopsAtAnEntryWithoutConsumingIt) {
+    ObjectRoute objects;
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_NE(PublishObject(objects, "stop-" + std::to_string(i)), 0u);
+    }
+    // Hash order is not insertion order, so record the walk order first.
+    std::vector<std::string> order;
+    ObjectRoute::SamplePosition pos;
+    while (pos.stripe < ObjectRoute::kStripeCount) {
+        objects.Sample(pos, 100,
+                       [&](const std::string& key, Generation,
+                           const ObjectMetadata&, const route::ObjectState&) {
+                           order.push_back(key);
+                           return true;
+                       });
+    }
+    ASSERT_EQ(order.size(), 10u);
+
+    pos = {};
+    size_t seen = 0;
+    bool stopped = false;
+    while (!stopped && pos.stripe < ObjectRoute::kStripeCount) {
+        objects.Sample(
+            pos, 100,
+            [&](const std::string&, Generation, const ObjectMetadata&,
+                const route::ObjectState&) {
+                if (++seen < 3) return true;
+                stopped = true;
+                return false;
+            });
+    }
+    EXPECT_EQ(seen, 3u);
+
+    std::vector<std::string> rest;
+    while (pos.stripe < ObjectRoute::kStripeCount) {
+        objects.Sample(pos, 100,
+                       [&](const std::string& key, Generation,
+                           const ObjectMetadata&, const route::ObjectState&) {
+                           rest.push_back(key);
+                           return true;
+                       });
+    }
+    EXPECT_EQ(rest, std::vector<std::string>(order.begin() + 2, order.end()));
+}
+
 TEST(ObjectRouteTest, GenerationsAreNeverReused) {
     ObjectRoute route;
     const Generation first = PublishObject(route, "k1");

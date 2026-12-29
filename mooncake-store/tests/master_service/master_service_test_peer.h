@@ -100,6 +100,63 @@ class MasterServiceTestPeer {
         service.need_mem_eviction_ = true;
     }
 
+    // Master RSS pressure eviction: the scheduler state that decides when the
+    // next round may start, and a way to push that check to "now" so a test
+    // does not wait out a backoff.
+    static uint64_t KeyPressureRound(const MasterService& service) {
+        return service.key_pressure_.round;
+    }
+
+    static uint64_t KeyPressureNoProgress(const MasterService& service) {
+        return service.key_pressure_.no_progress;
+    }
+
+    static uint64_t KeyPressureNoEffect(const MasterService& service) {
+        return service.key_pressure_.no_effect;
+    }
+
+    static uint64_t KeyPressureRemaining(const MasterService& service) {
+        return service.key_pressure_.remaining;
+    }
+
+    static bool KeyPressureGroupBlocked(const MasterService& service) {
+        return service.key_pressure_.group_blocked;
+    }
+
+    // Caps the steps one Tick() runs, so a test can leave a round in flight.
+    static void SetKeyPressureTickStepLimit(MasterService& service,
+                                            size_t limit) {
+        service.key_pressure_.tick_step_limit = limit;
+    }
+
+    static uint64_t KeyPressureRunDeleted(const MasterService& service) {
+        return service.key_pressure_.run_deleted;
+    }
+
+    // Entries and key bytes the current sampling window has queued.
+    static size_t KeyPressureCandidateCount(const MasterService& service) {
+        return service.key_pressure_.candidates.size();
+    }
+
+    static size_t KeyPressureCandidateBytes(const MasterService& service) {
+        size_t bytes = 0;
+        for (const auto& candidate : service.key_pressure_.candidates) {
+            bytes += candidate.ref.key.size();
+        }
+        return bytes;
+    }
+
+    static std::chrono::seconds KeyPressureBackoff(
+        const MasterService& service) {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            service.key_pressure_.next_check -
+            MasterService::KeyPressureEviction::Clock::now());
+    }
+
+    static void ClearKeyPressureBackoff(MasterService& service) {
+        service.key_pressure_.next_check = {};
+    }
+
     static bool SetProcessingKeyForTest(MasterService& service, const std::string& key, bool processing) {
         auto hold = WriteObject(service, ObjectIdentity{TenantId::Default(), key});
         if (!hold) return false;

@@ -13,6 +13,9 @@
 
 namespace mooncake {
 
+// A failed read leaves bytes untouched. Never reuse a previous scrape.
+bool ReadProcessRssBytes(uint64_t& bytes);
+
 /**
  * @brief Allocator counters sampled from jemalloc, in a library-friendly form.
  *
@@ -81,6 +84,31 @@ using JemallocStatsCollector = bool (*)(JemallocSnapshot&);
  *                  Passing nullptr uninstalls the current collector.
  */
 void SetJemallocStatsCollector(JemallocStatsCollector collector);
+
+/**
+ * @brief Purge every jemalloc arena's dirty and muzzy pages.
+ *
+ * Installed by the same executable as the collector, since only that side
+ * links jemalloc. The master's key pressure eviction calls it after a round
+ * that deleted keys, so the pages its own transient allocations left behind
+ * go back to the OS without relying on MALLOC_CONF.
+ */
+using JemallocPurgeFn = void (*)();
+void SetJemallocPurgeFn(JemallocPurgeFn purge);
+
+/**
+ * @brief Live bytes reported by the installed collector.
+ *
+ * Returns false when no collector is installed. The value is jemalloc's
+ * stats.allocated: it drops the moment an object is freed, which the RSS
+ * does not do until a whole slab empties.
+ */
+bool ReadJemallocAllocatedBytes(uint64_t& bytes);
+
+/**
+ * @brief Run the installed purge hook; a no-op without one.
+ */
+void PurgeJemallocArenas();
 
 // Forward declaration for cross-namespace friend access (test-only).
 namespace test {

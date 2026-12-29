@@ -518,8 +518,64 @@ class ObjectRoute {
     // The member keys of one group, as a snapshot to resolve again: a key in
     // it may hold a different object by the time the caller reads it, or none.
     [[nodiscard]] std::vector<std::string> GroupMembers(
-        std::string_view group_id) const {
-        return groups_.Members(group_id);
+        std::string_view group_id, size_t limit = SIZE_MAX) const {
+        return groups_.Members(group_id, limit);
+    }
+
+    [[nodiscard]] size_t GroupMemberCount(std::string_view group_id) const {
+        return groups_.MemberCount(group_id);
+    }
+
+    // A weak scan for background sampling. Only numeric positions survive
+    // a yield. Rehash can skip or revisit a key, so consumers must revalidate.
+    struct SamplePosition {
+        size_t stripe = 0;
+        size_t start_stripe = 0;
+        size_t bucket = 0;
+        size_t offset = 0;
+    };
+
+    // Like ReadCursor, the visitor runs under a stripe lock. Inspect only
+    // the supplied record and retain no references into it across calls.
+    // The visitor returns false to stop at an entry without consuming it,
+    // so the next window starts from that entry again.
+    template <typename Visitor>
+    void Sample(SamplePosition& pos, size_t limit, Visitor&& visit) const {
+        AssertNotInCursor();
+        size_t work = 0;
+        while (pos.stripe < kStripeCount && work < limit) {
+            auto& stripe =
+                stripes_[(pos.start_stripe + pos.stripe) % kStripeCount];
+            std::shared_lock lock(stripe.lock);
+            auto& slots = stripe.slots;
+            while (pos.bucket < slots.bucket_count() && work < limit) {
+                auto it = slots.begin(pos.bucket);
+                const auto end = slots.end(pos.bucket);
+                for (size_t i = 0; i < pos.offset && it != end; ++i) ++it;
+                for (; it != end && work < limit; ++it) {
+                    auto& slot = it->second;
+                    SlotLock<LockMode::kRead> read(slot.mutex_,
+                                                   std::try_to_lock);
+                    if (read.owns_lock() && slot.record_) {
+                        const auto& record = *slot.record_;
+                        if (!visit(slot.key(), record.generation,
+                                   record.metadata, record.state)) {
+                            return;
+                        }
+                    }
+                    ++work;
+                    ++pos.offset;
+                }
+                if (it != end) return;
+                ++work;
+                ++pos.bucket;
+                pos.offset = 0;
+            }
+            if (pos.bucket >= slots.bucket_count()) {
+                ++pos.stripe;
+                pos.bucket = pos.offset = 0;
+            }
+        }
     }
 
     // Rebuilds group membership and the group leases from object metadata,

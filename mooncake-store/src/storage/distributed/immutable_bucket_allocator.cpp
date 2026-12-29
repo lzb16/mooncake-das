@@ -48,6 +48,8 @@ int64_t CurrentTimeNs() {
         .count();
 }
 
+int64_t CurrentTimeMs() { return CurrentTimeNs() / 1000000; }
+
 bool IsLive(BucketEntryState state) {
     return state == BucketEntryState::PENDING ||
            state == BucketEntryState::COMMITTED;
@@ -700,15 +702,24 @@ void ImmutableBucketAllocator::MarkMetaDirty(BucketState& bucket) const {
     }
 }
 
-void ImmutableBucketAllocator::SealActiveBucketLocked() {
+ImmutableBucketAllocator::BucketPtr
+ImmutableBucketAllocator::SealActiveBucketLocked() {
     const int64_t old_active_id =
         active_bucket_id_.exchange(-1, std::memory_order_acq_rel);
-    if (old_active_id < 0) return;
+    if (old_active_id < 0) return {};
     BucketPtr old_active = FindBucket(old_active_id);
-    if (!old_active) return;
+    if (!old_active) return {};
     {
         std::unique_lock<std::shared_mutex> bucket_lock(old_active->mutex);
-        if (old_active->sealed.load(std::memory_order_relaxed)) return;
+        if (old_active->sealed.load(std::memory_order_relaxed)) {
+            // The eviction thread sealed it first. Return it anyway: the caller
+            // only flushes what it gets back, and a bucket sealed a moment ago
+            // may still have no `.meta` on disk, which a restart would treat as
+            // an orphan and delete along with its committed objects.
+            // FlushDirtyMetadata rechecks the bucket identity and eviction
+            // state, so a bucket that is already being evicted is skipped.
+            return old_active;
+        }
         // Publish dirty flags before setting `sealed` so FlushDirtyMetadata
         // never observes `sealed == true` with `meta_dirty == false` for a
         // freshly sealed bucket.
@@ -721,6 +732,7 @@ void ImmutableBucketAllocator::SealActiveBucketLocked() {
         old_active->sealed.store(true, std::memory_order_release);
     }
     TrackLowUtilization(*old_active);
+    return old_active;
 }
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::PersistMetadata(
@@ -950,14 +962,14 @@ void ImmutableBucketAllocator::RecordBucketCreationFailureLocked(ErrorCode error
 }
 
 ImmutableBucketAllocator::BucketPtr
-ImmutableBucketAllocator::PromoteReadyBucketLocked() {
+ImmutableBucketAllocator::PromoteReadyBucketLocked(BucketPtr& sealed) {
     while (!ready_bucket_ids_.empty()) {
         const int64_t bucket_id = ready_bucket_ids_.front();
         ready_bucket_ids_.pop_front();
         BucketPtr bucket = FindBucket(bucket_id);
         if (!bucket || !bucket->ready.load(std::memory_order_acquire)) continue;
 
-        SealActiveBucketLocked();
+        sealed = SealActiveBucketLocked();
         bucket->ready.store(false, std::memory_order_release);
         active_bucket_id_.store(bucket_id, std::memory_order_release);
         const int64_t now_ns = CurrentTimeNs();
@@ -1303,6 +1315,7 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
 
     ErrorCode error = ErrorCode::OK;
     BucketPtr bucket;
+    BucketPtr sealed;
     bool preallocated = false;
     bool publish = false;
     try {
@@ -1347,7 +1360,7 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
             }
         }
         if (publish) {
-            SealActiveBucketLocked();
+            sealed = SealActiveBucketLocked();
             active_bucket_id_.store(bucket->bucket_id,
                                     std::memory_order_release);
             TouchLru(bucket->bucket_id,
@@ -1381,7 +1394,7 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
     if (!publish && (preallocated || error != ErrorCode::FILE_OPEN_FAIL)) {
         DeleteBucketFiles(reservation->bucket_id);
     }
-    if (publish) FlushDirtyMetadata();
+    if (sealed) FlushMetadata(1, sealed);
     lock.lock();
 
     if (!publish) {
@@ -1474,12 +1487,13 @@ ImmutableBucketAllocator::EnsureActiveBucket(
         }
 
         if (!ready_bucket_ids_.empty()) {
-            auto promoted = PromoteReadyBucketLocked();
+            BucketPtr sealed;
+            auto promoted = PromoteReadyBucketLocked(sealed);
             if (promoted) {
                 // Persist the bucket just sealed by the promotion before the
                 // allocation returns, preserving the existing crash boundary.
                 lock.unlock();
-                FlushDirtyMetadata();
+                if (sealed) FlushMetadata(1, sealed);
                 lock.lock();
                 continue;
             }
@@ -2415,62 +2429,194 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     }
 }
 
-size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
+size_t ImmutableBucketAllocator::DrainDirtyMetadata(
+    const std::atomic<bool>& running, size_t budget, bool* more) {
+    if (!fs_adapter_ || !bucket_recovery_enabled_) return 0;
+
+    constexpr size_t kBatchSize = 32;
+    // A bounded drain also stops once it has that much metadata serialized or
+    // has spent this long writing, whichever comes first.
+    constexpr size_t kMaxBytes = 32ull << 20;
+    constexpr auto kMaxDuration = std::chrono::milliseconds(20);
+    const bool bounded = budget != SIZE_MAX;
+    const auto started = std::chrono::steady_clock::now();
+
+    // A bounded drain writes one bucket at a time, so the byte and time budgets
+    // below are checked against numbers that are already up to date; writing a
+    // batch would only let the whole batch through before they are consulted.
+    const size_t batch_size = bounded ? 1 : kBatchSize;
+    std::vector<BucketPtr> pending;
+    pending.reserve(batch_size);
+    std::unordered_set<int64_t> failed;
+    // A bucket is attempted at most once per drain: a deletion that dirties it
+    // again while it is being written belongs to the next window.
+    std::unordered_set<int64_t> claimed;
+    size_t flushed = 0;
+    size_t attempted = 0;
+    size_t bytes = 0;
+    size_t next_offset = 0;
+    size_t last_total = 0;
+    bool over_budget = false;
+    while (running.load()) {
+        auto ids = GetBucketIdSnapshot();
+        if (!ids) break;
+        const size_t total = ids->bucket_ids.size();
+        last_total = total;
+        // A bounded drain resumes where the previous call stopped: restarting
+        // from the front would starve every bucket behind a prefix that keeps
+        // failing to write or keeps getting dirtied again.
+        const size_t start =
+            bounded && total > 0
+                ? drain_scan_offset_.load(std::memory_order_relaxed) % total
+                : 0;
+        size_t queued = 0;
+        for (size_t i = 0; i < total; ++i) {
+            if (!running.load()) break;
+            if (bounded && (attempted >= budget || bytes >= kMaxBytes ||
+                            std::chrono::steady_clock::now() - started >=
+                                kMaxDuration)) {
+                over_budget = true;
+                break;
+            }
+            const size_t index = (start + i) % total;
+            next_offset = (index + 1) % total;
+            auto bucket = FindBucket(ids->bucket_ids[index]);
+            if (!bucket || !bucket->sealed || bucket->evicting ||
+                (!bucket->meta_dirty && !bucket->mtime_dirty) ||
+                failed.contains(ids->bucket_ids[index]) ||
+                !claimed.insert(ids->bucket_ids[index]).second) {
+                continue;
+            }
+            ++queued;
+            ++attempted;
+            pending.push_back(std::move(bucket));
+            if (pending.size() >= batch_size) {
+                flushed += WriteDirtyMetadata(pending, &failed, &bytes);
+                pending.clear();
+            }
+        }
+        if (!pending.empty() && running.load()) {
+            flushed += WriteDirtyMetadata(pending, &failed, &bytes);
+        }
+        pending.clear();
+        if (queued) {
+            VLOG(1) << "action=dfs_bucket_metadata_drain dirty_buckets="
+                    << queued << " metadata_written=" << flushed
+                    << " retry_buckets=" << failed.size();
+        }
+        // Mutations racing a write set the dirty bit again. Revisit untouched
+        // buckets before sleeping, but leave failed writes for the next
+        // scheduled drain.
+        if (queued == 0 || over_budget) break;
+    }
+    LOG_IF(WARNING, !failed.empty())
+        << "action=dfs_bucket_metadata_retry dirty_buckets=" << failed.size();
+
+    if (bounded && last_total > 0) {
+        drain_scan_offset_.store(next_offset, std::memory_order_relaxed);
+    }
+
+    // Stopping at the budget leaves work behind: the caller should come back
+    // immediately, unless nothing was written at all (all writes failed), in
+    // which case waiting for the next maintenance tick avoids spinning. The
+    // saved offset makes sure that tick starts behind the failing buckets.
+    if (more != nullptr) {
+        *more = over_budget && flushed > 0;
+    }
+
+    // A bounded drain is the periodic one, so it owns the backlog warning:
+    // more than half of the sealed buckets dirty, or no `.meta` written for
+    // over a minute, means flushing is falling behind the deletions. Sampling
+    // it means walking every bucket, so it runs once a minute at most; a
+    // self-scheduled drain would otherwise repeat the scan for every batch.
+    const int64_t now_ms = CurrentTimeMs();
+    if (bounded && now_ms - last_flush_backlog_check_ms_.load(
+                                std::memory_order_relaxed) >= 60000) {
+        last_flush_backlog_check_ms_.store(now_ms, std::memory_order_relaxed);
+        size_t sealed = 0;
+        size_t dirty = 0;
+        if (auto ids = GetBucketIdSnapshot(); ids) {
+            for (auto id : ids->bucket_ids) {
+                auto bucket = FindBucket(id);
+                if (!bucket || !bucket->sealed ||
+                    bucket->evicting.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                ++sealed;
+                if (bucket->meta_dirty.load(std::memory_order_acquire) ||
+                    bucket->mtime_dirty.load(std::memory_order_acquire)) {
+                    ++dirty;
+                }
+            }
+        }
+        const int64_t last_write =
+            last_meta_write_ms_.load(std::memory_order_relaxed);
+        const bool stale =
+            sealed > 0 && (last_write == 0 || now_ms - last_write > 60000);
+        if (dirty > 0 && (dirty * 2 > sealed || stale)) {
+            LOG(WARNING) << "action=dfs_bucket_flush_backlog dirty=" << dirty
+                         << " sealed=" << sealed
+                         << " last_write_ms=" << last_write;
+        }
+    }
+    return flushed;
+}
+
+size_t ImmutableBucketAllocator::FlushDirtyMetadata(size_t limit) {
+    return FlushMetadata(limit, {});
+}
+
+size_t ImmutableBucketAllocator::FlushMetadata(size_t limit,
+                                               const BucketPtr& sealed) {
     // With recovery disabled nothing here is ever recovered: no `.meta` file is
     // written, and the seal-time mtime refresh has no consumer either.
     if (!fs_adapter_ || !bucket_recovery_enabled_) {
         return 0;
     }
 
-    struct PendingWrite {
-        int64_t bucket_id = -1;
-        BucketPtr bucket_identity;
-    };
-    std::vector<PendingWrite> pending;
-    {
-        std::shared_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
-        pending.reserve(buckets_.size());
-        for (const auto& [bucket_id, bucket] : buckets_) {
-            // An unsealed bucket is deliberately never written: it is still
-            // being appended to, and its data is discarded on the next start.
-            if (!bucket->sealed.load(std::memory_order_acquire) ||
-                bucket->evicting.load(std::memory_order_acquire)) {
-                continue;
+    std::vector<BucketPtr> pending;
+    if (sealed) {
+        // Always enter the I/O stripe, even when a concurrent flush has
+        // claimed the dirty bit but has yet to finish its first write.
+        pending.push_back(sealed);
+    } else {
+        auto ids = GetBucketIdSnapshot();
+        if (!ids || ids->bucket_ids.empty()) return 0;
+        const size_t count = ids->bucket_ids.size();
+        const bool bounded = limit != SIZE_MAX;
+        size_t pos = bounded ? flush_position_.load() % count : 0;
+        size_t scan = bounded ? std::min<size_t>(count, 1024) : count;
+        for (size_t i = 0; i < scan && pending.size() < limit; ++i) {
+            const auto id = ids->bucket_ids[pos];
+            pos = (pos + 1) % count;
+            auto bucket = FindBucket(id);
+            if (bucket && bucket->sealed && !bucket->evicting &&
+                (bucket->meta_dirty || bucket->mtime_dirty)) {
+                pending.push_back(std::move(bucket));
             }
-            const bool write_metadata =
-                bucket->meta_dirty.load(std::memory_order_acquire);
-            const bool touch_mtime =
-                bucket_recovery_enabled_ &&
-                bucket->mtime_dirty.load(std::memory_order_acquire);
-            if (!write_metadata && !touch_mtime) {
-                continue;
-            }
-            pending.push_back({bucket_id, bucket});
         }
+        if (bounded) flush_position_.store(pos);
     }
-    if (pending.empty()) return 0;
+    return WriteDirtyMetadata(pending);
+}
 
-    // Deterministic order keeps concurrent flushes from interleaving writes to
-    // the same bucket in an unpredictable sequence.
-    std::sort(pending.begin(), pending.end(),
-              [](const PendingWrite& lhs, const PendingWrite& rhs) {
-                  return lhs.bucket_id < rhs.bucket_id;
-              });
-
+size_t ImmutableBucketAllocator::WriteDirtyMetadata(
+    const std::vector<BucketPtr>& pending,
+    std::unordered_set<int64_t>* failed, size_t* bytes_written) {
     // Phase 1: serialize and persist every dirty `.meta` under MetadataIoStripe
     // so concurrent FlushDirtyMetadata() calls on the same bucket can never
     // write snapshots out of order.
-    std::vector<PendingWrite> mtime_items;
+    std::vector<BucketPtr> mtime_items;
     mtime_items.reserve(pending.size());
     size_t flushed = 0;
     for (const auto& item : pending) {
         std::shared_lock<std::shared_mutex> root_lock(
             metadata_io_root_mutex_);
         std::lock_guard<std::mutex> metadata_lock(
-            MetadataIoStripe(item.bucket_id));
+            MetadataIoStripe(item->bucket_id));
 
-        BucketPtr bucket = FindBucket(item.bucket_id);
-        if (!bucket || bucket.get() != item.bucket_identity.get() ||
+        BucketPtr bucket = FindBucket(item->bucket_id);
+        if (!bucket || bucket.get() != item.get() ||
             bucket->evicting.load(std::memory_order_acquire) ||
             !bucket->sealed.load(std::memory_order_acquire)) {
             continue;
@@ -2495,6 +2641,11 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
                 bucket_recovery_enabled_ &&
                 bucket->mtime_dirty.exchange(false, std::memory_order_acq_rel);
             if (write_metadata) {
+                // A bucket whose entries were all deleted still has to be
+                // written: until the low-utilization sweep actually removes
+                // the data and metadata files, the stale `.meta` is the only
+                // thing a restart would recover, and it would republish the
+                // deleted keys. "Dirty means write" is the contract.
                 snapshot = SnapshotLocked(*bucket);
             }
         }
@@ -2504,8 +2655,9 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
             if (!persisted) {
                 // Put the flags back so a later tick retries the `.meta` write;
                 // the mtime refresh rides along with it.
-                BucketPtr current = FindBucket(item.bucket_id);
-                if (current && current.get() == item.bucket_identity.get()) {
+                if (failed) failed->insert(item->bucket_id);
+                BucketPtr current = FindBucket(item->bucket_id);
+                if (current && current.get() == item.get()) {
                     current->meta_dirty.store(true, std::memory_order_release);
                     if (touch_mtime) {
                         current->mtime_dirty.store(true,
@@ -2515,21 +2667,30 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
                 continue;
             }
             ++flushed;
+            last_meta_write_ms_.store(CurrentTimeMs(),
+                                      std::memory_order_relaxed);
+            if (bytes_written != nullptr) {
+                // Approximate: the in-memory entry shape, not the encoded key
+                // length, which is close enough to bound one drain's volume.
+                *bytes_written +=
+                    sizeof(PersistedBucketMetadata) +
+                    snapshot.entries.size() * sizeof(PersistedBucketEntry);
+            }
         }
         if (touch_mtime) mtime_items.push_back(item);
     }
 
     // Phase 2: refresh mtime on the sealed data files, one open per bucket.
     for (const auto& item : mtime_items) {
-        BucketPtr bucket = FindBucket(item.bucket_id);
+        BucketPtr bucket = FindBucket(item->bucket_id);
         const bool still_ours =
-            bucket && bucket.get() == item.bucket_identity.get() &&
+            bucket && bucket.get() == item.get() &&
             !bucket->evicting.load(std::memory_order_acquire) &&
             !bucket->frozen.load(std::memory_order_acquire);
         if (!still_ours) continue;
 
         const int status = mooncake::ext::DfeProvider::Instance().SealBucket(
-            BucketDataPath(item.bucket_id));
+            BucketDataPath(item->bucket_id));
         if (status != MOONCAKE_EXT_STATUS_OK) {
             if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
                 status == MOONCAKE_EXT_STATUS_DISABLED ||
@@ -2542,7 +2703,7 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
             static DfsLogLimiter log_limiter;
             if (auto suppressed = log_limiter.ShouldLog()) {
                 LOG(WARNING) << "Failed to finalize DFS bucket, bucket_id="
-                             << item.bucket_id << ", status=" << status
+                             << item->bucket_id << ", status=" << status
                              << ", suppressed=" << *suppressed;
             }
             if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||

@@ -10879,6 +10879,1258 @@ TEST_F(MasterServiceTest, DfsWireExitsBackfillShardPathAndKeepCompactMemory) {
     }
 }
 
+namespace {
+
+// Never succeeds, so a pressure round cannot tell whether its deletion moved
+// the RSS and has to report an unknown verdict.
+bool UnreadableRssForTesting(uint64_t&) { return false; }
+
+// A reader that always reports the same value, so a round's start and end
+// readings match and its verdict does not depend on the process's real RSS.
+uint64_t g_fixed_rss_bytes = 0;
+
+bool FixedRssForTesting(uint64_t& rss) {
+    rss = g_fixed_rss_bytes;
+    return true;
+}
+
+// Stands in for jemalloc's stats.allocated, which a test binary has no
+// collector for. A test lowers it between a round's start and its end to
+// play a round that freed memory.
+uint64_t g_fixed_allocated_bytes = 0;
+
+bool FixedAllocatedForTesting(uint64_t& bytes) {
+    bytes = g_fixed_allocated_bytes;
+    return true;
+}
+
+}  // namespace
+
+// Two DFS-only keys go, the two keys that keep a memory replica stay, and the
+// round backs off 30 s because it met its target without moving the RSS.
+TEST_F(MasterServiceTest, KeyPressureDeletesOnlyDfsOnlyObjects) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_dfs_only");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    // An already expired lease keeps every key eligible for the round.
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    // The round owns its state, so the periodic eviction thread must not tick
+    // it concurrently.
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+
+    for (const auto* key : {"dfsonly_a", "dfsonly_b"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    for (const auto* key : {"memory_a", "memory_b"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     ReplicateConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 4u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    // Half of four keys is two, and only the DFS-only keys are eligible.
+    EXPECT_FALSE(
+        service.GetReplicaList("dfsonly_a", TenantId::Default()).has_value());
+    EXPECT_FALSE(
+        service.GetReplicaList("dfsonly_b", TenantId::Default()).has_value());
+    EXPECT_TRUE(
+        service.GetReplicaList("memory_a", TenantId::Default()).has_value());
+    EXPECT_TRUE(
+        service.GetReplicaList("memory_b", TenantId::Default()).has_value());
+    EXPECT_EQ(service.GetKeyCount(), 2u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoProgress(service), 0u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 25);
+    EXPECT_LE(backoff.count(), 31);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Equal to the threshold does not start a round; one byte over does.
+TEST_F(MasterServiceTest, KeyPressureStartsOnlyOverTheRssThreshold) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_trigger");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "only_key", TenantId::Default(), 4096,
+                                 DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(client, "only_key", TenantId::Default(),
+                       ReplicaType::ALL));
+
+    service.SetKeyPressureRssForTesting(nullptr, 1000000);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 0u);
+    EXPECT_EQ(service.GetKeyCount(), 1u);
+
+    // The trigger path backs off 5 s after an idle tick, so push it to now.
+    service.SetKeyPressureRssForTesting(nullptr, 1000001);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(service.GetKeyCount(), 0u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Three rounds that delete nothing and do not move the RSS stop the retries
+// for 300 s instead of hammering the route every 60 s.
+TEST_F(MasterServiceTest, KeyPressureBlocksAfterThreeIneffectiveRounds) {
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    // The default lease keeps the only key ineligible, so nothing is deleted.
+    MasterService service;
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(
+        service.PutStart(client, "leased_key", TenantId::Default(), 4096,
+                         ReplicateConfig())
+            .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(client, "leased_key", TenantId::Default(),
+                       ReplicaType::ALL));
+    ASSERT_EQ(service.GetKeyCount(), 1u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    for (int round = 0; round < 3; ++round) {
+        service.RunKeyPressureRoundForTesting();
+    }
+
+    EXPECT_EQ(service.GetKeyCount(), 1u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoProgress(service), 3u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 295);
+    EXPECT_LE(backoff.count(), 300);
+}
+
+// A round that starts on a fresh reading and then cannot read the RSS again
+// has an unknown verdict: it neither resets nor extends the streak.
+TEST_F(MasterServiceTest, KeyPressureUnknownRoundKeepsTheStreak) {
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterService service;
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(
+        service.PutStart(client, "leased_key", TenantId::Default(), 4096,
+                         ReplicateConfig())
+            .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(client, "leased_key", TenantId::Default(),
+                       ReplicaType::ALL));
+
+    service.SetKeyPressureRssForTesting(UnreadableRssForTesting, 2000000);
+    service.RunKeyPressureRoundForTesting();
+
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoProgress(service), 0u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 55);
+    EXPECT_LE(backoff.count(), 60);
+}
+
+// A target met while the RSS actually falls only needs the short 5 s pause.
+TEST_F(MasterServiceTest, KeyPressureResumesQuicklyWhenTheRssDrops) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_rss_drop");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "only_key", TenantId::Default(), 4096,
+                                 DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(client, "only_key", TenantId::Default(),
+                       ReplicaType::ALL));
+
+    // The round starts on 2 MB and ends on 1 MB: half the target deleted and a
+    // real drop, so the next check comes after 5 s.
+    g_fixed_rss_bytes = 1000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, 2000000);
+    service.RunKeyPressureRoundForTesting();
+
+    EXPECT_EQ(service.GetKeyCount(), 0u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 4);
+    EXPECT_LE(backoff.count(), 5);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// The ratio is a per-round target, not a cap: while the RSS stays high, round
+// after round keeps deleting, so three rounds remove 9 of 30 keys, not 3.
+TEST_F(MasterServiceTest, KeyPressureKeepsDeletingAcrossRounds) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_multi_round");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 30; ++i) {
+        const auto key = "kp_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(
+            service.PutEnd(client, key, TenantId::Default(), ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 30u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    for (int round = 0; round < 3; ++round) {
+        service.RunKeyPressureRoundForTesting();
+    }
+
+    // ceil(30 * 0.1) + ceil(27 * 0.1) + ceil(24 * 0.1) = 9.
+    EXPECT_EQ(service.GetKeyCount(), 21u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Deleting without lowering the RSS is not progress: after two such rounds the
+// strategy pauses instead of emptying the cache.
+TEST_F(MasterServiceTest, KeyPressurePausesWhenDeletionDoesNotLowerTheRss) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_ineffective");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 30; ++i) {
+        const auto key = "kp_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(
+            service.PutEnd(client, key, TenantId::Default(), ReplicaType::ALL));
+    }
+
+    // Every round reads the same RSS before and after its deletions.
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 1u);
+    service.RunKeyPressureRoundForTesting();
+
+    // Six of thirty keys are gone while the RSS never moved, so the next round
+    // waits five minutes instead of thirty seconds.
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 2u);
+    EXPECT_EQ(service.GetKeyCount(), 24u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 290);
+    EXPECT_LE(backoff.count(), 300);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A round on an already clean route deletes nothing, starts nothing and leaves
+// the metadata as it was.
+TEST_F(MasterServiceTest, KeyPressureRoundIsIdempotent) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_idempotent");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "only_key", TenantId::Default(), 4096,
+                                 DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(client, "only_key", TenantId::Default(),
+                       ReplicaType::ALL));
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+    ASSERT_EQ(service.GetKeyCount(), 0u);
+    const auto rounds = MasterServiceTestPeer::KeyPressureRound(service);
+    ASSERT_EQ(rounds, 1u);
+
+    // Nothing is left to delete, so the second round is a no-op.
+    service.RunKeyPressureRoundForTesting();
+    EXPECT_EQ(service.GetKeyCount(), 0u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), rounds);
+    EXPECT_FALSE(
+        service.GetReplicaList("only_key", TenantId::Default()).has_value());
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Bucket recovery only controls `.meta` persistence: with it off the deletion
+// still takes effect immediately and nothing is written for it.
+TEST_F(MasterServiceTest, KeyPressureWorksWithoutBucketRecovery) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_no_recovery");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar recovery("MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED", "0");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "only_key", TenantId::Default(), 4096,
+                                 DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(client, "only_key", TenantId::Default(),
+                       ReplicaType::ALL));
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    EXPECT_EQ(service.GetKeyCount(), 0u);
+    size_t meta_files = 0;
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(dfs_root, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() == ".meta") ++meta_files;
+    }
+    EXPECT_EQ(meta_files, 0u);
+
+    std::error_code remove_ec;
+    std::filesystem::remove_all(dfs_root, remove_ec);
+}
+
+// The strategy needs the bucket allocator: under the shard allocator it must
+// stay off even while the RSS is over the threshold.
+TEST_F(MasterServiceTest, KeyPressureStaysOffInShardMode) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_shard");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar shard_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "shard");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "only_key", TenantId::Default(), 4096,
+                                 DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(client, "only_key", TenantId::Default(),
+                       ReplicaType::ALL));
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 0u);
+    EXPECT_EQ(service.GetKeyCount(), 1u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A group is deleted whole even when it does not fit the remaining target: the
+// last one may overshoot by up to kMaxGroup keys. Otherwise a target smaller
+// than the group size would never delete anything.
+TEST_F(MasterServiceTest, KeyPressureDeletesAGroupThatExceedsTheTarget) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_group_exceeds");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    auto group_config = DfsOnlyConfig();
+    group_config.group_ids = std::vector<std::string>{"kp_group"};
+    for (const auto* key : {"grp_a", "grp_b"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     group_config)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 2u);
+
+    // 10% of two keys is one, so the group overshoots the target by one key.
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    EXPECT_EQ(service.GetKeyCount(), 0u);
+    EXPECT_FALSE(
+        service.GetReplicaList("grp_a", TenantId::Default()).has_value());
+    EXPECT_FALSE(
+        service.GetReplicaList("grp_b", TenantId::Default()).has_value());
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// The drop is credited across the run of rounds, not per round: memory often
+// comes back only after the round that deleted the objects already ended.
+TEST_F(MasterServiceTest, KeyPressureCreditsADropThatArrivesLate) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_late_drop");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    const auto config = DfsOnlyConfig();
+    // Four keys: the run cap is half of them, and the second round has to be
+    // able to run.
+    for (const auto* key : {"late_a", "late_b", "late_c", "late_d"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     config)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 4u);
+
+    // Round one ends where it started, so it is recorded as ineffective.
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+    ASSERT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 1u);
+
+    // The RSS only falls after that round ended. The next round starts at the
+    // lower value and ends there too, so per-round it shows no drop at all; it
+    // still has to be credited against the baseline of the run.
+    g_fixed_rss_bytes = 1900000;
+    service.RunKeyPressureRoundForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 0u);
+    EXPECT_LE(MasterServiceTestPeer::KeyPressureBackoff(service).count(), 31);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// When the target fits, the whole group goes together.
+TEST_F(MasterServiceTest, KeyPressureDeletesAWholeGroup) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_group_whole");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "1");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    auto group_config = DfsOnlyConfig();
+    group_config.group_ids = std::vector<std::string>{"kp_group"};
+    for (const auto* key : {"grp_a", "grp_b"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     group_config)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 2u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    EXPECT_EQ(service.GetKeyCount(), 0u);
+    EXPECT_FALSE(
+        service.GetReplicaList("grp_a", TenantId::Default()).has_value());
+    EXPECT_FALSE(
+        service.GetReplicaList("grp_b", TenantId::Default()).has_value());
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A DFS-only object that is soft pinned is left alone by the Normal pass.
+// Because that pass deleted the plain object, it walks the route once more
+// before the Soft pass takes over, and only there is a soft-pinned object
+// deleted, and only up to the target.
+TEST_F(MasterServiceTest, KeyPressureSoftPassDeletesSoftPinnedObjects) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_soft_pass");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "plain", TenantId::Default(), 4096,
+                                 DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(service.PutEnd(client, "plain", TenantId::Default(),
+                               ReplicaType::ALL));
+    auto pinned_config = DfsOnlyConfig();
+    pinned_config.soft_pin_action = SoftPinAction::ENABLE;
+    pinned_config.soft_pin_ttl_ms = 30000;
+    for (const auto* key : {"pinned_a", "pinned_b"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     pinned_config)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+        ASSERT_TRUE(GetSoftPinDeadline(service, key));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 3u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    // Half of three keys is two: the plain key, then one soft-pinned key.
+    EXPECT_FALSE(
+        service.GetReplicaList("plain", TenantId::Default()).has_value());
+    EXPECT_EQ(service.GetKeyCount(), 1u);
+    const bool a_alive =
+        service.GetReplicaList("pinned_a", TenantId::Default()).has_value();
+    const bool b_alive =
+        service.GetReplicaList("pinned_b", TenantId::Default()).has_value();
+    EXPECT_NE(a_alive, b_alive);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// With soft-pin eviction turned off the Soft pass never runs, so the
+// soft-pinned objects survive a round that is still short of its target.
+TEST_F(MasterServiceTest, KeyPressureKeepsSoftPinnedObjectsWhenNotAllowed) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_soft_off");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    master_config.allow_evict_soft_pinned_objects = false;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "plain", TenantId::Default(), 4096,
+                                 DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(service.PutEnd(client, "plain", TenantId::Default(),
+                               ReplicaType::ALL));
+    auto pinned_config = DfsOnlyConfig();
+    pinned_config.soft_pin_action = SoftPinAction::ENABLE;
+    pinned_config.soft_pin_ttl_ms = 30000;
+    for (const auto* key : {"pinned_a", "pinned_b"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     pinned_config)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+        ASSERT_TRUE(GetSoftPinDeadline(service, key));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 3u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    EXPECT_FALSE(
+        service.GetReplicaList("plain", TenantId::Default()).has_value());
+    EXPECT_TRUE(
+        service.GetReplicaList("pinned_a", TenantId::Default()).has_value());
+    EXPECT_TRUE(
+        service.GetReplicaList("pinned_b", TenantId::Default()).has_value());
+    EXPECT_EQ(service.GetKeyCount(), 2u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A group with more members than kMaxGroup cannot be fetched whole, so the
+// ordinary objects behind it stay out of reach. The round then ends short
+// instead of going on to the soft-pinned object.
+TEST_F(MasterServiceTest,
+       KeyPressureKeepsSoftPinnedObjectsWhenAGroupIsTooLarge) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_group_blocked");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    auto group_config = DfsOnlyConfig();
+    group_config.group_ids = std::vector<std::string>{"huge_group"};
+    constexpr int kMembers = 257;
+    for (int i = 0; i < kMembers; ++i) {
+        const auto key = "huge_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     group_config)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    auto pinned_config = DfsOnlyConfig();
+    pinned_config.soft_pin_action = SoftPinAction::ENABLE;
+    pinned_config.soft_pin_ttl_ms = 30000;
+    ASSERT_TRUE(service.PutStart(client, "pinned", TenantId::Default(), 4096,
+                                 pinned_config)
+                    .has_value());
+    ASSERT_TRUE(service.PutEnd(client, "pinned", TenantId::Default(),
+                               ReplicaType::ALL));
+    ASSERT_EQ(service.GetKeyCount(), static_cast<uint64_t>(kMembers) + 1);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    EXPECT_EQ(service.GetKeyCount(), static_cast<uint64_t>(kMembers) + 1);
+    EXPECT_TRUE(MasterServiceTestPeer::KeyPressureGroupBlocked(service));
+    EXPECT_TRUE(GetSoftPinDeadline(service, "pinned"));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Through Tick(): a round that deletes nothing backs off, the backoff holds
+// the next tick, the RSS falling back under the threshold clears both the
+// streak and the backoff at once, and the next reading over the threshold
+// opens a new round.
+TEST_F(MasterServiceTest, KeyPressureTickClearsTheStreakWhenTheRssDrops) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_tick_recovery");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    // The default lease keeps the only key ineligible, so nothing is deleted.
+    MasterService service;
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    ASSERT_TRUE(service.PutStart(client, "leased_key", TenantId::Default(),
+                                 4096, ReplicateConfig())
+                    .has_value());
+    ASSERT_TRUE(service.PutEnd(client, "leased_key", TenantId::Default(),
+                               ReplicaType::ALL));
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoProgress(service), 1u);
+
+    // Still inside the 60 s backoff: the tick changes nothing.
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoProgress(service), 1u);
+
+    // Back under the threshold: the streak goes and the next check is 5 s out.
+    g_fixed_rss_bytes = 500000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoProgress(service), 0u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 4);
+    EXPECT_LE(backoff.count(), 5);
+
+    // Over the threshold again: a new round starts.
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 2u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoProgress(service), 1u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A round that cannot finish inside one tick is kept for the next tick, which
+// carries on from the same cursor and target instead of starting over.
+TEST_F(MasterServiceTest, KeyPressureRoundSpansTicks) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_span_ticks");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 20; ++i) {
+        const auto key = "span_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 20u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    // No steps at all: the round opens and is left exactly where it is.
+    MasterServiceTestPeer::SetKeyPressureTickStepLimit(service, 0);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRemaining(service), 10u);
+    EXPECT_EQ(service.GetKeyCount(), 20u);
+
+    // The next tick finishes it against the same target.
+    MasterServiceTestPeer::SetKeyPressureTickStepLimit(
+        service, std::numeric_limits<size_t>::max());
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRemaining(service), 0u);
+    EXPECT_EQ(service.GetKeyCount(), 10u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// The RSS falling back under the threshold stops a round in flight where it
+// stands instead of deleting the rest of its target, and the next reading
+// over the threshold opens a fresh round with a fresh target.
+TEST_F(MasterServiceTest, KeyPressureDroppingRssAbortsTheRoundInFlight) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_abort_in_flight");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 20; ++i) {
+        const auto key = "abort_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 20u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::SetKeyPressureTickStepLimit(service, 0);
+    service.RunKeyPressureTickForTesting();
+    ASSERT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    ASSERT_EQ(MasterServiceTestPeer::KeyPressureRemaining(service), 10u);
+
+    // Under the threshold: the round in flight is closed without deleting.
+    g_fixed_rss_bytes = 500000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRemaining(service), 0u);
+    EXPECT_EQ(service.GetKeyCount(), 20u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 4);
+    EXPECT_LE(backoff.count(), 5);
+
+    // Over again: a new round with the full target of ten.
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 2u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRemaining(service), 10u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// More queued candidates than the per-cursor dedup set holds must not end the
+// Normal pass early: the set is cleared and the scan goes on, so an ordinary
+// object behind the overflow is still found while the pin rules are strict.
+TEST_F(MasterServiceTest, KeyPressureScansPastTheSampledKeyLimit) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_sampled_limit");
+    ScopedBucketDfsEnv env(dfs_root, "16777216", "64");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    // Soft-pin eviction stays off, so the Normal pass is the only one that
+    // can delete and the scan has to reach the plain object itself.
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    master_config.allow_evict_soft_pinned_objects = false;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context =
+        PrepareSimpleSegment(service, "limit_segment", kDefaultSegmentBase,
+                             64ull << 20);
+    const UUID client = context.client_id;
+
+    // Each group pairs a DFS-only member with one that keeps a memory
+    // replica, so every group is turned down as a whole; 4200 groups queue
+    // more candidates than the 4096-key dedup set.
+    auto dfs_member = DfsOnlyConfig();
+    auto memory_member = ReplicateConfig();
+    memory_member.replica_num = 1;
+    memory_member.dfs_replica_num = 1;
+    constexpr int kGroups = 4200;
+    for (int i = 0; i < kGroups; ++i) {
+        const auto suffix = std::to_string(i);
+        dfs_member.group_ids = std::vector<std::string>{"grp_" + suffix};
+        memory_member.group_ids = dfs_member.group_ids;
+        ASSERT_TRUE(service.PutStart(client, "grp_d_" + suffix,
+                                     TenantId::Default(), 4096, dfs_member)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, "grp_d_" + suffix,
+                                   TenantId::Default(), ReplicaType::ALL));
+        ASSERT_TRUE(service.PutStart(client, "grp_m_" + suffix,
+                                     TenantId::Default(), 4096, memory_member)
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, "grp_m_" + suffix,
+                                   TenantId::Default(), ReplicaType::ALL));
+    }
+    ASSERT_TRUE(service.PutStart(client, "plain_behind", TenantId::Default(),
+                                 4096, DfsOnlyConfig())
+                    .has_value());
+    ASSERT_TRUE(service.PutEnd(client, "plain_behind", TenantId::Default(),
+                               ReplicaType::ALL));
+    ASSERT_EQ(service.GetKeyCount(), 2 * static_cast<uint64_t>(kGroups) + 1);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureRoundForTesting();
+
+    // A tenth of 8401 keys is wanted and only the plain one can go, but it
+    // is found wherever it sits in the scan order.
+    EXPECT_FALSE(
+        service.GetReplicaList("plain_behind", TenantId::Default())
+            .has_value());
+    EXPECT_EQ(service.GetKeyCount(), 2 * static_cast<uint64_t>(kGroups));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Every further round that deletes without lowering the RSS doubles the pause,
+// up to an hour.
+TEST_F(MasterServiceTest, KeyPressurePauseDoublesUpToAnHour) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_pause_doubling");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 100; ++i) {
+        const auto key = "pause_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 100u);
+
+    // Every round reads the same RSS before and after its deletions.
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    auto backoff = [&service] {
+        return MasterServiceTestPeer::KeyPressureBackoff(service).count();
+    };
+    const std::pair<int, int> expected[] = {
+        {25, 31},       // one more attempt after 30 s
+        {290, 300},     // 5 min
+        {590, 600},     // 10 min
+        {1190, 1200},   // 20 min
+        {2390, 2400},   // 40 min
+        {3590, 3600},   // capped at 60 min
+        {3590, 3600},   // still the cap
+    };
+    for (const auto& [low, high] : expected) {
+        service.RunKeyPressureRoundForTesting();
+        EXPECT_GE(backoff(), low);
+        EXPECT_LE(backoff(), high);
+    }
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 7u);
+    // Seven rounds of ten percent reach the run's cap of half the keys.
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRunDeleted(service), 50u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Progress is the live allocator bytes going down, not the RSS: the slots a
+// round frees sit in half-used slabs, so the RSS stays where it is for a
+// long time although the memory is free and reusable.
+TEST_F(MasterServiceTest, KeyPressureProgressIsJudgedOnAllocatedBytes) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_allocated_verdict");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 20; ++i) {
+        const auto key = "verdict_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.SetKeyPressureAllocatedForTesting(FixedAllocatedForTesting);
+    g_fixed_allocated_bytes = 1000000;
+
+    // The RSS does not move, so the RSS rule alone would call the round
+    // ineffective; the allocator bytes, lowered while it runs, say otherwise.
+    MasterServiceTestPeer::SetKeyPressureTickStepLimit(service, 0);
+    service.RunKeyPressureTickForTesting();
+    ASSERT_EQ(MasterServiceTestPeer::KeyPressureRemaining(service), 10u);
+    g_fixed_allocated_bytes = 900000;
+    MasterServiceTestPeer::SetKeyPressureTickStepLimit(
+        service, std::numeric_limits<size_t>::max());
+    service.RunKeyPressureTickForTesting();
+
+    EXPECT_EQ(service.GetKeyCount(), 10u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 0u);
+    const auto backoff = MasterServiceTestPeer::KeyPressureBackoff(service);
+    EXPECT_GE(backoff.count(), 4);
+    EXPECT_LE(backoff.count(), 5);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// Deleting without freeing anything is not progress under the same rule: the
+// second such round pauses for five minutes.
+TEST_F(MasterServiceTest, KeyPressurePausesWhenDeletingFreesNothing) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_frees_nothing");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 20; ++i) {
+        const auto key = "frees_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.SetKeyPressureAllocatedForTesting(FixedAllocatedForTesting);
+    g_fixed_allocated_bytes = 1000000;
+    auto backoff = [&service] {
+        return MasterServiceTestPeer::KeyPressureBackoff(service).count();
+    };
+
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(service.GetKeyCount(), 18u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 1u);
+    EXPECT_GE(backoff(), 25);
+    EXPECT_LE(backoff(), 31);
+
+    // Round 2 needs the RSS to grow past the level recorded after round 1.
+    g_fixed_rss_bytes = 2100000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(service.GetKeyCount(), 16u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureNoEffect(service), 2u);
+    EXPECT_GE(backoff(), 290);
+    EXPECT_LE(backoff(), 300);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A round that met its target frees slots that the next keys have not filled
+// yet. Until the RSS grows past the level recorded after that round, a new
+// round would delete keys without changing the RSS, so none starts; once it
+// has grown by 2 percent, the next round starts. Falling back under the
+// threshold starts a fresh run.
+TEST_F(MasterServiceTest, KeyPressureRearmsOnlyWhenTheRssGrowsAgain) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_rearm");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 20; ++i) {
+        const auto key = "rearm_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+
+    // The verdict does not matter here: the re-arm level is recorded after
+    // any round that met its target.
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(service.GetKeyCount(), 18u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRunDeleted(service), 2u);
+
+    // 1.5 percent above the level recorded after round 1: not enough.
+    g_fixed_rss_bytes = 2030000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(service.GetKeyCount(), 18u);
+
+    // 2 percent: the slots are used up, the next round may start. The gate
+    // above pushed the next check out, so the backoff is cleared first.
+    g_fixed_rss_bytes = 2040000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 2u);
+    EXPECT_EQ(service.GetKeyCount(), 16u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRunDeleted(service), 4u);
+
+    // Back under the threshold ends the run and its tally.
+    g_fixed_rss_bytes = 900000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRunDeleted(service), 0u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A run deletes at most half of the keys it began with, however much the RSS
+// keeps growing: the slots are already free, and more deletions would only
+// empty the route table. Back under the threshold, the next run starts over.
+TEST_F(MasterServiceTest, KeyPressureStopsAtTheRunCap) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_run_cap");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "0.5");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    for (int i = 0; i < 8; ++i) {
+        const auto key = "cap_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(service.GetKeyCount(), 4u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRunDeleted(service), 4u);
+
+    // The RSS grows well past the re-arm level, but half of eight is the cap.
+    g_fixed_rss_bytes = 2400000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 1u);
+    EXPECT_EQ(service.GetKeyCount(), 4u);
+
+    // Under the threshold and over again: a fresh run with a fresh cap.
+    g_fixed_rss_bytes = 900000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    service.RunKeyPressureTickForTesting();
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    MasterServiceTestPeer::ClearKeyPressureBackoff(service);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRound(service), 2u);
+    EXPECT_EQ(service.GetKeyCount(), 2u);
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRunDeleted(service), 2u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
+// A window stops at 4 MB of key bytes and resumes from the entry it stopped
+// on, so long key names bound the round's own memory without losing keys.
+TEST_F(MasterServiceTest, KeyPressureBoundsTheWindowByBytes) {
+    const auto dfs_root = MakeDfsTestRoot("key_pressure_window_bytes");
+    ScopedBucketDfsEnv env(dfs_root, "1048576", "16");
+    ScopedEnvVar threshold("MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES",
+                           "1000000");
+    ScopedEnvVar ratio("MOONCAKE_MASTER_MEMORY_EVICT_RATIO", "1.0");
+
+    MasterServiceConfig master_config;
+    master_config.default_kv_lease_ttl = 0;
+    MasterService service(master_config);
+    MasterServiceTestPeer::StopEviction(service);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+    const auto context = PrepareSimpleSegment(service);
+    const UUID client = context.client_id;
+    const std::string padding(8180, 'k');
+    for (int i = 0; i < 600; ++i) {
+        const auto key = "bytes_" + padding + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 4096,
+                                     DfsOnlyConfig())
+                        .has_value());
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::ALL));
+    }
+    ASSERT_EQ(service.GetKeyCount(), 600u);
+
+    g_fixed_rss_bytes = 2000000;
+    service.SetKeyPressureRssForTesting(FixedRssForTesting, g_fixed_rss_bytes);
+    // One step opens the round and fills the first window.
+    MasterServiceTestPeer::SetKeyPressureTickStepLimit(service, 1);
+    service.RunKeyPressureTickForTesting();
+    EXPECT_GT(MasterServiceTestPeer::KeyPressureCandidateCount(service), 0u);
+    EXPECT_LE(MasterServiceTestPeer::KeyPressureCandidateCount(service),
+              513u);
+    EXPECT_LE(MasterServiceTestPeer::KeyPressureCandidateBytes(service),
+              (4u << 20) + 8192u);
+
+    // The rest of the round walks on from there: every key stays reachable,
+    // and the run cap of half the keys is what stops it.
+    MasterServiceTestPeer::SetKeyPressureTickStepLimit(
+        service, std::numeric_limits<size_t>::max());
+    // Three hundred deletions do not fit one 4 ms tick; the round spans as
+    // many ticks as it takes.
+    for (int ticks = 0; ticks < 200 &&
+                       MasterServiceTestPeer::KeyPressureRemaining(service) != 0;
+         ++ticks) {
+        service.RunKeyPressureTickForTesting();
+    }
+    EXPECT_EQ(MasterServiceTestPeer::KeyPressureRemaining(service), 0u);
+    EXPECT_EQ(service.GetKeyCount(), 300u);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dfs_root, ec);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
