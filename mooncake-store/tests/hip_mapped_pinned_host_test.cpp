@@ -108,12 +108,12 @@ struct DestroyHandle {
 };
 using Handle = std::unique_ptr<void, DestroyHandle>;
 
-// One H2D batch of n ranges out of a mapped buffer. The sources start just
-// before a huge-page boundary and cross it, destinations run in reverse
+// One or more H2D batches of n ranges out of a mapped buffer. The sources start
+// just before a huge-page boundary and cross it, destinations run in reverse
 // order from another base, every fifth range is odd sized and not 16-byte
 // aligned, and the gaps around the ranges must stay untouched.
-void CheckH2dBatch(const device::AcceleratorDevice* hip, size_t n,
-                   bool expect_kernel) {
+void CheckH2dBatch(const device::AcceleratorDevice* hip, size_t n, bool warmup,
+                   size_t rounds = 1) {
     constexpr size_t kSlot = 32 * 1024, kDevHead = 8192, kTail = 123;
     const size_t kHostHead = host_memfd::Granularity() - 40 * 1024;
     const size_t host_size = kHostHead + n * kSlot + kTail;
@@ -122,42 +122,54 @@ void CheckH2dBatch(const device::AcceleratorDevice* hip, size_t n,
     ASSERT_NE(buf.data, nullptr);
     ASSERT_TRUE(buf.mapped);
     EXPECT_EQ(buf.capacity, host_size);
-    Fill(buf.data, host_size, 1);
-    const std::vector<char> host_before(buf.data, buf.data + host_size);
 
     char* dev = nullptr;
     ASSERT_EQ(hipMalloc(reinterpret_cast<void**>(&dev), dev_size),
               hipSuccess);
-    ASSERT_EQ(hipMemset(dev, 0, dev_size), hipSuccess);
-    std::vector<char> expected(dev_size, 0);
-    std::vector<mooncake_ahe_copy_range> ranges;
-    for (size_t r = 0; r < n; ++r) {
-        const bool odd = r % 5 == 4;
-        const size_t size = kSlot / 2 + (odd ? 13 : 0);
-        const size_t src = kHostHead + r * kSlot + (odd ? 3 : 0);
-        const size_t dst = kDevHead + (n - 1 - r) * kSlot + (odd ? 3 : 0);
-        ranges.push_back({buf.data + src,
-                          static_cast<char*>(buf.device_data) + src,
-                          reinterpret_cast<uint64_t>(dev + dst), size});
-        std::memcpy(expected.data() + dst, host_before.data() + src, size);
-    }
 
     auto& ahe = ext::AheProvider::Instance();
     Handle handle(ahe.Create(hip->CurrentDeviceId(), 1));
     ASSERT_TRUE(handle);
-    if (expect_kernel) {
+    if (warmup) {
         ASSERT_TRUE(ahe.Warmup(handle.get(), buf.device_data, buf.capacity));
     }
-    ASSERT_TRUE(ahe.Submit(handle.get(), ranges.data(), ranges.size(), 0));
-    ASSERT_TRUE(ahe.Sync(handle.get()));
 
+    std::vector<mooncake_ahe_copy_range> ranges;
+    ranges.reserve(n);
+    std::vector<char> expected(dev_size, 0);
     std::vector<char> got(dev_size);
-    ASSERT_EQ(hipMemcpy(got.data(), dev, dev_size, hipMemcpyDeviceToHost),
-              hipSuccess);
-    EXPECT_TRUE(SameBytes(got.data(), expected.data(), dev_size))
-        << "device bytes";
-    EXPECT_TRUE(SameBytes(buf.data, host_before.data(), host_size))
-        << "the host source changed";
+    for (size_t round = 0; round < rounds; ++round) {
+        SCOPED_TRACE(round);
+        Fill(buf.data, host_size, static_cast<uint32_t>(round + 1));
+        const std::vector<char> host_before(buf.data, buf.data + host_size);
+        ASSERT_EQ(hipMemset(dev, 0, dev_size), hipSuccess);
+        std::fill(expected.begin(), expected.end(), 0);
+        ranges.clear();
+        // Flip destination order across rounds so reusing stale descriptors
+        // without rewriting them fails byte verification.
+        const bool reverse_dst = (round % 2) == 0;
+        for (size_t r = 0; r < n; ++r) {
+            const bool odd = r % 5 == 4;
+            const size_t size = kSlot / 2 + (odd ? 13 : 0);
+            const size_t src = kHostHead + r * kSlot + (odd ? 3 : 0);
+            const size_t dst_slot = reverse_dst ? (n - 1 - r) : r;
+            const size_t dst = kDevHead + dst_slot * kSlot + (odd ? 3 : 0);
+            ranges.push_back({buf.data + src,
+                              static_cast<char*>(buf.device_data) + src,
+                              reinterpret_cast<uint64_t>(dev + dst), size});
+            std::memcpy(expected.data() + dst, host_before.data() + src, size);
+        }
+
+        ASSERT_TRUE(ahe.Submit(handle.get(), ranges.data(), ranges.size(), 0));
+        ASSERT_TRUE(ahe.Sync(handle.get()));
+
+        ASSERT_EQ(hipMemcpy(got.data(), dev, dev_size, hipMemcpyDeviceToHost),
+                  hipSuccess);
+        EXPECT_TRUE(SameBytes(got.data(), expected.data(), dev_size))
+            << "device bytes";
+        EXPECT_TRUE(SameBytes(buf.data, host_before.data(), host_size))
+            << "the host source changed";
+    }
     EXPECT_EQ(hipFree(dev), hipSuccess);
 }
 
@@ -252,7 +264,13 @@ TEST(HipMappedPinnedHostTest, PreparedBufferSizeMismatchAndClamp) {
 
 TEST(HipMappedPinnedHostTest, ScatterKernelBatchCarriesExactBytes) {
     GET_HIP_OR_SKIP(hip);
-    CheckH2dBatch(hip, 40, /*expect_kernel=*/true);
+    CheckH2dBatch(hip, 40, /*warmup=*/true);
+}
+
+TEST(HipMappedPinnedHostTest,
+     ScatterKernelBatchWithoutWarmupCarriesExactBytes) {
+    GET_HIP_OR_SKIP(hip);
+    CheckH2dBatch(hip, 40, /*warmup=*/false, /*rounds=*/2);
 }
 
 TEST(HipMappedPinnedHostTest, WarmupLaunchesOnEveryStreamFromLoadThread) {

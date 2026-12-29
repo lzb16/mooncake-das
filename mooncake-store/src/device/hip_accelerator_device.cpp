@@ -4,6 +4,8 @@
 
 #include "cuda_alike.h"
 
+#include <glog/logging.h>
+
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -12,7 +14,36 @@
 
 namespace mooncake {
 namespace device {
+
+void EnsureHipAcceleratorDeviceLinked() {}
+
 namespace {
+
+const char* AheStatusName(int status) {
+    switch (status) {
+        case MOONCAKE_EXT_STATUS_OK:
+            return "ok";
+        case MOONCAKE_EXT_STATUS_UNAVAILABLE:
+            return "unavailable";
+        case MOONCAKE_EXT_STATUS_INVALID_ARGUMENT:
+            return "invalid_argument";
+        case MOONCAKE_EXT_STATUS_IO_ERROR:
+            return "io_error";
+        case MOONCAKE_EXT_STATUS_NOT_SUPPORTED:
+            return "not_supported";
+        case MOONCAKE_EXT_STATUS_NO_SPACE:
+            return "no_space";
+        case MOONCAKE_EXT_STATUS_DISABLED:
+            return "disabled";
+        default:
+            return "unknown";
+    }
+}
+
+const char* HipErrorString(hipError_t err) {
+    const char* text = hipGetErrorString(err);
+    return text != nullptr ? text : "unknown";
+}
 
 std::shared_mutex &HipRuntimeStateMutex() {
     // Pinned-buffer deleters may run during static teardown after this device
@@ -145,16 +176,31 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
         if (!ahe.mapped_available()) return PinnedHostBuffer();
 
         int device_id = -1;
+        hipError_t device_err = hipSuccess;
         {
             std::shared_lock<std::shared_mutex> lock(HipRuntimeStateMutex());
-            if (hipGetDevice(&device_id) != hipSuccess) {
-                hipGetLastError();
-                PinnedHostBuffer failed;
-                failed.policy_rejected = true;
-                return failed;
+            device_err = hipGetDevice(&device_id);
+            if (device_err != hipSuccess) {
+                (void)hipGetLastError();
             }
         }
+        if (device_err != hipSuccess) {
+            LOG(ERROR) << "Mapped pinned host allocation failed: hipGetDevice "
+                          "failed, hip_status="
+                       << static_cast<int>(device_err) << " ("
+                       << HipErrorString(device_err)
+                       << "), device_id=unknown, size=" << size
+                       << ", ahe_path=" << ahe.detail();
+            PinnedHostBuffer failed;
+            failed.policy_rejected = true;
+            return failed;
+        }
         if (device_id < 0) {
+            LOG(ERROR) << "Mapped pinned host allocation failed: invalid "
+                          "current HIP device_id="
+                       << device_id
+                       << ", hip_status=" << static_cast<int>(device_err)
+                       << ", size=" << size << ", ahe_path=" << ahe.detail();
             PinnedHostBuffer failed;
             failed.policy_rejected = true;
             return failed;
@@ -166,6 +212,13 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             ahe.AllocMappedWithStatus(device_id, size, &host, &device_addr);
         if (status != MOONCAKE_EXT_STATUS_OK || host == nullptr ||
             device_addr == nullptr) {
+            LOG(ERROR) << "Mapped pinned host allocation failed in AHE: "
+                          "device="
+                       << device_id << ", size=" << size
+                       << ", ext_status=" << AheStatusName(status) << "("
+                       << status << "), host_null=" << (host == nullptr)
+                       << ", device_addr_null=" << (device_addr == nullptr)
+                       << ", ahe_path=" << ahe.detail();
             // Once a mapped-capable accelerator provider is loaded, fail closed
             // instead of silently falling back to unmapped host pinned memory.
             if (status == MOONCAKE_EXT_STATUS_OK && host != nullptr) {
