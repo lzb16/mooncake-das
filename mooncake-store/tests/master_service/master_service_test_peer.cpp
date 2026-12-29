@@ -5,9 +5,15 @@
 #include <limits>
 #include <mutex>
 
+#include "rpc_service.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 
 namespace mooncake::test {
+
+MasterService& MasterServiceTestPeer::InnerService(
+    WrappedMasterService& wrapped) {
+    return wrapped.master_service_;
+}
 
 ErrorCode MasterServiceTestPeer::SetBatchOpLogBackendForTesting(
     std::shared_ptr<HaKvBackend> backend) {

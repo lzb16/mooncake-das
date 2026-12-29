@@ -8267,6 +8267,303 @@ tl::expected<long, ErrorCode> MasterService::RemoveAllWithStatus(
     return result.removed_count;
 }
 
+namespace {
+
+// Compiles `key_regex` into `compiled`. An empty pattern matches every key
+// and yields a null pointer; one that does not compile is an INVALID_PARAMS,
+// raised before any namespace is visited.
+tl::expected<const std::regex*, ErrorCode> CompileKeyRegex(
+    const std::string& key_regex, std::regex& compiled) {
+    if (key_regex.empty()) {
+        return static_cast<const std::regex*>(nullptr);
+    }
+    try {
+        compiled = std::regex(key_regex, std::regex::ECMAScript);
+    } catch (const std::regex_error& e) {
+        LOG(ERROR) << "Invalid regex pattern: " << key_regex
+                   << ", error: " << e.what();
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return &compiled;
+}
+
+}  // namespace
+
+tl::expected<void, ClearL3Error>
+MasterService::ClearL3MemoryReplicasLocked(const TenantId& tenant_id,
+                                           const std::regex* pattern,
+                                           const ClearL3Options& options,
+                                           ClearL3Result& result) {
+    // ObjectMetadata::IsLeaseExpired takes the time by non-const reference.
+    auto now = std::chrono::system_clock::now();
+    const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
+    if (ns == nullptr) {
+        return {};
+    }
+
+    // Phase one only names objects by key. Whether an object has memory
+    // replicas is judged under its own lock in phase two, so the cursor walk
+    // reads no metadata; the price is that pure-DFS objects also take the
+    // key lock once.
+    std::vector<route::ObjectRef> candidates;
+    for (auto object : ns->objects.ReadCursor()) {
+        if (pattern != nullptr && !std::regex_search(object.key(), *pattern)) {
+            continue;
+        }
+        candidates.push_back(object.ref());
+    }
+
+    // Phase two judges each object again under its write lock and acts.
+    for (const auto& candidate : candidates) {
+        MetadataAccessorRW accessor(this, tenant_id, candidate);
+        if (!accessor.IsPublished()) {
+            continue;
+        }
+        auto& metadata = accessor.Get();
+        auto& state = accessor.GetState();
+
+        // Objects without memory replicas (pure DFS, or already demoted) are
+        // out of scope and count towards nothing.
+        if (!metadata.HasReplica(&Replica::fn_is_memory_replica)) {
+            continue;
+        }
+
+        // The one exit for an object left entirely alone.
+        const auto skip_object = [&]() {
+            ++result.skipped_objects;
+            result.skipped_replicas +=
+                metadata.CountReplicas(&Replica::fn_is_memory_replica);
+        };
+        if (tenant_id.IsDefault() &&
+            DfsRecoveryDiscardPending(candidate.key)) {
+            skip_object();
+            continue;
+        }
+        // Protections that no `force` bypasses. HasWorkInFlight() covers
+        // is_processing, replication, promotion and offload tasks.
+        if (weight_manager_.IsManagedGroup(metadata.GroupId()) ||
+            metadata.IsHardPinned() || state.HasWorkInFlight() ||
+            !metadata.AllReplicas(&Replica::fn_is_completed)) {
+            VLOG(1) << "key=" << candidate.key
+                    << ", action=clear_l3_memory_replica_skipped"
+                    << ", reason=protected";
+            skip_object();
+            continue;
+        }
+        // Protections that `force` bypasses, as it does for Remove.
+        if (!options.force && (!metadata.IsLeaseExpired(now) ||
+                               IsSoftPinActive(accessor.View(), now))) {
+            VLOG(1) << "key=" << candidate.key
+                    << ", action=clear_l3_memory_replica_skipped"
+                    << ", reason=lease_or_soft_pin";
+            skip_object();
+            continue;
+        }
+
+        // Free replicas (refcnt == 0) go; ones a background task holds stay.
+        std::unordered_set<ReplicaID> targets;
+        long leftover = 0;
+        metadata.VisitReplicas(
+            &Replica::fn_is_memory_replica,
+            [&targets, &leftover](const Replica& replica) {
+                if (replica.get_refcnt() == 0) {
+                    targets.insert(replica.id());
+                } else {
+                    ++leftover;
+                }
+            });
+        const bool counted_as_skipped = leftover > 0;
+        if (counted_as_skipped) {
+            // A partial clear: the object keeps replicas, so it is skipped
+            // while its free replicas are still cleared.
+            ++result.skipped_objects;
+            result.skipped_replicas += leftover;
+        }
+        if (targets.empty()) {
+            continue;
+        }
+
+        const auto in_target = [&targets](const Replica& replica) {
+            return targets.contains(replica.id());
+        };
+        const int64_t object_bytes = metadata.TotalLength();
+        size_t cleared_now = 0;
+
+        if (enable_ha_ && enable_oplog_) {
+            // HA: the record goes first and the replicas are released in its
+            // durable callback, as the OpLog reclaimer does.
+            auto reservation = ReserveBatchOpLogSlot();
+            if (!reservation) {
+                // This object is untouched; earlier ones are not rolled back.
+                return tl::make_unexpected(
+                    ClearL3Error{reservation.error(), result});
+            }
+            auto remaining =
+                BuildRemainingReplicaDescriptors(metadata, in_target);
+            metadata.VisitReplicas(in_target, [](Replica& replica) {
+                replica.mark_removed();
+            });
+            auto persisted = AppendReservedOpLogWithDurableFinalize(
+                std::move(reservation.value()),
+                remaining.empty() ? OpType::REMOVE : OpType::PUT_END,
+                tenant_id.value(), candidate.key,
+                remaining.empty()
+                    ? std::string{}
+                    : SerializeMetadataForOpLogFromReplicaDescriptors(
+                          metadata, remaining),
+                [this, ids = std::vector<ReplicaID>(targets.begin(),
+                                                    targets.end())](
+                    const OpLogEntry& durable_entry) {
+                    FinalizeRemovedReplicasAfterDurable(durable_entry, ids);
+                });
+            if (!persisted) {
+                metadata.VisitReplicas(in_target, [](Replica& replica) {
+                    replica.cancel_remove();
+                });
+                return tl::make_unexpected(
+                    ClearL3Error{persisted.error(), result});
+            }
+            // The pending actions are cleared only once the record is
+            // queued, so a failed append leaves nothing else to undo.
+            metadata.ClearPendingSoftPinIfNoViableReplica();
+            metadata.ClearSessionTagIfNoViableReplica();
+            // The read view no longer has the replicas; the memory, the KV
+            // events and the metrics settle in the durable callback.
+            ++result.submitted_finalize_objects;
+            cleared_now = targets.size();
+        } else {
+            // The replicas go now and their memory is back before return.
+            // The shared helper does the pop, the cache accounting, the
+            // dynamic-replication bookkeeping and FreeDfsReplicas (a no-op
+            // for memory replicas).
+            const auto previous_media = KvMediaSnapshot(metadata);
+            cleared_now =
+                EraseReplicasWithCacheTotalAccounting(accessor, in_target);
+            if (cleared_now < targets.size()) {
+                // Matching by id under the same lock should not miss; count
+                // whatever stayed as leftover, defensively.
+                result.skipped_replicas +=
+                    static_cast<long>(targets.size() - cleared_now);
+                if (!counted_as_skipped) {
+                    ++result.skipped_objects;
+                }
+            }
+            // With nothing cleared the object only counts as skipped, and
+            // its soft pin and KV state are left alone.
+            if (cleared_now == 0) {
+                continue;
+            }
+            metadata.ClearPendingSoftPinIfNoViableReplica();
+            metadata.ClearSessionTagIfNoViableReplica();
+            if (!metadata.IsValid()) {
+                accessor.Erase();  // An L3-only object goes away entirely.
+            } else {
+                // Demoted to DFS-only: the KV event view follows.
+                SyncKvObjectState(candidate.key, metadata, tenant_id,
+                                  previous_media);
+            }
+        }
+
+        const int64_t freed = object_bytes * static_cast<int64_t>(cleared_now);
+        result.freed_bytes += freed;
+        result.cleared_replicas += static_cast<long>(cleared_now);
+        ++result.cleared_objects;
+        VLOG(1) << "key=" << candidate.key
+                << ", action=clear_l3_memory_replica"
+                << ", removed_replicas=" << cleared_now
+                << ", freed_bytes=" << freed
+                << ", leftover_replicas=" << leftover;
+    }
+    return {};
+}
+
+tl::expected<ClearL3Result, ClearL3Error>
+MasterService::ClearL3MemoryReplicas(const TenantId& tenant_id,
+                                     const ClearL3Options& options) {
+    ClearL3Result result;
+    std::regex compiled;
+    auto pattern = CompileKeyRegex(options.key_regex, compiled);
+    if (!pattern) {
+        return tl::make_unexpected(ClearL3Error{pattern.error(), {}});
+    }
+    // As on the HTTP path: without tenant quotas the tenant is ignored
+    // entirely, format included, and becomes `default`; with them it must be
+    // well-formed and registered.
+    TenantId resolved = TenantId::Default();
+    if (IsTenantQuotaEnabled()) {
+        if (!tenant_id.IsValid()) {
+            return tl::make_unexpected(
+                ClearL3Error{ErrorCode::INVALID_PARAMS, {}});
+        }
+        if (!IsTenantRegistered(tenant_id)) {
+            return tl::make_unexpected(
+                ClearL3Error{ErrorCode::TENANT_NOT_REGISTERED, {}});
+        }
+        resolved = tenant_id;
+    }
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    if (resolved.IsDefault() && DfsRecoveryPendingForDefaultTenant()) {
+        return tl::make_unexpected(
+            ClearL3Error{ErrorCode::DFS_SERVICE_UNAVAILABLE, {}});
+    }
+    auto cleared = ClearL3MemoryReplicasLocked(resolved, pattern.value(),
+                                               options, result);
+    if (!cleared) {
+        return tl::make_unexpected(cleared.error());
+    }
+    VLOG(1) << "action=clear_l3_memory_replicas"
+            << ", tenant_id=" << resolved.value() << ", force=" << options.force
+            << ", cleared_objects=" << result.cleared_objects
+            << ", cleared_replicas=" << result.cleared_replicas
+            << ", skipped_objects=" << result.skipped_objects
+            << ", skipped_replicas=" << result.skipped_replicas
+            << ", freed_bytes=" << result.freed_bytes
+            << ", submitted_finalize_objects="
+            << result.submitted_finalize_objects;
+    return result;
+}
+
+tl::expected<ClearL3Result, ClearL3Error>
+MasterService::ClearL3MemoryReplicas(const ClearL3Options& options) {
+    ClearL3Result result;
+    std::regex compiled;
+    auto pattern = CompileKeyRegex(options.key_regex, compiled);
+    if (!pattern) {
+        return tl::make_unexpected(ClearL3Error{pattern.error(), {}});
+    }
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    if (DfsRecoveryPendingForDefaultTenant()) {
+        return tl::make_unexpected(
+            ClearL3Error{ErrorCode::DFS_SERVICE_UNAVAILABLE, {}});
+    }
+    // VisitNamespaces snapshots the table under its lock and skips the empty
+    // namespaces; a tenant is added or removed under the unique lock this
+    // shared lock excludes, so the snapshot holds for the whole call.
+    std::vector<TenantId> tenants;
+    VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace&) {
+        tenants.push_back(tenant_id);
+    });
+    // The body takes no lock of its own, so the shared lock is not taken
+    // recursively; one tenant's error stops the walk with the counts so far.
+    for (const auto& tenant_id : tenants) {
+        auto cleared = ClearL3MemoryReplicasLocked(tenant_id, pattern.value(),
+                                                   options, result);
+        if (!cleared) {
+            return tl::make_unexpected(cleared.error());
+        }
+    }
+    VLOG(1) << "action=clear_l3_memory_replicas"
+            << ", force=" << options.force
+            << ", cleared_objects=" << result.cleared_objects
+            << ", cleared_replicas=" << result.cleared_replicas
+            << ", skipped_objects=" << result.skipped_objects
+            << ", skipped_replicas=" << result.skipped_replicas
+            << ", freed_bytes=" << result.freed_bytes
+            << ", submitted_finalize_objects="
+            << result.submitted_finalize_objects;
+    return result;
+}
+
 auto MasterService::BatchRemove(const std::vector<std::string>& keys,
                                 const TenantId& tenant_id, bool force)
     -> std::vector<tl::expected<void, ErrorCode>> {

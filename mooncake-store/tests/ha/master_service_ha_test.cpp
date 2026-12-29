@@ -431,6 +431,70 @@ class RejectOnceOrderedOpLogWriter : public OrderedOpLogWriter {
     std::atomic<bool> reject_next_segment_unmount_{false};
 };
 
+// Keeps the next Commit's reservation open without queueing the record, so
+// the writer's admission cap stays used up for whoever reserves next. The
+// test later queues the held record verbatim, as the writer would have.
+class HoldNextCommitOrderedOpLogWriter : public OrderedOpLogWriter {
+   public:
+    HoldNextCommitOrderedOpLogWriter(OrderedOpLogWriterConfig config,
+                                     WriteBatchFn write_batch)
+        : OrderedOpLogWriter(std::move(config), std::move(write_batch)) {}
+
+    ~HoldNextCommitOrderedOpLogWriter() override { Stop(); }
+
+    tl::expected<PendingHandle, ErrorCode> Commit(
+        Reservation&& reservation, OpLogEntry entry,
+        DurableCallback callback) override {
+        bool hold = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hold = hold_next_;
+            hold_next_ = false;
+        }
+        if (!hold) {
+            return OrderedOpLogWriter::Commit(
+                std::move(reservation), std::move(entry), std::move(callback));
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        held_ = Held{std::move(reservation), std::move(entry),
+                     std::move(callback)};
+        return PendingHandle{};
+    }
+
+    void HoldNextCommit() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hold_next_ = true;
+    }
+
+    // Queues the held record; false when nothing was held or the writer
+    // rejected it.
+    bool ForwardHeldCommit() {
+        Held held;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            held = std::move(held_);
+            held_ = Held{};
+        }
+        if (!held.reservation.has_value()) {
+            return false;
+        }
+        return OrderedOpLogWriter::Commit(std::move(*held.reservation),
+                                          std::move(held.entry),
+                                          std::move(held.callback))
+            .has_value();
+    }
+
+   private:
+    struct Held {
+        std::optional<Reservation> reservation;
+        OpLogEntry entry;
+        DurableCallback callback;
+    };
+    std::mutex mutex_;
+    bool hold_next_{false};
+    Held held_;
+};
+
 class MasterServiceHATest : public ::testing::Test {
    protected:
     static void EnableDfsForTesting(MasterService& service) {
@@ -789,6 +853,21 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectOnceOrderedOpLogWriter*>(
+            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+    }
+
+    static HoldNextCommitOrderedOpLogWriter* InstallHoldNextCommitWriter(
+        MasterService& service, std::shared_ptr<HaKvBackend> backend) {
+        MasterServiceTestPeer(service).SetBatchOpLogWriterFactoryForTesting(
+            [](OrderedOpLogWriterConfig config,
+               OrderedOpLogWriter::WriteBatchFn write_batch) {
+                return std::make_unique<HoldNextCommitOrderedOpLogWriter>(
+                    std::move(config), std::move(write_batch));
+            });
+        EXPECT_EQ(ErrorCode::OK,
+                  MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
+                      std::move(backend)));
+        return static_cast<HoldNextCommitOrderedOpLogWriter*>(
             MasterServiceTestPeer::OrderedOplogWriter(service).get());
     }
 
@@ -8363,6 +8442,324 @@ TEST_F(MasterServiceHATest,
     EXPECT_NE("completed", pending->message);
     service.StopBatchOpLogWriter();
     verify_restored(*pending);
+}
+
+// ---------------------------------------------------------------------------
+// ClearL3MemoryReplicas under HA: the record goes first, the replicas are
+// released in its durable callback.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+uint64_t TenantChargedBytes(MasterService& service, const TenantId& tenant) {
+    auto snapshot = service.tenant_quota_policy()->GetSnapshot(tenant);
+    return snapshot ? snapshot->charged_bytes : 0;
+}
+
+bool WaitForChargedBytes(MasterService& service, const TenantId& tenant,
+                         uint64_t target) {
+    for (int i = 0; i < 500; ++i) {
+        if (TenantChargedBytes(service, tenant) == target) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST_F(MasterServiceHATest, ClearL3_WithOpLogMarksRemovedThenFinalizes) {
+    const std::string cluster_id = "test_clear_l3_marks_removed_cluster";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    // A roomy admission cap: the test is about the records and the finalize,
+    // not about the writer's slot limit (a slot stays open while its batch
+    // is in flight, so a cap of one fails the next fast reservation).
+    auto service_config =
+        MasterServiceConfig::builder()
+            .set_default_kv_lease_ttl(50)
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_cluster_id(cluster_id)
+            .set_oplog_batch_max_entries(16)
+            .set_enable_multi_tenants(true)
+            .set_tenant_quota_connector_type("file")
+            .set_tenant_quota_connector_uri(
+                WriteTenantPolicyFile({{kDefaultTenant.value(), 4096}}))
+            .build();
+    MasterService service(service_config);
+    auto* writer = InstallGatedWriter(service, backend);
+
+    auto mounted =
+        PrepareSimpleSegment(service, "clear_l3_marks_removed_segment");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    const std::string key_a = "clear_l3_marks_removed_a";
+    const std::string key_b = "clear_l3_marks_removed_b";
+    PutObjectOnSegment(service, mounted.client_id, key_a,
+                       "clear_l3_marks_removed_segment");
+    PutObjectOnSegment(service, mounted.client_id, key_b,
+                       "clear_l3_marks_removed_segment");
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(batch.last_seq));
+    backend->BlockTxn();
+
+    ClearL3Options options;
+    options.force = true;
+    auto result = service.ClearL3MemoryReplicas(kDefaultTenant, options);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(2, result->cleared_objects);
+    EXPECT_EQ(2, result->cleared_replicas);
+    EXPECT_EQ(2048, result->freed_bytes);
+    EXPECT_EQ(2, result->submitted_finalize_objects);
+    EXPECT_EQ(0, result->skipped_objects);
+
+    // Hidden at once; the memory stays charged until the record is durable.
+    EXPECT_FALSE(service.GetReplicaList(key_a, kDefaultTenant).has_value());
+    EXPECT_FALSE(service.GetReplicaList(key_b, kDefaultTenant).has_value());
+    EXPECT_EQ(2048u, TenantUsedBytes(service));
+
+    backend->AllowTxn();
+    // The first REMOVE was sealed at once and blocked; the second was sealed
+    // only once the first batch completed, or together with it if the writer
+    // was still busy with the put records. Either way both land in the next
+    // one or two batches, and nowhere else.
+    ReadBatchEventually(storage, 4, batch);
+    std::vector<OpLogEntry> removes(batch.entries.begin(),
+                                   batch.entries.end());
+    uint64_t last_seq = batch.last_seq;
+    if (removes.size() < 2) {
+        ReadBatchEventually(storage, 5, batch);
+        removes.insert(removes.end(), batch.entries.begin(),
+                       batch.entries.end());
+        last_seq = batch.last_seq;
+    }
+    ASSERT_EQ(2u, removes.size());
+    std::vector<std::string> recorded_keys;
+    for (const auto& entry : removes) {
+        EXPECT_EQ(OpType::REMOVE, entry.op_type);
+        EXPECT_EQ(kDefaultTenant.value(), entry.tenant_id);
+        recorded_keys.push_back(entry.object_key);
+    }
+    std::sort(recorded_keys.begin(), recorded_keys.end());
+    EXPECT_EQ((std::vector<std::string>{key_a, key_b}), recorded_keys);
+    // Durable, but the finalize callbacks are still paused.
+    EXPECT_EQ(2048u, TenantUsedBytes(service));
+
+    ASSERT_TRUE(writer->RunCallbacksThrough(last_seq));
+    EXPECT_EQ(0u, TenantUsedBytes(service));
+
+    // The memory is back: the quota allows one object of the full allowance.
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto after_finalize =
+        service.PutStart(mounted.client_id, "clear_l3_after_finalize",
+                         kDefaultTenant, 4096, config);
+    EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
+}
+
+TEST_F(MasterServiceHATest, ClearL3_HAFreesMemoryAfterFinalize) {
+    const std::string cluster_id = "test_clear_l3_finalize_cluster";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto service_config =
+        MasterServiceConfig::builder()
+            .set_default_kv_lease_ttl(50)
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_cluster_id(cluster_id)
+            .set_oplog_batch_max_entries(16)
+            .set_enable_multi_tenants(true)
+            .set_tenant_quota_connector_type("file")
+            .set_tenant_quota_connector_uri(
+                WriteTenantPolicyFile({{kDefaultTenant.value(), 4096}}))
+            .build();
+    MasterService service(service_config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    auto mounted = PrepareSimpleSegment(service, "clear_l3_finalize_segment");
+    const std::vector<std::string> keys{"clear_l3_finalize_a",
+                                        "clear_l3_finalize_b",
+                                        "clear_l3_finalize_c"};
+    for (const auto& key : keys) {
+        PutObjectOnSegment(service, mounted.client_id, key,
+                           "clear_l3_finalize_segment");
+    }
+    ASSERT_EQ(3072u, TenantUsedBytes(service));
+
+    ClearL3Options options;
+    options.force = true;
+    auto result = service.ClearL3MemoryReplicas(kDefaultTenant, options);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(3, result->cleared_objects);
+    EXPECT_EQ(3, result->cleared_replicas);
+    EXPECT_EQ(3072, result->freed_bytes);
+    EXPECT_EQ(3, result->submitted_finalize_objects);
+    // The records may be durable already or not; either way the memory is
+    // released once they are.
+    ASSERT_TRUE(WaitForChargedBytes(service, kDefaultTenant, 0));
+    for (const auto& key : keys) {
+        EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant).has_value());
+    }
+    // A settled clear has nothing left to submit.
+    auto again = service.ClearL3MemoryReplicas(kDefaultTenant, options);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_EQ(0, again->cleared_objects);
+    EXPECT_EQ(0, again->submitted_finalize_objects);
+}
+
+TEST_F(MasterServiceHATest, ClearL3_OpLogFailureRestoresReplicas) {
+    const std::string cluster_id = "test_clear_l3_oplog_failure_cluster";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto service_config =
+        MasterServiceConfig::builder()
+            .set_default_kv_lease_ttl(50)
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_cluster_id(cluster_id)
+            .set_oplog_batch_max_entries(16)
+            .set_enable_multi_tenants(true)
+            .set_tenant_quota_connector_type("file")
+            .set_tenant_quota_connector_uri(
+                WriteTenantPolicyFile({{kDefaultTenant.value(), 4096}}))
+            .build();
+    MasterService service(service_config);
+    auto* writer = InstallRejectingWriter(service, backend);
+
+    auto mounted =
+        PrepareSimpleSegment(service, "clear_l3_oplog_failure_segment");
+    const std::string key_a = "clear_l3_oplog_failure_a";
+    const std::string key_b = "clear_l3_oplog_failure_b";
+    PutObjectOnSegment(service, mounted.client_id, key_a,
+                       "clear_l3_oplog_failure_segment");
+    PutObjectOnSegment(service, mounted.client_id, key_b,
+                       "clear_l3_oplog_failure_segment");
+    ASSERT_EQ(2048u, TenantUsedBytes(service));
+
+    ClearL3Options options;
+    options.force = true;
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    auto failed = service.ClearL3MemoryReplicas(kDefaultTenant, options);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, failed.error().code);
+    EXPECT_EQ(0, failed.error().partial.cleared_objects);
+    EXPECT_EQ(0, failed.error().partial.submitted_finalize_objects);
+    // The first record was the one rejected; nothing was submitted.
+    EXPECT_EQ(1u, writer->rejected_commits());
+
+    // The removal marks are undone: both objects read exactly as before.
+    for (const auto& key : {key_a, key_b}) {
+        auto view = service.GetReplicaList(key, kDefaultTenant);
+        ASSERT_TRUE(view.has_value()) << key;
+        ASSERT_EQ(1u, view->replicas.size()) << key;
+        EXPECT_EQ(ReplicaStatus::COMPLETE, view->replicas.front().status)
+            << key;
+    }
+    EXPECT_EQ(2048u, TenantUsedBytes(service));
+
+    writer->RejectCommitsWith(ErrorCode::OK);
+    auto retried = service.ClearL3MemoryReplicas(kDefaultTenant, options);
+    ASSERT_TRUE(retried.has_value());
+    EXPECT_EQ(2, retried->cleared_objects);
+    EXPECT_EQ(2, retried->submitted_finalize_objects);
+    ASSERT_TRUE(WaitForChargedBytes(service, kDefaultTenant, 0));
+}
+
+TEST_F(MasterServiceHATest, ClearL3_GlobalOverloadStopsOnErrorWithPartial) {
+    const std::string cluster_id = "test_clear_l3_overload_cluster";
+    const TenantId tenant_b("clear_l3_overload_tenant_b");
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto service_config =
+        MasterServiceConfig::builder()
+            .set_default_kv_lease_ttl(50)
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_cluster_id(cluster_id)
+            // One open reservation fills the admission cap, so the second
+            // object's reservation fails while the first record is held.
+            .set_oplog_batch_max_entries(1)
+            .set_enable_multi_tenants(true)
+            .set_tenant_quota_connector_type("file")
+            .set_tenant_quota_connector_uri(
+                WriteTenantPolicyFile({{kDefaultTenant.value(), 1024},
+                                       {tenant_b.value(), 1024}}))
+            .build();
+    MasterService service(service_config);
+    auto* writer = InstallHoldNextCommitWriter(service, backend);
+
+    auto mounted = PrepareSimpleSegment(service, "clear_l3_overload_segment");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    const std::string default_key = "clear_l3_overload_default";
+    const std::string tenant_b_key = "clear_l3_overload_tenant_b";
+    // With a cap of one, a slot stays open while its batch is in flight, so
+    // each put waits for its own record before the next one reserves.
+    ReadBatchEventually(storage, 1, batch);  // the mount
+    PutObjectOnSegment(service, mounted.client_id, default_key,
+                       "clear_l3_overload_segment");
+    ReadBatchEventually(storage, 2, batch);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(service
+                    .PutStart(mounted.client_id, tenant_b_key, tenant_b, 1024,
+                              config)
+                    .has_value());
+    ASSERT_TRUE(service
+                    .PutEnd(mounted.client_id, tenant_b_key, tenant_b,
+                            ReplicaType::MEMORY)
+                    .has_value());
+    ReadBatchEventually(storage, 3, batch);
+    // The record being readable precedes the writer's own completion
+    // bookkeeping by a hair; let that land so the next reservation is not
+    // refused by a slot the put records still hold.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ClearL3Options options;
+    options.force = true;
+    writer->HoldNextCommit();
+    auto first = service.ClearL3MemoryReplicas(options);
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, first.error().code);
+    const auto& partial = first.error().partial;
+    EXPECT_EQ(1, partial.cleared_objects);
+    EXPECT_EQ(1, partial.cleared_replicas);
+    EXPECT_EQ(1, partial.submitted_finalize_objects);
+    EXPECT_EQ(1024, partial.freed_bytes);
+    EXPECT_EQ(0, partial.skipped_objects);
+
+    // The walk order over tenants is not fixed: whichever came first was
+    // processed, the other is untouched with its replica COMPLETE.
+    const bool default_first =
+        !service.GetReplicaList(default_key, kDefaultTenant).has_value();
+    const bool tenant_b_first =
+        !service.GetReplicaList(tenant_b_key, tenant_b).has_value();
+    EXPECT_NE(default_first, tenant_b_first);
+    const TenantId processed = default_first ? kDefaultTenant : tenant_b;
+    const TenantId pending = default_first ? tenant_b : kDefaultTenant;
+    const std::string pending_key = default_first ? tenant_b_key : default_key;
+    auto untouched = service.GetReplicaList(pending_key, pending);
+    ASSERT_TRUE(untouched.has_value());
+    EXPECT_EQ(1u, untouched->replicas.size());
+    EXPECT_EQ(ReplicaStatus::COMPLETE, untouched->replicas.front().status);
+    EXPECT_EQ(1024u, TenantChargedBytes(service, pending));
+
+    // The held record goes out as written and its finalize returns the
+    // memory of the processed tenant; the other tenant is still untouched.
+    ASSERT_TRUE(writer->ForwardHeldCommit());
+    ASSERT_TRUE(WaitForChargedBytes(service, processed, 0));
+    EXPECT_EQ(1024u, TenantChargedBytes(service, pending));
+
+    // The retry completes what the overload stopped.
+    auto second = service.ClearL3MemoryReplicas(options);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(1, second->cleared_objects);
+    EXPECT_EQ(1, second->cleared_replicas);
+    EXPECT_EQ(1, second->submitted_finalize_objects);
+    ASSERT_TRUE(WaitForChargedBytes(service, pending, 0));
+    EXPECT_EQ(0u, TenantChargedBytes(service, processed));
 }
 
 }  // namespace mooncake::test

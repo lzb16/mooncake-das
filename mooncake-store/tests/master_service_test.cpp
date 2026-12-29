@@ -12188,6 +12188,584 @@ TEST_F(MasterServiceTest, DfsWireExitsBackfillShardPathAndKeepCompactMemory) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ClearL3MemoryReplicas: the L3 (memory replica) clear.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool ObjectExists(MasterService& service, const std::string& key,
+                  const TenantId& tenant = TenantId::Default()) {
+    const auto exists = service.ProbeKey(key, tenant);
+    return exists.has_value() && exists.value();
+}
+
+// Memory replicas as the read-only admin view reports them; nullopt when the
+// object has no readable replica at all.
+std::optional<size_t> MemoryReplicaCountForAdmin(MasterService& service,
+                                                 const std::string& key,
+                                                 const TenantId& tenant) {
+    auto view = service.GetReplicaListForAdmin(key, tenant);
+    if (!view.has_value()) {
+        return std::nullopt;
+    }
+    size_t count = 0;
+    for (const auto& replica : view->replicas) {
+        if (replica.is_memory_replica()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint64_t MemoryUsedBytes(MasterService& service) {
+    return service.GetStorageUsageSnapshot().memory.used_bytes;
+}
+
+}  // namespace
+
+TEST_F(MasterServiceTest, ClearL3_RemovesMemoryOnlyObject) {
+    MasterService service;
+    const auto context = PrepareSimpleSegment(service);
+    PutCompletedObject(service, context.client_id, "l3_only_key",
+                       ReplicateConfig{}, 1024);
+    ASSERT_EQ(1024u, MemoryUsedBytes(service));
+
+    ClearL3Options options;
+    options.force = true;
+    auto result = service.ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(1, result->cleared_objects);
+    EXPECT_EQ(1, result->cleared_replicas);
+    EXPECT_EQ(1024, result->freed_bytes);
+    EXPECT_EQ(0, result->skipped_objects);
+    EXPECT_EQ(0, result->skipped_replicas);
+    EXPECT_EQ(0, result->submitted_finalize_objects);
+
+    // An object without DFS replicas goes away entirely.
+    auto view = service.GetReplicaList("l3_only_key", TenantId::Default());
+    ASSERT_FALSE(view.has_value());
+    EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, view.error());
+    auto keys = service.GetAllKeys(TenantId::Default());
+    ASSERT_TRUE(keys.has_value());
+    EXPECT_TRUE(keys->empty());
+    EXPECT_EQ(0u, MemoryUsedBytes(service));
+}
+
+TEST_F(MasterServiceTest, ClearL3_DemotesDualReplicaObject) {
+    const auto root = MakeDfsTestRoot("clear_l3_demote");
+    ScopedBucketDfsEnv env(root, "1048576", "16");
+    {
+        MasterService service;
+        const auto context = PrepareSimpleSegment(service);
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        auto start = service.PutStart(context.client_id, "dual_key",
+                                      TenantId::Default(), 4096, config);
+        ASSERT_TRUE(start.has_value()) << toString(start.error());
+        ASSERT_EQ(2u, start->size());
+        ASSERT_NE(FindDfsDescriptor(*start), nullptr);
+        ASSERT_TRUE(service
+                        .PutEnd(context.client_id, "dual_key",
+                                TenantId::Default(), ReplicaType::ALL)
+                        .has_value());
+
+        ClearL3Options options;
+        options.force = true;
+        auto result =
+            service.ClearL3MemoryReplicas(TenantId::Default(), options);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(1, result->cleared_objects);
+        EXPECT_EQ(1, result->cleared_replicas);
+        EXPECT_EQ(4096, result->freed_bytes);
+        EXPECT_EQ(0, result->skipped_objects);
+
+        // Demoted to DFS-only: the object stays, with its DFS replica alone.
+        EXPECT_TRUE(ObjectExists(service, "dual_key"));
+        auto view =
+            service.GetReplicaListForAdmin("dual_key", TenantId::Default());
+        ASSERT_TRUE(view.has_value());
+        ASSERT_EQ(1u, view->replicas.size());
+        EXPECT_TRUE(view->replicas.front().is_dfs_replica());
+        EXPECT_EQ(0u, MemoryReplicaCountForAdmin(service, "dual_key",
+                                                 TenantId::Default()));
+        EXPECT_EQ(0u, MemoryUsedBytes(service));
+
+        // Nothing left in scope: a second clear counts nothing at all.
+        auto again =
+            service.ClearL3MemoryReplicas(TenantId::Default(), options);
+        ASSERT_TRUE(again.has_value());
+        EXPECT_EQ(0, again->cleared_objects);
+        EXPECT_EQ(0, again->skipped_objects);
+        EXPECT_EQ(0, again->skipped_replicas);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST_F(MasterServiceTest, ClearL3_RespectsLeaseWithoutForce) {
+    auto service = std::make_unique<MasterService>(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(10000).build());
+    const auto context = PrepareSimpleSegment(*service);
+    PutCompletedObject(*service, context.client_id, "leased_key",
+                       ReplicateConfig{}, 1024);
+    // A read grants the lease; a fresh PutEnd alone leaves the object
+    // lease-free.
+    ASSERT_TRUE(service->ExistKey("leased_key", TenantId::Default()).value());
+
+    ClearL3Options options;
+    auto result = service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(0, result->cleared_objects);
+    EXPECT_EQ(0, result->cleared_replicas);
+    EXPECT_EQ(0, result->freed_bytes);
+    EXPECT_EQ(1, result->skipped_objects);
+    EXPECT_EQ(1, result->skipped_replicas);
+    EXPECT_EQ(1024u, MemoryUsedBytes(*service));
+    EXPECT_EQ(1u, MemoryReplicaCountForAdmin(*service, "leased_key",
+                                             TenantId::Default()));
+
+    options.force = true;
+    auto forced = service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(forced.has_value());
+    EXPECT_EQ(1, forced->cleared_objects);
+    EXPECT_EQ(0, forced->skipped_objects);
+    EXPECT_FALSE(ObjectExists(*service, "leased_key"));
+}
+
+TEST_F(MasterServiceTest, ClearL3_ForceIgnoresLeaseAndSoftPin) {
+    auto service = std::make_unique<MasterService>(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(10000).build());
+    const auto context = PrepareSimpleSegment(*service);
+    PutCompletedObject(*service, context.client_id, "soft_pinned_key",
+                       ReplicateConfig{}, 1024);
+    PutCompletedObject(*service, context.client_id, "leased_key",
+                       ReplicateConfig{}, 2048);
+    ASSERT_TRUE(service
+                    ->BatchUpdateSoftPin({"soft_pinned_key"},
+                                         TenantId::Default(), 60000)[0]
+                    .has_value());
+    ASSERT_TRUE(service->ExistKey("leased_key", TenantId::Default()).value());
+
+    // Without force both protections hold.
+    ClearL3Options options;
+    auto skipped = service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(skipped.has_value());
+    EXPECT_EQ(0, skipped->cleared_objects);
+    EXPECT_EQ(2, skipped->skipped_objects);
+    EXPECT_EQ(2, skipped->skipped_replicas);
+
+    options.force = true;
+    auto result = service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(2, result->cleared_objects);
+    EXPECT_EQ(2, result->cleared_replicas);
+    EXPECT_EQ(3072, result->freed_bytes);
+    EXPECT_EQ(0, result->skipped_objects);
+    EXPECT_EQ(0u, MemoryUsedBytes(*service));
+    EXPECT_EQ(0u, SoftPinRegistrationCount(*service));
+}
+
+TEST_F(MasterServiceTest, ClearL3_NeverTouchesProcessingOrPinned) {
+    MasterService service;
+    const auto context = PrepareSimpleSegment(service);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    // A put that never ended keeps its replica PROCESSING.
+    ASSERT_TRUE(service
+                    .PutStart(context.client_id, "processing_key",
+                              TenantId::Default(), 1024, config)
+                    .has_value());
+    ReplicateConfig pinned;
+    pinned.replica_num = 1;
+    pinned.with_hard_pin = true;
+    PutCompletedObject(service, context.client_id, "hard_pinned_key", pinned,
+                       1024);
+    const auto before = MemoryUsedBytes(service);
+    ASSERT_EQ(2048u, before);
+
+    ClearL3Options options;
+    options.force = true;
+    auto result = service.ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(0, result->cleared_objects);
+    EXPECT_EQ(0, result->cleared_replicas);
+    EXPECT_EQ(0, result->freed_bytes);
+    EXPECT_EQ(2, result->skipped_objects);
+    EXPECT_EQ(2, result->skipped_replicas);
+    EXPECT_EQ(before, MemoryUsedBytes(service));
+
+    const auto processing =
+        MasterServiceTestPeer::GetObjectWriteStateForTest(
+            service, "processing_key");
+    ASSERT_TRUE(processing.has_value());
+    EXPECT_TRUE(processing->is_processing);
+    EXPECT_TRUE(processing->has_memory_replica);
+    const auto pinned_state = MasterServiceTestPeer::GetObjectWriteStateForTest(
+        service, "hard_pinned_key");
+    ASSERT_TRUE(pinned_state.has_value());
+    EXPECT_TRUE(pinned_state->has_memory_replica);
+    {
+        MasterServiceTestPeer::MetadataAccessorRO accessor(
+            &service,
+            MasterServiceTestPeer(service).MakeObjectIdentityForRequest(
+                "hard_pinned_key", TenantId::Default()));
+        EXPECT_TRUE(accessor.Get().IsHardPinned());
+    }
+}
+
+TEST_F(MasterServiceTest, ClearL3_FreesSegmentMemory) {
+    MasterService service;
+    constexpr size_t kSegmentSize = 4 * 1024 * 1024;
+    const auto context = PrepareSimpleSegment(
+        service, "clear_l3_memory_segment", kDefaultSegmentBase, kSegmentSize);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    constexpr uint64_t kObjectSize = 1024 * 1024;
+    for (const auto& key : {"clear_l3_memory_a", "clear_l3_memory_b",
+                            "clear_l3_memory_c"}) {
+        PutCompletedObject(service, context.client_id, key, config,
+                           kObjectSize);
+    }
+    const auto before = MemoryUsedBytes(service);
+    ASSERT_EQ(3 * kObjectSize, before);
+
+    ClearL3Options options;
+    options.force = true;
+    auto result = service.ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(3, result->cleared_objects);
+    EXPECT_EQ(3, result->cleared_replicas);
+    EXPECT_EQ(0, result->submitted_finalize_objects);
+    EXPECT_EQ(static_cast<int64_t>(before), result->freed_bytes);
+    EXPECT_EQ(0u, MemoryUsedBytes(service));
+
+    // The freed range is usable again: this did not fit before the clear.
+    auto refill = service.PutStart(context.client_id, "clear_l3_memory_large",
+                                   TenantId::Default(),
+                                   3 * kObjectSize + 512 * 1024, config);
+    EXPECT_TRUE(refill.has_value()) << toString(refill.error());
+}
+
+TEST_F(MasterServiceTest, ClearL3_KeyRegexAndTenantScope) {
+    const TenantId tenant_a("clear_l3_tenant_a");
+    auto service = std::make_unique<MasterService>(MakeStrictTenantConfig(
+        {std::string(TenantId::kDefaultValue), tenant_a.value()}));
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
+    const UUID client_id = generate_uuid();
+    ReplicateConfig config;
+    config.replica_num = 1;
+    PutCompletedObject(*service, client_id, "hot_default_1",
+                       TenantId::Default(), config);
+    PutCompletedObject(*service, client_id, "hot_default_2",
+                       TenantId::Default(), config);
+    PutCompletedObject(*service, client_id, "cold_default", TenantId::Default(),
+                       config);
+    PutCompletedObject(*service, client_id, "hot_tenant_a", tenant_a, config);
+
+    ClearL3Options options;
+    options.force = true;
+    options.key_regex = "^hot_";
+    // The tenant entry touches its tenant only.
+    auto scoped = service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(scoped.has_value());
+    EXPECT_EQ(2, scoped->cleared_objects);
+    EXPECT_EQ(2, scoped->cleared_replicas);
+    EXPECT_FALSE(ObjectExists(*service, "hot_default_1"));
+    EXPECT_FALSE(ObjectExists(*service, "hot_default_2"));
+    EXPECT_TRUE(ObjectExists(*service, "cold_default"));
+    EXPECT_EQ(1u, MemoryReplicaCountForAdmin(*service, "hot_tenant_a",
+                                             tenant_a));
+
+    // With tenant quotas on, the tenant must be well-formed and registered.
+    options.key_regex.clear();
+    auto invalid_tenant =
+        service->ClearL3MemoryReplicas(TenantId("_invalid-tenant"), options);
+    ASSERT_FALSE(invalid_tenant.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, invalid_tenant.error().code);
+    auto unregistered = service->ClearL3MemoryReplicas(
+        TenantId("clear_l3_unregistered"), options);
+    ASSERT_FALSE(unregistered.has_value());
+    EXPECT_EQ(ErrorCode::TENANT_NOT_REGISTERED, unregistered.error().code);
+
+    // A pattern that does not compile is rejected before anything is touched,
+    // on the tenant entry and on the global one alike.
+    options.key_regex = "[";
+    auto bad_pattern =
+        service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_FALSE(bad_pattern.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, bad_pattern.error().code);
+    EXPECT_EQ(0, bad_pattern.error().partial.cleared_objects);
+    auto bad_pattern_global = service->ClearL3MemoryReplicas(options);
+    ASSERT_FALSE(bad_pattern_global.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, bad_pattern_global.error().code);
+    EXPECT_TRUE(ObjectExists(*service, "cold_default"));
+
+    // The global entry covers every tenant.
+    options.key_regex.clear();
+    auto global = service->ClearL3MemoryReplicas(options);
+    ASSERT_TRUE(global.has_value());
+    EXPECT_EQ(2, global->cleared_objects);
+    EXPECT_EQ(0, global->skipped_objects);
+    EXPECT_FALSE(ObjectExists(*service, "cold_default"));
+    EXPECT_FALSE(ObjectExists(*service, "hot_tenant_a", tenant_a));
+
+    // Without tenant quotas the tenant is ignored, format included, and the
+    // clear acts on the default tenant.
+    MasterService plain_service;
+    const auto plain_context = PrepareSimpleSegment(plain_service);
+    PutCompletedObject(plain_service, plain_context.client_id, "plain_key",
+                       ReplicateConfig{}, 1024);
+    auto ignored_tenant = plain_service.ClearL3MemoryReplicas(
+        TenantId("_invalid-tenant"), options);
+    ASSERT_TRUE(ignored_tenant.has_value());
+    EXPECT_EQ(1, ignored_tenant->cleared_objects);
+    EXPECT_FALSE(ObjectExists(plain_service, "plain_key"));
+
+    // The same rejection on a service without any object at all.
+    MasterService empty_service;
+    options.key_regex = "[";
+    auto empty_bad_pattern =
+        empty_service.ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_FALSE(empty_bad_pattern.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, empty_bad_pattern.error().code);
+}
+
+TEST_F(MasterServiceTest, ClearL3_WrappedEntryResolvesTenantLikeRemoveAll) {
+    const TenantId tenant_a("clear_l3_wrapped_tenant_a");
+    WrappedMasterService service(MakeStrictWrappedConfig(
+        {std::string(TenantId::kDefaultValue), tenant_a.value()}));
+    Segment segment = MakeSegment("clear_l3_wrapped_segment");
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto put = [&](const std::string& key, const std::string& tenant) {
+        ASSERT_TRUE(
+            service.PutStart(client_id, key, 1024, config, tenant).has_value());
+        ASSERT_TRUE(service
+                        .PutEnd(client_id, ObjectMeta{key, std::nullopt},
+                                ReplicaType::MEMORY, tenant)
+                        .has_value());
+    };
+    put("wrapped_hot_default", std::string(TenantId::kDefaultValue));
+    put("wrapped_cold_default", std::string(TenantId::kDefaultValue));
+    put("wrapped_hot_tenant", tenant_a.value());
+
+    auto scoped = service.ClearL3V2(true, tenant_a.value(), "^wrapped_hot_");
+    ASSERT_TRUE(scoped.has_value());
+    EXPECT_EQ(1, scoped->cleared_objects);
+    EXPECT_EQ(1, scoped->cleared_replicas);
+    EXPECT_FALSE(
+        service.ProbeKey("wrapped_hot_tenant", tenant_a.value()).value());
+    EXPECT_TRUE(service.ProbeKey("wrapped_hot_default").value());
+
+    auto invalid = service.ClearL3V2(true, "_invalid-tenant");
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, invalid.error().code);
+    auto unregistered =
+        service.ClearL3V2(true, "clear_l3_wrapped_unregistered");
+    ASSERT_FALSE(unregistered.has_value());
+    EXPECT_EQ(ErrorCode::TENANT_NOT_REGISTERED, unregistered.error().code);
+
+    // An empty tenant_id means every tenant.
+    auto global = service.ClearL3V2(true, "");
+    ASSERT_TRUE(global.has_value());
+    EXPECT_EQ(2, global->cleared_objects);
+    EXPECT_FALSE(service.ProbeKey("wrapped_hot_default").value());
+    EXPECT_FALSE(service.ProbeKey("wrapped_cold_default").value());
+}
+
+TEST_F(MasterServiceTest, ClearL3_PartiallyBusyObjectIsCountedAsSkipped) {
+    MasterService service;
+    constexpr size_t kSegmentSize = 1024 * 1024 * 64;
+    const auto first = PrepareSimpleSegment(service, "clear_l3_busy_a",
+                                            0x300000000, kSegmentSize);
+    const auto second = PrepareSimpleSegment(service, "clear_l3_busy_b",
+                                             0x400000000, kSegmentSize);
+    (void)second;
+    ReplicateConfig config;
+    config.replica_num = 2;
+    PutCompletedObject(service, first.client_id, "busy_key", config, 1024);
+    ASSERT_EQ(2u, MemoryReplicaCountForAdmin(service, "busy_key",
+                                             TenantId::Default()));
+
+    // A background task holds one of the two replicas.
+    auto adjust_refcnt = [&](int delta) {
+        auto hold = MasterServiceTestPeer::WriteObject(
+            service, MasterServiceTestPeer::ObjectIdentity{
+                         TenantId::Default(), "busy_key"});
+        ASSERT_TRUE(hold.has_value());
+        SpinLocker locker(&hold->metadata().lock);
+        bool adjusted = false;
+        hold->metadata().VisitReplicas(
+            &Replica::fn_is_memory_replica,
+            [&adjusted, delta](Replica& replica) {
+                if (adjusted) {
+                    return;
+                }
+                if (delta > 0) {
+                    replica.inc_refcnt();
+                } else {
+                    replica.dec_refcnt();
+                }
+                adjusted = true;
+            });
+        ASSERT_TRUE(adjusted);
+    };
+    adjust_refcnt(+1);
+
+    ClearL3Options options;
+    options.force = true;
+    // The free replica goes, the held one stays and the object counts in
+    // both groups.
+    auto partial = service.ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(partial.has_value());
+    EXPECT_EQ(1, partial->cleared_objects);
+    EXPECT_EQ(1, partial->cleared_replicas);
+    EXPECT_EQ(1, partial->skipped_objects);
+    EXPECT_EQ(1, partial->skipped_replicas);
+    EXPECT_EQ(1024, partial->freed_bytes);
+    EXPECT_TRUE(ObjectExists(service, "busy_key"));
+    EXPECT_EQ(1u, MemoryReplicaCountForAdmin(service, "busy_key",
+                                             TenantId::Default()));
+    EXPECT_EQ(1024u, MemoryUsedBytes(service));
+
+    adjust_refcnt(-1);
+    auto rest = service.ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(rest.has_value());
+    EXPECT_EQ(1, rest->cleared_objects);
+    EXPECT_EQ(1, rest->cleared_replicas);
+    EXPECT_EQ(0, rest->skipped_objects);
+    EXPECT_EQ(0, rest->skipped_replicas);
+    EXPECT_FALSE(ObjectExists(service, "busy_key"));
+    EXPECT_EQ(0u, MemoryUsedBytes(service));
+}
+
+TEST_F(MasterServiceTest, ClearL3_DfsRecoveryGuard) {
+    MasterService service;
+    const auto context = PrepareSimpleSegment(service);
+    PutCompletedObject(service, context.client_id, "guarded_key",
+                       ReplicateConfig{}, 1024);
+    // The registering phase is one of the DFS metadata recovery phases.
+    MasterServiceTestPeer::SetDfsRegistering(service);
+
+    ClearL3Options options;
+    options.force = true;
+    auto tenant_scoped =
+        service.ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_FALSE(tenant_scoped.has_value());
+    EXPECT_EQ(ErrorCode::DFS_SERVICE_UNAVAILABLE, tenant_scoped.error().code);
+    EXPECT_EQ(0, tenant_scoped.error().partial.cleared_objects);
+    auto global = service.ClearL3MemoryReplicas(options);
+    ASSERT_FALSE(global.has_value());
+    EXPECT_EQ(ErrorCode::DFS_SERVICE_UNAVAILABLE, global.error().code);
+
+    // Nothing was modified.
+    EXPECT_TRUE(ObjectExists(service, "guarded_key"));
+    EXPECT_EQ(1u, MemoryReplicaCountForAdmin(service, "guarded_key",
+                                             TenantId::Default()));
+    EXPECT_EQ(1024u, MemoryUsedBytes(service));
+}
+
+TEST_F(MasterServiceTest, ClearL3_ConcurrentWithPutGet) {
+    // Offload and dynamic replication hold refcounts; both are off here (the
+    // latter is off by default), so a settled clear leaves nothing skipped.
+    auto service = std::make_unique<MasterService>(
+        MasterServiceConfig::builder().set_enable_offload(false).build());
+    const auto context = PrepareSimpleSegment(
+        *service, "clear_l3_concurrent_segment", kDefaultSegmentBase,
+        1024ull * 1024 * 1024);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> failures{0};
+    std::thread writer([&] {
+        ReplicateConfig config;
+        config.replica_num = 1;
+        for (size_t i = 0; !stop.load(); ++i) {
+            const std::string key = "clear_l3_concurrent_" + std::to_string(i);
+            auto start = service->PutStart(context.client_id, key,
+                                           TenantId::Default(), 1024, config);
+            if (!start.has_value()) {
+                ++failures;
+                return;
+            }
+            if (!service
+                     ->PutEnd(context.client_id, key, TenantId::Default(),
+                              ReplicaType::MEMORY)
+                     .has_value()) {
+                ++failures;
+                return;
+            }
+            // The clear may have removed the object between PutEnd and the
+            // read; that is the one acceptable miss.
+            auto view = service->GetReplicaList(key, TenantId::Default());
+            if (!view.has_value() &&
+                view.error() != ErrorCode::OBJECT_NOT_FOUND) {
+                ++failures;
+                return;
+            }
+        }
+    });
+
+    ClearL3Options options;
+    options.force = true;
+    for (int round = 0; round < 20; ++round) {
+        auto result =
+            service->ClearL3MemoryReplicas(TenantId::Default(), options);
+        ASSERT_TRUE(result.has_value());
+        // The candidate set is a snapshot, so the counts are not exact under
+        // a concurrent writer; every cleared object lost at least one replica.
+        EXPECT_GE(result->cleared_replicas, result->cleared_objects);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    stop.store(true);
+    writer.join();
+    EXPECT_EQ(0u, failures.load());
+
+    auto settled = service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    ASSERT_TRUE(settled.has_value());
+    EXPECT_EQ(0, settled->skipped_objects);
+    EXPECT_EQ(0, settled->skipped_replicas);
+    EXPECT_EQ(0u, MemoryUsedBytes(*service));
+}
+
+TEST_F(MasterServiceTest, ClearL3_ConcurrentWithEviction) {
+    auto service = std::make_unique<MasterService>(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(50).build());
+    const auto context = PrepareSimpleSegment(
+        *service, "clear_l3_evict_segment", kDefaultSegmentBase,
+        64 * 1024 * 1024);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    constexpr int kObjects = 64;
+    for (int i = 0; i < kObjects; ++i) {
+        PutCompletedObject(*service, context.client_id,
+                           "clear_l3_evict_" + std::to_string(i), config, 1024);
+    }
+    ASSERT_EQ(kObjects * 1024u, MemoryUsedBytes(*service));
+
+    std::atomic<bool> stop{false};
+    std::thread evictor([&] {
+        while (!stop.load()) {
+            MasterServiceTestPeer(*service).RunBatchEvictForTesting(1.0, 1.0);
+        }
+    });
+    ClearL3Options options;
+    options.force = true;
+    auto result = service->ClearL3MemoryReplicas(TenantId::Default(), options);
+    stop.store(true);
+    evictor.join();
+
+    // Both sides completed; whichever took an object, the accounting agrees
+    // with what the clear reports and nothing is left behind.
+    ASSERT_TRUE(result.has_value());
+    EXPECT_LE(result->cleared_objects, kObjects);
+    EXPECT_EQ(result->cleared_objects, result->cleared_replicas);
+    EXPECT_EQ(result->cleared_replicas * 1024, result->freed_bytes);
+    EXPECT_EQ(0u, MemoryUsedBytes(*service));
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

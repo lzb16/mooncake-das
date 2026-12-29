@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <regex>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -102,6 +103,45 @@ namespace test {
 class MasterServiceTestPeer;
 class PrefetchTaskMasterTest;
 }  // namespace test
+
+// Parameters of ClearL3MemoryReplicas: the L3 (memory replica) clear.
+struct ClearL3Options {
+    // True bypasses the lease and soft-pin checks; hard pins, managed weight
+    // groups, objects with work in flight and replicas held by background
+    // tasks are never bypassed.
+    bool force{false};
+    // Empty matches every key; otherwise std::regex_search(key, regex) must
+    // hit (ECMAScript). A pattern that does not compile is rejected before
+    // anything is modified.
+    std::string key_regex;
+};
+
+// Counts of one L3 clear. `cleared_*` and `skipped_*` are not disjoint: an
+// object whose free replicas went while task-held ones stayed counts in both.
+struct ClearL3Result {
+    // Objects that lost at least one memory replica.
+    long cleared_objects{0};
+    long cleared_replicas{0};
+    // Object length per removed replica. Returned before the memory is given
+    // back under HA with the oplog on (see submitted_finalize_objects).
+    int64_t freed_bytes{0};
+    // Objects that keep memory replicas (lease, work in flight, pin, or a
+    // replica held by a background task), including partially cleared ones.
+    long skipped_objects{0};
+    // Memory replicas that stayed. Zero means nothing is left in scope.
+    long skipped_replicas{0};
+    // Objects handed to the durable finalize (HA with the oplog only). A
+    // snapshot at return: the memory may already be back by then, and the
+    // count does not go down as finalize completes.
+    long submitted_finalize_objects{0};
+};
+
+// A failed L3 clear. `partial` holds the counts completed before the error;
+// it is all zero for a request rejected before anything was modified.
+struct ClearL3Error {
+    ErrorCode code{ErrorCode::OK};
+    ClearL3Result partial;
+};
 
 /*
  * @brief MasterService is the main class for the master server.
@@ -851,6 +891,23 @@ class MasterService {
     tl::expected<long, ErrorCode> RemoveAllWithStatus(bool force);
     tl::expected<long, ErrorCode> RemoveAllWithStatus(const TenantId& tenant_id,
                                                       bool force);
+
+    /**
+     * @brief Remove the memory (L3) replicas of one tenant's objects, keeping
+     * their DFS replicas; an object with only memory replicas disappears.
+     * @param tenant_id Ignored entirely (and taken as `default`) unless
+     * tenant quotas are enabled; then it must be valid and registered.
+     * @param options `force` and `key_regex` scoping, see ClearL3Options.
+     * @return The counts, or the error with the counts completed before it.
+     */
+    tl::expected<ClearL3Result, ClearL3Error> ClearL3MemoryReplicas(
+        const TenantId& tenant_id, const ClearL3Options& options);
+    /**
+     * @brief ClearL3MemoryReplicas over every tenant, stopping at the first
+     * error (the error then carries the counts completed so far).
+     */
+    tl::expected<ClearL3Result, ClearL3Error> ClearL3MemoryReplicas(
+        const ClearL3Options& options);
 
     // Update existing objects without transferring data. Results follow input
     // order; batches are not atomic. A zero TTL clears the soft pin.
@@ -1621,6 +1678,12 @@ class MasterService {
         const TenantId& tenant_id, bool force,
         std::chrono::system_clock::time_point now,
         const std::function<bool(const std::string& key)>& matches_key);
+    // The body of ClearL3MemoryReplicas for one tenant. The caller holds
+    // master_state_mutex_ shared and `result` accumulates across tenants;
+    // `pattern` null means every key.
+    tl::expected<void, ClearL3Error> ClearL3MemoryReplicasLocked(
+        const TenantId& tenant_id, const std::regex* pattern,
+        const ClearL3Options& options, ClearL3Result& result);
     static void ApplySoftPinMetricDelta(int metric_delta);
     void ApplySoftPinEvaluation(
         const metadata::ObjectView& object,
@@ -1829,6 +1892,12 @@ class MasterService {
     bool DfsRecoveryDiscardPending(const std::string& key) const;
     bool DfsRecoveryDiscardsPending() const;
     bool DfsRecoveryCleanupUnsafe() const;
+    // The DFS recovery guards a default-tenant-wide operation must respect,
+    // read the way RemoveAllWithStatus reads them.
+    bool DfsRecoveryPendingForDefaultTenant() const {
+        return DfsBucketMetadataRecoveryPending() ||
+               DfsRecoveryDiscardsPending() || DfsRecoveryCleanupUnsafe();
+    }
     uint8_t DfsAccessMask() const;
     bool DfsReadAllowed() const { return (DfsAccessMask() & 1) != 0; }
     bool DfsWriteAllowed() const { return (DfsAccessMask() & 2) != 0; }

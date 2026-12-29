@@ -215,6 +215,15 @@ class WrappedMasterService {
     tl::expected<long, ErrorCode> RemoveAllV2(bool force,
                                               const std::string& tenant_id);
 
+    // Clears the L3 memory replicas, keeping DFS replicas (see
+    // MasterService::ClearL3MemoryReplicas). An empty tenant_id covers every
+    // tenant; a named one is the default tenant unless tenant quotas are on,
+    // as RemoveAllV2 resolves it. `key_regex`, when set, narrows the clear to
+    // the keys it matches.
+    tl::expected<ClearL3Result, ClearL3Error> ClearL3V2(
+        bool force, const std::string& tenant_id,
+        const std::string& key_regex = {});
+
     std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPin(
         const std::vector<std::string>& keys, uint64_t ttl_ms,
         const std::string& tenant_id = "default");
@@ -509,6 +518,8 @@ class WrappedMasterService {
     KvEventPublisher::Stats GetKvEventStats() const;
 
    private:
+    friend class test::MasterServiceTestPeer;
+
     MasterService master_service_;
 };
 

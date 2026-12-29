@@ -1799,6 +1799,51 @@ struct HttpRemoveAllResponse {
 };
 YLT_REFL(HttpRemoveAllResponse, success, removed_count);
 
+// The counts of an L3 clear, as ClearL3Result reports them.
+struct HttpClearL3Counts {
+    long cleared_objects{0};
+    long cleared_replicas{0};
+    int64_t freed_bytes{0};
+    long skipped_objects{0};
+    long skipped_replicas{0};
+    long submitted_finalize_objects{0};
+};
+YLT_REFL(HttpClearL3Counts, cleared_objects, cleared_replicas, freed_bytes,
+         skipped_objects, skipped_replicas, submitted_finalize_objects);
+
+struct HttpClearL3Response {
+    bool success{true};
+    long cleared_objects{0};
+    long cleared_replicas{0};
+    int64_t freed_bytes{0};
+    long skipped_objects{0};
+    long skipped_replicas{0};
+    long submitted_finalize_objects{0};
+};
+YLT_REFL(HttpClearL3Response, success, cleared_objects, cleared_replicas,
+         freed_bytes, skipped_objects, skipped_replicas,
+         submitted_finalize_objects);
+
+// A failed L3 clear; `partial` is what completed before the error, all zero
+// for a request rejected up front.
+struct HttpClearL3ErrorResponse {
+    bool success{false};
+    int32_t error_code{0};
+    std::string error_message;
+    HttpClearL3Counts partial;
+};
+YLT_REFL(HttpClearL3ErrorResponse, success, error_code, error_message, partial);
+
+HttpClearL3Counts ToHttpClearL3Counts(const ClearL3Result& result) {
+    return HttpClearL3Counts{
+        .cleared_objects = result.cleared_objects,
+        .cleared_replicas = result.cleared_replicas,
+        .freed_bytes = result.freed_bytes,
+        .skipped_objects = result.skipped_objects,
+        .skipped_replicas = result.skipped_replicas,
+        .submitted_finalize_objects = result.submitted_finalize_objects};
+}
+
 void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
                                         coro_http::coro_http_response& resp) {
     bool force = false;
@@ -1825,6 +1870,51 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
         }
         WriteJsonResponse(resp, coro_http::status_type::ok,
                           HttpRemoveAllResponse{.removed_count = *result});
+    });
+}
+
+void MasterAdminServer::HandleClearL3(coro_http::coro_http_request& req,
+                                      coro_http::coro_http_response& resp) {
+    bool force = false;
+    if (auto it = req.get_query_value("force"); !it.empty()) {
+        force = (it == "true" || it == "1");
+    }
+    std::string tenant_id;
+    if (auto it = req.get_query_value("tenant_id"); !it.empty()) {
+        tenant_id = std::string(it);
+    }
+    std::string key_regex;
+    if (auto it = req.get_query_value("key_regex"); !it.empty()) {
+        key_regex = std::string(it);
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        // Empty tenant_id => every tenant, passed through as "" so
+        // ClearL3V2 dispatches to the global clear.
+        const auto result = service->ClearL3V2(force, tenant_id, key_regex);
+        if (!result) {
+            const auto status =
+                result.error().code == ErrorCode::DFS_SERVICE_UNAVAILABLE
+                    ? coro_http::status_type::service_unavailable
+                    : ErrorCodeToHttpStatus(result.error().code);
+            HttpClearL3ErrorResponse payload;
+            payload.error_code = toInt(result.error().code);
+            payload.error_message = toString(result.error().code);
+            payload.partial = ToHttpClearL3Counts(result.error().partial);
+            WriteJsonResponse(resp, status, payload);
+            return;
+        }
+        const auto& counts = *result;
+        WriteJsonResponse(
+            resp, coro_http::status_type::ok,
+            HttpClearL3Response{
+                .cleared_objects = counts.cleared_objects,
+                .cleared_replicas = counts.cleared_replicas,
+                .freed_bytes = counts.freed_bytes,
+                .skipped_objects = counts.skipped_objects,
+                .skipped_replicas = counts.skipped_replicas,
+                .submitted_finalize_objects =
+                    counts.submitted_finalize_objects});
     });
 }
 
@@ -2136,6 +2226,11 @@ void MasterAdminServer::RegisterHandler() {
         "/api/v1/remove_all",
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleRemoveAll(req, resp);
+        });
+    http_server_.set_http_handler<POST>(
+        "/api/v1/l3/clear",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleClearL3(req, resp);
         });
     http_server_.set_http_handler<PUT>(
         "/api/v1/dfs/max_bucket_count",

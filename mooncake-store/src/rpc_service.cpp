@@ -1440,6 +1440,38 @@ tl::expected<long, ErrorCode> WrappedMasterService::RemoveAllV2(
     return result;
 }
 
+tl::expected<ClearL3Result, ClearL3Error> WrappedMasterService::ClearL3V2(
+    bool force, const std::string& tenant_id, const std::string& key_regex) {
+    ScopedVLogTimer timer(1, "ClearL3V2");
+    timer.LogRequest("action=clear_l3_memory_replicas, force=", force,
+                     ", tenant_id=", tenant_id, ", key_regex=", key_regex);
+    ClearL3Options options;
+    options.force = force;
+    options.key_regex = key_regex;
+    // Empty tenant_id => every tenant. A named tenant is the default one
+    // unless tenant quotas are on; whether it is well-formed and registered
+    // is judged by MasterService, after the regex, with the same error codes.
+    auto result =
+        tenant_id.empty()
+            ? master_service_.ClearL3MemoryReplicas(options)
+            : master_service_.ClearL3MemoryReplicas(
+                  TenantId(master_service_.IsTenantQuotaEnabled()
+                               ? tenant_id
+                               : std::string(TenantId::kDefaultValue)),
+                  options);
+    if (result) {
+        timer.LogResponse("cleared_objects=", result->cleared_objects,
+                          ", cleared_replicas=", result->cleared_replicas,
+                          ", skipped_objects=", result->skipped_objects,
+                          ", skipped_replicas=", result->skipped_replicas);
+    } else {
+        timer.LogResponse("error=", toString(result.error().code),
+                          ", cleared_objects=",
+                          result.error().partial.cleared_objects);
+    }
+    return result;
+}
+
 std::vector<tl::expected<void, ErrorCode>>
 WrappedMasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
                                          uint64_t ttl_ms,

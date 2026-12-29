@@ -28,6 +28,7 @@
 #include "storage/distributed/dfs_filesystem.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
+#include "master_service/master_service_test_peer.h"
 #include "rpc_service.h"
 #include "runtime_log_config.h"
 #include "tenant/quota_policy_store.h"
@@ -47,6 +48,40 @@ struct HttpErrorResponse {
     std::string error_message;
 };
 YLT_REFL(HttpErrorResponse, success, error_code, error_message);
+
+// The counts of an L3 clear as /api/v1/l3/clear reports them.
+struct HttpClearL3CountsBody {
+    long cleared_objects{0};
+    long cleared_replicas{0};
+    int64_t freed_bytes{0};
+    long skipped_objects{0};
+    long skipped_replicas{0};
+    long submitted_finalize_objects{0};
+};
+YLT_REFL(HttpClearL3CountsBody, cleared_objects, cleared_replicas,
+         freed_bytes, skipped_objects, skipped_replicas,
+         submitted_finalize_objects);
+
+struct HttpClearL3Response {
+    bool success{false};
+    long cleared_objects{0};
+    long cleared_replicas{0};
+    int64_t freed_bytes{0};
+    long skipped_objects{0};
+    long skipped_replicas{0};
+    long submitted_finalize_objects{0};
+};
+YLT_REFL(HttpClearL3Response, success, cleared_objects, cleared_replicas,
+         freed_bytes, skipped_objects, skipped_replicas,
+         submitted_finalize_objects);
+
+struct HttpClearL3ErrorResponse {
+    bool success{false};
+    int32_t error_code{0};
+    std::string error_message;
+    HttpClearL3CountsBody partial;
+};
+YLT_REFL(HttpClearL3ErrorResponse, success, error_code, error_message, partial);
 
 struct HttpDfsFilterModeResponse {
     bool success{true};
@@ -2089,6 +2124,91 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsDfsReplicaFilePath) {
               std::string::npos);
 
     admin.Stop();
+}
+
+TEST_F(MasterAdminServerWithServiceTest, ClearL3EndpointReturnsCounts) {
+    // Scoped to a key of its own: the suite shares one service.
+    const std::string key = "clear_l3_http_key";
+    const UUID client_id = generate_uuid();
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(service_->PutStart(client_id, key, 1024, config).has_value());
+    ASSERT_TRUE(service_
+                    ->PutEnd(client_id, ObjectMeta{key, std::nullopt},
+                             ReplicaType::MEMORY)
+                    .has_value());
+
+    auto resp =
+        HttpPostJson("/api/v1/l3/clear?force=true&key_regex=" + key, "");
+    ASSERT_EQ(200, resp.http_status) << resp.body;
+    HttpClearL3Response counts;
+    struct_json::from_json(counts, resp.body);
+    EXPECT_TRUE(counts.success);
+    EXPECT_EQ(1, counts.cleared_objects);
+    EXPECT_EQ(1, counts.cleared_replicas);
+    EXPECT_EQ(1024, counts.freed_bytes);
+    EXPECT_EQ(0, counts.skipped_objects);
+    EXPECT_EQ(0, counts.skipped_replicas);
+    EXPECT_EQ(0, counts.submitted_finalize_objects);
+    EXPECT_FALSE(service_->ProbeKey(key).value());
+
+    // A clear that matches nothing is a success with zero counts.
+    auto unmatched = HttpPostJson(
+        "/api/v1/l3/clear?force=true&key_regex=clear_l3_no_such_key", "");
+    ASSERT_EQ(200, unmatched.http_status) << unmatched.body;
+    HttpClearL3Response empty;
+    struct_json::from_json(empty, unmatched.body);
+    EXPECT_TRUE(empty.success);
+    EXPECT_EQ(0, empty.cleared_objects);
+    EXPECT_EQ(0, empty.skipped_objects);
+}
+
+TEST_F(MasterAdminServerWithServiceTest, ClearL3EndpointRejectsInvalidRegex) {
+    // An unbalanced parenthesis: a pattern std::regex rejects, spelled with
+    // characters a URL query may carry unencoded (a bare "[" is not a legal
+    // query character and never reaches the handler).
+    auto resp = HttpPostJson("/api/v1/l3/clear?force=true&key_regex=(", "");
+    ASSERT_EQ(400, resp.http_status) << resp.body;
+    HttpClearL3ErrorResponse error;
+    struct_json::from_json(error, resp.body);
+    EXPECT_FALSE(error.success);
+    EXPECT_EQ(toInt(ErrorCode::INVALID_PARAMS), error.error_code);
+    EXPECT_EQ("INVALID_PARAMS", error.error_message);
+    // Rejected up front: nothing was cleared.
+    EXPECT_EQ(0, error.partial.cleared_objects);
+    EXPECT_EQ(0, error.partial.cleared_replicas);
+}
+
+TEST_F(MasterAdminServerTest, ClearL3EndpointUnavailableInStandby) {
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+
+    auto resp = HttpPostJson(port, "/api/v1/l3/clear?force=true", "");
+    EXPECT_EQ(503, resp.http_status);
+    EXPECT_NE(resp.body.find("service plane is not active"), std::string::npos);
+
+    admin.Stop();
+}
+
+TEST_F(MasterAdminServerWithServiceTest, ClearL3EndpointMapsDfsUnavailable) {
+    // The registering phase makes the default tenant's DFS recovery pending;
+    // the suite shares the service, so the phase is restored afterwards.
+    auto& inner = MasterServiceTestPeer::InnerService(*service_);
+    MasterServiceTestPeer::SetDfsRegistering(inner);
+    auto resp = HttpPostJson("/api/v1/l3/clear?force=true", "");
+    MasterServiceTestPeer::ResetDfsRecoveryPhaseForTest(inner);
+
+    ASSERT_EQ(503, resp.http_status) << resp.body;
+    HttpClearL3ErrorResponse error;
+    struct_json::from_json(error, resp.body);
+    EXPECT_FALSE(error.success);
+    EXPECT_EQ(toInt(ErrorCode::DFS_SERVICE_UNAVAILABLE), error.error_code);
+    EXPECT_EQ("DFS_SERVICE_UNAVAILABLE", error.error_message);
+    EXPECT_EQ(0, error.partial.cleared_objects);
+    // The suite's own key was not touched.
+    EXPECT_TRUE(service_->ProbeKey(kDefaultKey).value());
 }
 
 // Shared harness for the DFS bucket tuning endpoint: starts a real bucket

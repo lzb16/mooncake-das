@@ -8,6 +8,10 @@
 #include "immutable_bucket_allocator_test_peer.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
 
+namespace mooncake {
+class WrappedMasterService;
+}  // namespace mooncake
+
 namespace mooncake::test {
 
 // The single test access boundary for MasterService. Keep test-only inspection,
@@ -164,6 +168,17 @@ class MasterServiceTestPeer {
         service.dfs_recovery_phase_.store(
             MasterService::DfsRecoveryPhase::kRegistering);
     }
+
+    // Back to the phase of a service that never started a DFS recovery; for
+    // suites that share one service across tests.
+    static void ResetDfsRecoveryPhaseForTest(MasterService& service) {
+        service.dfs_recovery_phase_.store(
+            MasterService::DfsRecoveryPhase::kInactive);
+    }
+
+    // The service behind the RPC wrapper, for tests that drive the inner
+    // service from an admin-level fixture.
+    static MasterService& InnerService(WrappedMasterService& wrapped);
 
     static bool IsDfsRootRecoveryNeeded(MasterService& service) {
         std::lock_guard lock(service.dfs_root_guard_mutex_);
