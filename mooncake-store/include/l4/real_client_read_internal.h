@@ -15,6 +15,14 @@ bool SameGetSessionSnapshot(const QueryResult &lhs, const QueryResult &rhs);
 
 bool AlignUp(size_t value, size_t alignment, size_t *aligned);
 
+struct DfsMultiBufferLayout {
+    size_t slot_bytes;  // Aligned allocation, including any trailing padding.
+    size_t read_bytes;  // Capacity advertised to the storage backend.
+};
+
+std::optional<DfsMultiBufferLayout> PlanDfsMultiBuffer(
+    const DistributedFSDescriptor &descriptor, size_t alignment, bool kvcs);
+
 void DetachPrefetchedSessionBuffer(
     std::unordered_map<std::string, PrefetchedSessionBuffer> &cache,
     const std::string &key,
