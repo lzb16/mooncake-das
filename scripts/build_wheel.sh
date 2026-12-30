@@ -18,7 +18,7 @@ OUTPUT_DIR=${OUTPUT_DIR:-${2:-"dist"}}
 # under ${BUILD_DIR}/ep_pg_staging. Host extensions are copied directly from
 # their normal CMake output paths before auditwheel, like the PG core library.
 BUILD_DIR="${BUILD_DIR:-build}"
-BUILD_DIR_ABS="$(pwd)/${BUILD_DIR}"
+BUILD_DIR_ABS="$(cd "${BUILD_DIR}" && pwd)"
 REPAIRED_DIR=""
 echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"
 
@@ -37,12 +37,14 @@ if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
 fi
 
 # Ensure LD_LIBRARY_PATH includes /usr/local/lib
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${BUILD_DIR_ABS}/mooncake-common:${BUILD_DIR_ABS}/mooncake-common/etcd:${BUILD_DIR_ABS}/mooncake-common/k8s-lease:${BUILD_DIR_ABS}/ep_pg_staging:/usr/local/lib
+export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:${BUILD_DIR_ABS}/mooncake-common:${BUILD_DIR_ABS}/mooncake-common/etcd:${BUILD_DIR_ABS}/mooncake-common/k8s-lease:${BUILD_DIR_ABS}/ep_pg_staging:/usr/local/lib
 
 echo "Cleaning wheel-build directory"
 rm -rf mooncake-wheel/mooncake_transfer_engine*
 rm -rf mooncake-wheel/build/
 rm -f mooncake-wheel/mooncake/*.so mooncake-wheel/mooncake/*.co
+# Re-stage the Python wrapper only if this build ships an allocator.
+rm -f mooncake-wheel/mooncake/allocator.py
 
 if [ -d "${BUILD_DIR_ABS}/ep_pg_staging/_pg_jit" ]; then
     rm -rf mooncake-wheel/mooncake/_pg_jit
@@ -497,6 +499,10 @@ if [ "$NPU_BUILD" = "1" ]; then
         echo "Error: pip install failed after $max_attempts attempts"
         exit 1
     fi
+elif [ "${SKIP_WHEEL_DEPS:-0}" = "1" ]; then
+    # Offline builds prepare these tools beforehand; never upgrade the runtime.
+    python${PYTHON_VERSION} -c 'import build, setuptools, wheel, auditwheel, numpy'
+    command -v patchelf >/dev/null
 elif command -v pip &>/dev/null; then
     python${PYTHON_VERSION} -m pip install --upgrade pip build setuptools wheel auditwheel patchelf
 elif command -v uv &>/dev/null; then
@@ -600,7 +606,7 @@ echo "Detected glibc version: $GLIBC_VERSION"
 echo "Using platform tag: $PLATFORM_TAG"
 
 echo "Repairing wheel with auditwheel for platform: $PLATFORM_TAG"
-if [ "$NPU_BUILD" = "1" ]; then
+if [ "$NPU_BUILD" = "1" ] || [ "${SKIP_WHEEL_DEPS:-0}" = "1" ]; then
     python${PYTHON_VERSION} -m build --wheel --no-isolation --outdir "${RAW_WHEEL_DIR}"
     AUDITWHEEL_CMD="python${PYTHON_VERSION} -m auditwheel"
 else
