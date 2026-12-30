@@ -278,10 +278,7 @@ DistributedStorageBackend::ResolveTarget(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    // Read and write each have a dedicated handle type. Direct (O_DIRECT) reads
-    // are always their own fd. Buffered reads share the write handle unless the
-    // POSIX write context is on, because that mode stamps the write fd with an
-    // ioctl whose per-fd effects must not leak into reads.
+    // Direct (O_DIRECT) reads always have their own fd.
     bool direct_read = false;
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> handle =
         tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
@@ -302,6 +299,12 @@ DistributedStorageBackend::ResolveTarget(
         handle = separate_read
                      ? GetOrOpenBucketForRead(descriptor.shard_idx, batch)
                      : GetOrOpenBucket(descriptor.shard_idx, batch);
+        // Non-POSIX adapters normally share an O_RDWR handle. Keep the
+        // read-only fallback in the read cache, never in the write cache.
+        if (for_read && !separate_read && !handle &&
+            handle.error() == ErrorCode::DFS_READ_ONLY) {
+            handle = GetOrOpenBucketForRead(descriptor.shard_idx, batch);
+        }
     }
     if (!handle) return tl::make_unexpected(handle.error());
     auto& shared = handle.value();

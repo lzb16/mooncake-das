@@ -220,6 +220,11 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
                     }
                     return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
                 }
+                if (op == MOONCAKE_EXT_IO_WRITE &&
+                    result.error() == ErrorCode::DFS_READ_ONLY) {
+                    *error_code = EROFS;
+                    return MOONCAKE_EXT_STATUS_IO_ERROR;
+                }
                 if (op == MOONCAKE_EXT_IO_READ && direct_io &&
                     result.error() == ErrorCode::FILE_INVALID_BUFFER) {
                     *error_code = EFAULT;
@@ -258,18 +263,15 @@ int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
 }
 
 ErrorCode MapExtWriteFailure(int32_t status, int32_t error_code) {
-    (void)error_code;
     switch (status) {
         case MOONCAKE_EXT_STATUS_NO_SPACE:
             return ErrorCode::NO_AVAILABLE_HANDLE;
         case MOONCAKE_EXT_STATUS_NOT_SUPPORTED:
             return ErrorCode::NOT_SUPPORTED;
         case MOONCAKE_EXT_STATUS_IO_ERROR:
-            // The baseline write path (PosixFsAdapter::WriteAt) maps every
-            // pwritev failure, including ENOENT, to FILE_WRITE_FAIL. Match it
-            // here so a missing bucket file reports the same error class with
-            // or without the extension, restoring the pre-change behaviour.
-            return ErrorCode::FILE_WRITE_FAIL;
+            // Match the baseline: only EROFS has a distinct write error.
+            return error_code == EROFS ? ErrorCode::DFS_READ_ONLY
+                                       : ErrorCode::FILE_WRITE_FAIL;
         case MOONCAKE_EXT_STATUS_DISABLED:
             return ErrorCode::NOT_SUPPORTED;
         default:
@@ -551,7 +553,8 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeWrite() {
         LOG(WARNING) << "Failed to create DFS write-probe directory "
                      << probe_directory << ", errno=" << error
                      << ", error=" << std::strerror(error);
-        return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+        return tl::make_unexpected(error == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_OPEN_FAIL);
     }
     // Use a new path each round: deleting the previous file first could free
     // just enough space for the probe to pass on an otherwise full filesystem.
