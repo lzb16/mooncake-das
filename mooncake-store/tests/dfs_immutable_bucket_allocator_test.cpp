@@ -1581,6 +1581,13 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudg
     // Include corrupt metadata, a metadata-only ID and an orphan data file.
     std::ofstream(tmp.file("bucket_000041.meta")) << "corrupt metadata";
     std::ofstream(tmp.file("bucket_000042.data")) << "orphan data";
+    const auto read_marker = [&tmp]() {
+        std::ifstream input(tmp.file(kDfsRootMarkerFileName));
+        return std::string(std::istreambuf_iterator<char>(input),
+                           std::istreambuf_iterator<char>());
+    };
+    const auto marker_before = read_marker();
+    ASSERT_FALSE(marker_before.empty());
     std::vector<std::string> old_files;
     for (const auto& entry : std::filesystem::directory_iterator(tmp.path())) {
         // The root marker is directory infrastructure, not a bucket file; the
@@ -1625,9 +1632,11 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudg
     // Recovery was disabled for the second run, so its startup sweep reclaims
     // every scanned bucket file. The allocator destructor above joins that
     // sweep before returning, so none of the old files survive.
+    ASSERT_FALSE(old_files.empty());
     for (const auto& path : old_files) {
         EXPECT_FALSE(std::filesystem::exists(path)) << path;
     }
+    EXPECT_EQ(read_marker(), marker_before);
 
     // A metadata-only ID also reserves its name without loading its payload.
     std::ofstream(tmp.file("bucket_000050.meta")) << "still not metadata";
