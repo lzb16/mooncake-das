@@ -16,6 +16,65 @@ namespace mooncake::test {
 // lock order; synchronous drivers must not race their background workers.
 class MasterServiceTestPeer {
    public:
+    static bool KeyPressureEnabled(const MasterService& service) {
+        return service.key_pressure_.config.Enabled();
+    }
+
+    // Exercise admission with a saved publication, independently of sampling.
+    void ApplyPressureCandidate(const route::ObjectRef& ref, uint64_t dfs) {
+        auto& pressure = service_.key_pressure_;
+        pressure.rejected_groups.clear();
+        pressure.remaining = {0, dfs};
+        auto* ns = service_.namespaces_.Lookup(TenantId::Default());
+        std::shared_lock lock(service_.master_state_mutex_);
+        pressure.Apply(service_, *ns, ref, lock);
+        pressure.remaining = {};
+    }
+
+    bool PendingDelete(const TenantId& tenant, const std::string& key) {
+        return service_.KvcsDeletePending(tenant, key);
+    }
+
+    void EnableKvcsWatermarkEviction() {
+        service_.dfs_kvcs_eviction_enabled_ = true;
+    }
+
+    bool KvcsMaintenanceWaiting() const {
+        return service_.kvcs_maintenance_waiting_.load();
+    }
+
+    std::pair<size_t, size_t> KvcsPressureDeleteResults() const {
+        return {service_.key_pressure_.busy_deletes,
+                service_.key_pressure_.failed_deletes};
+    }
+
+    void ExpireKvcsSample() {
+        std::lock_guard lock(service_.dfs_kvcs_usage_mutex_);
+        service_.dfs_kvcs_sample_time_ -=
+            3 * service_.dfs_kvcs_capacity_check_interval_;
+    }
+
+    void InjectHighRssAfterBackoff() {
+        service_.key_pressure_.read_rss = [](uint64_t& bytes) {
+            bytes = 1000;
+            return true;
+        };
+        service_.key_pressure_.rss_guard.retry = {};
+    }
+
+    // Tests stop and join the eviction worker before driving a round.
+    void RunKeyPressureRound(KeyPressureConfig config) {
+        auto& pressure = service_.key_pressure_;
+        pressure.config = config;
+        pressure.next_check = {};
+        service_.eviction_running_ = true;
+        for (int i = 0; i < 1000; ++i) {
+            pressure.Tick(service_);
+            if (pressure.remaining.Empty()) break;
+        }
+        service_.eviction_running_ = false;
+    }
+
     static void SetDfsAllocator(MasterService& service,
                          DfsAllocatorInterface* allocator) {
         service.dfs_allocator_.store(allocator);
@@ -196,6 +255,8 @@ class MasterServiceTestPeer {
 
     static void StopEviction(MasterService& service) {
         service.eviction_running_ = false;
+        if (service.key_pressure_thread_.joinable())
+            service.key_pressure_thread_.join();
         if (service.eviction_thread_.joinable())
             service.eviction_thread_.join();
         if (service.dfs_eviction_thread_.joinable())

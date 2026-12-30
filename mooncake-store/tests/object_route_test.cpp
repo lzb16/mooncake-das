@@ -127,6 +127,36 @@ TEST(ObjectRouteTest, WriteKeyHoldsAnExistingObject) {
     EXPECT_EQ(route.Read("k1")->generation(), generation);
 }
 
+TEST(ObjectRouteTest, BoundedSamplingResumesWithoutHoldingKeys) {
+    ObjectRoute objects;
+    std::vector<std::string> expected;
+    for (int i = 0; i < 300; ++i) {
+        expected.push_back("sample-" + std::to_string(i));
+        ASSERT_NE(PublishObject(objects, expected.back()), 0u);
+    }
+
+    ObjectRoute::SamplePosition pos;
+    std::vector<std::string> actual;
+    size_t batches = 0;
+    while (pos.stripe < ObjectRoute::kStripeCount) {
+        ASSERT_LT(++batches, 10000u);
+        std::vector<ObjectRef> refs;
+        objects.Sample(pos, 7,
+                       [&](const std::string& key, Generation generation,
+                           const ObjectMetadata&, const route::ObjectState&) {
+                           refs.push_back({key, generation});
+                       });
+        ASSERT_LE(refs.size(), 7u);
+        for (const auto& ref : refs) {
+            auto hold = objects.TryWrite(ref.key);
+            ASSERT_TRUE(hold);
+            EXPECT_EQ(hold->generation(), ref.generation);
+            actual.push_back(ref.key);
+        }
+    }
+    EXPECT_EQ(Sorted(actual), Sorted(expected));
+}
+
 TEST(ObjectRouteTest, GenerationsAreNeverReused) {
     ObjectRoute route;
     const Generation first = PublishObject(route, "k1");

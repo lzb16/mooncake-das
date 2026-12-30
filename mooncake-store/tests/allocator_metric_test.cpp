@@ -55,6 +55,13 @@ class AllocatorMetricTest : public ::testing::Test {
     }
 };
 
+TEST_F(AllocatorMetricTest, CurrentRssDoesNotRequireMetricRefresh) {
+    uint64_t bytes = 0;
+    ASSERT_TRUE(ReadProcessRssBytes(bytes));
+    EXPECT_GT(bytes, 0u);
+    EXPECT_EQ(bytes % 1024, 0u);
+}
+
 TEST_F(AllocatorMetricTest, ProcessSeriesReportedWithoutCollector) {
     AllocatorMetric metric;
     metric.Refresh();

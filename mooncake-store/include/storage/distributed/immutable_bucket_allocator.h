@@ -16,6 +16,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -118,17 +119,19 @@ enum class BucketEntryState : int32_t {
  * place: the hot path never writes metadata, never renames and never appends to
  * a log, so storing a key costs no metadata I/O at all.
  *
- * `FlushDirtyMetadata()` performs the deferred writes for every bucket marked
- * dirty. It runs on the master's DFS maintenance tick and at shutdown.
+ * The Master schedules deferred metadata writes on a separate worker, which
+ * drains sealed dirty buckets in batches. Failed writes retry on a later
+ * maintenance tick. Shutdown also flushes dirty metadata.
  * Preparing and committing eviction do not persist a marker or flush metadata.
  * If deletion is interrupted and both files survive, recovery may restore the
  * cached entries; they can be evicted again after restart.
  *
  * The accepted failure mode: if the master dies before a bucket is sealed, that
  * bucket has no `.meta` file and recovery deletes its `.data` file, so at most
- * the newest bucket's contents are lost. Because an in-place rewrite that is
- * torn destroys both the old and the new content, a crash during a rewrite has
- * the same effect for that one bucket.
+ * the active bucket's contents are lost this way. Sealed buckets recover from
+ * the last durable snapshot. A crash before deferred writes finish can lose
+ * tail commits or restore entries deleted since that snapshot. A torn in-place
+ * rewrite can also lose the metadata for the bucket being written.
  *
  * Lock ownership and order
  * ------------------------
@@ -481,7 +484,20 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      *
      * @return the number of buckets whose metadata was made durable.
      */
-    size_t FlushDirtyMetadata();
+    size_t FlushDirtyMetadata(size_t limit = SIZE_MAX);
+    // Drain eligible sealed buckets in batches. Failed writes wait until the
+    // next maintenance tick. Returns the number of metadata writes completed.
+    size_t DrainDirtyMetadata(const std::atomic<bool>& running);
+
+    // Snapshot only bucket IDs in cold-to-hot order. Copy a bounded number
+    // of committed keys before returning to the Master to take key locks.
+    std::vector<int64_t> ColdBucketIds() const;
+    struct PressureEntry {
+        std::string key;
+        uint64_t generation;
+    };
+    bool SampleBucket(int64_t id, size_t& bin, size_t& offset, size_t limit,
+                      std::vector<PressureEntry>& out) const;
 
     // True when this allocator can refresh sealed bucket mtimes. Flushing is
     // already gated on bucket recovery, so this only encodes whether the
@@ -644,7 +660,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Seals the currently active bucket - it stops accepting allocations - and
     // marks it for persistence. Requires `pool_mutex_`, without `buckets_mutex_`
     // or any `BucketState::mutex`.
-    void SealActiveBucketLocked();
+    BucketPtr SealActiveBucketLocked();
+    size_t FlushMetadata(size_t limit, const BucketPtr& sealed);
+    size_t WriteDirtyMetadata(const std::vector<BucketPtr>& pending,
+                              std::unordered_set<int64_t>* failed = nullptr);
+    std::atomic<size_t> flush_position_{0};
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
     // Reserves identity under `pool_mutex_`, preallocates outside it, then
@@ -658,7 +678,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void RollbackBucketPublicationLocked(int64_t bucket_id,
                                          const BucketPtr& bucket);
     size_t EffectiveReadyTargetLocked() const;
-    BucketPtr PromoteReadyBucketLocked();
+    BucketPtr PromoteReadyBucketLocked(BucketPtr& sealed);
     bool ActiveBucketHasSpaceLocked(uint64_t required,
                                     BucketPtr* bucket = nullptr,
                                     uint64_t allocation_alignment = 0) const;

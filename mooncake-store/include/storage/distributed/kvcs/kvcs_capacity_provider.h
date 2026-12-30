@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <ylt/util/tl/expected.hpp>
@@ -26,6 +27,8 @@ class KvcsCapacityProvider {
    private:
     uint32_t mountpoint_index_;
     std::string mountpoint_id_;
+    // Capacity refresh and key pressure eviction run on different workers.
+    std::mutex driver_mutex_;
     std::unique_ptr<KvcsDriver> driver_;
 };
 

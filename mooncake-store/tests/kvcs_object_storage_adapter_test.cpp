@@ -6,6 +6,9 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <string>
@@ -26,6 +29,7 @@ class MemoryDriver final : public KvcsDriver {
     uint64_t MaxValueSize() const override { return 8; }
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
+        if (before_stats) before_stats();
         return stats_;
     }
 
@@ -85,6 +89,7 @@ class MemoryDriver final : public KvcsDriver {
         return results;
     }
 
+    std::function<void()> before_stats;
     size_t put_calls() const { return put_calls_; }
     const std::vector<ObjectKey>& deleted_keys() const { return deleted_keys_; }
 
@@ -120,6 +125,31 @@ class ScopedEfcEnvironment {
 
 KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
+}
+
+TEST(KvcsCapacityProviderTest, DeleteDoesNotWaitForCapacityQuery) {
+    std::promise<void> entered, release;
+    auto resume = release.get_future();
+    auto driver = std::make_unique<MemoryDriver>();
+    driver->before_stats = [&] {
+        entered.set_value();
+        resume.wait();
+    };
+    KvcsCapacityProvider provider(1, "target-mp", std::move(driver));
+    auto query =
+        std::async(std::launch::async, [&] { return provider.GetCapacity(); });
+    auto status = entered.get_future().wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(status, std::future_status::ready);
+    auto deletion = std::async(std::launch::async,
+                               [&] { return provider.DeleteObject("key"); });
+    EXPECT_EQ(deletion.wait_for(std::chrono::seconds(1)),
+              std::future_status::ready);
+    release.set_value();
+    query.get();
+    auto result = deletion.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_TRUE(provider.DeleteObject("key"));
 }
 
 TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {

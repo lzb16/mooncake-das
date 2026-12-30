@@ -460,6 +460,16 @@ class ObjectRoute {
     [[nodiscard]] std::optional<WriteGuard> Write(std::string_view key) {
         return Acquire<LockMode::kWrite>(*this, key, std::nullopt);
     }
+    // Inspection for background sampling must not register a user read.
+    [[nodiscard]] std::optional<ReadGuard> TryInspect(
+        std::string_view key) const {
+        SlotHandle slot = FindSlot(key);
+        if (!slot) return std::nullopt;
+        ReadGuard guard(this, std::move(slot), std::try_to_lock);
+        if (!guard.lock_.owns_lock() || !guard.has_object())
+            return std::nullopt;
+        return std::optional<ReadGuard>(std::move(guard));
+    }
     // Nonblocking key-lock admission for background range eviction. Finding
     // the slot still takes its stripe lock; no key lock is waited on.
     [[nodiscard]] std::optional<WriteGuard> TryWrite(std::string_view key) {
@@ -518,8 +528,60 @@ class ObjectRoute {
     // The member keys of one group, as a snapshot to resolve again: a key in
     // it may hold a different object by the time the caller reads it, or none.
     [[nodiscard]] std::vector<std::string> GroupMembers(
-        std::string_view group_id) const {
-        return groups_.Members(group_id);
+        std::string_view group_id, size_t limit = SIZE_MAX) const {
+        return groups_.Members(group_id, limit);
+    }
+
+    [[nodiscard]] size_t GroupMemberCount(std::string_view group_id) const {
+        return groups_.MemberCount(group_id);
+    }
+
+    // A weak scan for background sampling. Only numeric positions survive
+    // a yield. Rehash can skip or revisit a key, so consumers must revalidate.
+    struct SamplePosition {
+        size_t stripe = 0;
+        size_t start_stripe = 0;
+        size_t bucket = 0;
+        size_t offset = 0;
+    };
+
+    // Like ReadCursor, the visitor runs under a stripe lock. Inspect only
+    // the supplied record and retain no references into it across calls.
+    template <typename Visitor>
+    void Sample(SamplePosition& pos, size_t limit, Visitor&& visit) const {
+        AssertNotInCursor();
+        size_t work = 0;
+        while (pos.stripe < kStripeCount && work < limit) {
+            auto& stripe =
+                stripes_[(pos.start_stripe + pos.stripe) % kStripeCount];
+            std::shared_lock lock(stripe.lock);
+            auto& slots = stripe.slots;
+            while (pos.bucket < slots.bucket_count() && work < limit) {
+                auto it = slots.begin(pos.bucket);
+                const auto end = slots.end(pos.bucket);
+                for (size_t i = 0; i < pos.offset && it != end; ++i) ++it;
+                for (; it != end && work < limit; ++it) {
+                    ++work;
+                    ++pos.offset;
+                    auto& slot = it->second;
+                    SlotLock<LockMode::kRead> read(slot.mutex_,
+                                                   std::try_to_lock);
+                    if (read.owns_lock() && slot.record_) {
+                        const auto& record = *slot.record_;
+                        visit(slot.key(), record.generation, record.metadata,
+                              record.state);
+                    }
+                }
+                if (it != end) return;
+                ++work;
+                ++pos.bucket;
+                pos.offset = 0;
+            }
+            if (pos.bucket >= slots.bucket_count()) {
+                ++pos.stripe;
+                pos.bucket = pos.offset = 0;
+            }
+        }
     }
 
     // Rebuilds group membership and the group leases from object metadata,

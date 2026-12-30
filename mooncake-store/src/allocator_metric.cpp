@@ -4,8 +4,10 @@
 
 #include <array>
 #include <atomic>
-#include <cstdio>
+#include <charconv>
+#include <cstdint>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string_view>
 
@@ -20,22 +22,38 @@ constexpr int64_t kKibiBytes = 1024;
 // The only label on the per-bin series; its value is the size class in bytes.
 const std::array<std::string, 1> kBinSizeLabel = {"size"};
 
-// /proc/self/status reports sizes as "VmRSS:\t  123456 kB". Takes the line by
-// reference to a std::string so that the sscanf below sees a terminated buffer.
-bool ParseStatusKib(const std::string& line, std::string_view key,
+// /proc/self/status reports sizes as "VmRSS:\t  123456 kB".
+bool ParseStatusKib(std::string_view line, std::string_view key,
                     int64_t& bytes) {
-    if (line.size() <= key.size() || line.compare(0, key.size(), key) != 0) {
+    if (!line.starts_with(key) || !line.ends_with(" kB")) return false;
+    const auto start = line.find_first_not_of(" \t", key.size());
+    if (start == std::string_view::npos || start >= line.size() - 3)
+        return false;
+    const auto end = line.data() + line.size() - 3;
+    int64_t value = 0;
+    const auto parsed = std::from_chars(line.data() + start, end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value < 0 ||
+        value > std::numeric_limits<int64_t>::max() / kKibiBytes) {
         return false;
     }
-    long long value = 0;
-    if (std::sscanf(line.data() + key.size(), " %lld kB", &value) != 1) {
-        return false;
-    }
-    bytes = static_cast<int64_t>(value) * kKibiBytes;
+    bytes = value * kKibiBytes;
     return true;
 }
 
 }  // namespace
+
+bool ReadProcessRssBytes(uint64_t& bytes) {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    int64_t value = 0;
+    while (std::getline(status, line)) {
+        if (ParseStatusKib(line, "VmRSS:", value)) {
+            bytes = static_cast<uint64_t>(value);
+            return true;
+        }
+    }
+    return false;
+}
 
 void SetJemallocStatsCollector(JemallocStatsCollector collector) {
     g_jemalloc_collector.store(collector, std::memory_order_release);
