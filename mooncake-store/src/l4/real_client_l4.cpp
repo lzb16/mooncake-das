@@ -47,6 +47,7 @@
 #include "file_storage.h"
 #include "environment_variables.h"
 #include "device/accelerator_registry.h"
+#include "device/cuda_host_batch.h"
 #include "default_config.h"
 #include "runtime_log_config.h"
 #include "uds_transport.h"
@@ -447,6 +448,18 @@ class RealClient::DfsAsyncScatterContext {
                         ranges.data(), ranges.size(),
                         static_cast<uint32_t>(stream_index));
                     if (submitted && collect_metrics_) ++h2d_ext_batches_;
+                } else if (device::UseNativeCudaHostBatch(
+                               target.device->Vendor(), stream_operations.size())) {
+                    std::vector<device::HostCopyRange> ranges;
+                    ranges.reserve(stream_operations.size());
+                    for (size_t operation_index : stream_operations) {
+                        const auto &operation = operations_[operation_index];
+                        ranges.push_back(device::HostCopyRange{
+                            operation.dst, operation.src, operation.size,
+                            operation.src_device});
+                    }
+                    submitted = target.device->CopyFromHostBatchAsync(
+                        ranges, nullptr);
                 } else {
                     // Record each fallback result before the batch API can
                     // collapse it into a single status for unrelated keys.
