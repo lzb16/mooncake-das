@@ -243,6 +243,41 @@ ImmutableBucketAllocator::~ImmutableBucketAllocator() {
     // the hot path free of metadata I/O.
     FlushDirtyMetadata();
 
+    // A bucket whose eviction is still pending keeps its files across the
+    // restart, so the deletions made since its last `.meta` have to reach
+    // the disk as well: the flush above skips evicting buckets, and the
+    // deferred file deletion does not survive the shutdown. Left as it is,
+    // the stale `.meta` would republish the deleted keys. The workers are
+    // stopped by now, so nothing else touches these buckets.
+    if (bucket_recovery_enabled_ && fs_adapter_) {
+        std::vector<BucketPtr> evicting_dirty;
+        {
+            std::shared_lock<std::shared_mutex> buckets_lock(buckets_mutex_);
+            for (const auto& [id, state] : buckets_) {
+                if (state->evicting.load(std::memory_order_acquire) &&
+                    state->sealed.load(std::memory_order_acquire) &&
+                    state->meta_dirty.load(std::memory_order_acquire)) {
+                    evicting_dirty.push_back(state);
+                }
+            }
+        }
+        for (const auto& bucket : evicting_dirty) {
+            std::shared_lock<std::shared_mutex> root_lock(
+                metadata_io_root_mutex_);
+            std::lock_guard<std::mutex> metadata_lock(
+                MetadataIoStripe(bucket->bucket_id));
+            std::unique_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+            if (!bucket->evicting.load(std::memory_order_acquire) ||
+                !bucket->meta_dirty.exchange(false, std::memory_order_acq_rel)) {
+                continue;
+            }
+            if (!PersistMetadata(SnapshotLocked(*bucket))) {
+                LOG(WARNING) << "DFS bucket metadata not written at shutdown, "
+                                "bucket_id="
+                             << bucket->bucket_id;
+            }
+        }
+    }
     std::vector<int64_t> ready_bucket_ids;
     {
         std::lock_guard<std::mutex> pool_lock(pool_mutex_);
@@ -2382,7 +2417,22 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     BucketPtr bucket = FindRequestBucket(bucket_id);
     if (!bucket) return;
 
-    std::shared_lock<std::shared_mutex> bucket_lock(bucket->mutex);
+    // Without .meta persistence a tombstone protects nothing: the deletion is
+    // never written anywhere, and the node's only other use, letting a rewrite
+    // of the same key reuse its hash node, is not worth holding a key string
+    // for (the data itself is appended either way, buckets being append-only).
+    // The entry is then erased at once, so its key string and node go back
+    // together with the route entry instead of waiting for the whole bucket to
+    // be reclaimed. Unlinking the node needs the exclusive lock; the in-place
+    // state flip does not.
+    const bool erase_freed_entry = !bucket_recovery_enabled_;
+    std::unique_lock<std::shared_mutex> exclusive_lock;
+    std::shared_lock<std::shared_mutex> shared_lock;
+    if (erase_freed_entry) {
+        exclusive_lock = std::unique_lock<std::shared_mutex>(bucket->mutex);
+    } else {
+        shared_lock = std::shared_lock<std::shared_mutex>(bucket->mutex);
+    }
     if (bucket->detached.load(std::memory_order_acquire) ||
         bucket->evicting.load(std::memory_order_acquire))
         return;
@@ -2415,6 +2465,11 @@ void ImmutableBucketAllocator::Free(const std::string& key,
         return false;
     });
     if (!freed) return;
+    if (erase_freed_entry) {
+        // The exclusive lock has been held since the flip, so the node found
+        // by key is still the tombstone this call wrote.
+        bucket->entries.erase(key);
+    }
     auto* scope = batch_scope_;
     if (scope && scope->allocator_ == this &&
         scope->sparse_.size() < BatchScope::kMaxEntries) {
@@ -3407,7 +3462,9 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
     std::vector<DfsAllocatorInterface::EvictionCandidate> candidates;
     {
         // Downgrade to shared_lock while copying entries; frozen == true prevents
-        // new allocations, while concurrent Free/Flush only take shared_lock.
+        // new allocations, while concurrent Free/Flush only take shared_lock
+        // (Free takes the exclusive lock only without bucket recovery, when
+        // Flush never runs).
         std::shared_lock<std::shared_mutex> read_lock(victim->mutex);
         const size_t entry_count = victim->entries.size();
         const uint64_t tombstones =
