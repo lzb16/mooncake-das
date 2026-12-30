@@ -200,6 +200,27 @@ bool AlignUp(size_t value, size_t alignment, size_t *aligned) {
     return true;
 }
 
+std::optional<DfsMultiBufferLayout> PlanDfsMultiBuffer(
+    const DistributedFSDescriptor &descriptor, size_t alignment, bool kvcs) {
+    const auto bytes = descriptor.object_size;
+    const auto reserved = descriptor.aligned_size;
+    if (!alignment || !bytes || bytes > SIZE_MAX || reserved > SIZE_MAX ||
+        (reserved && reserved < bytes)) {
+        return std::nullopt;
+    }
+    // KVCS publishes the logical object length as aligned_size. Only the
+    // in-memory slot needs padding; the object read must retain its true size.
+    size_t slot = static_cast<size_t>(reserved);
+    if (kvcs || !reserved) {
+        if (!AlignUp(static_cast<size_t>(bytes), alignment, &slot)) {
+            return std::nullopt;
+        }
+    } else if (slot % alignment != 0) {
+        return std::nullopt;
+    }
+    return DfsMultiBufferLayout{slot, kvcs ? static_cast<size_t>(bytes) : slot};
+}
+
 // Removing a prefetched buffer can return the last reference to its arena
 // region. Keep the shared handle alive until the caller has dropped
 // session_mutex_ so region release and its accounting run outside the lock.
@@ -371,9 +392,7 @@ class RealClient::DfsAsyncScatterContext {
                 continue;
             }
 
-            // The accelerator extension owns the persistent streams and the
-            // batch copy engine. Without it, submit the whole device batch on
-            // the implicit stream through the public per-range fallback.
+            // AHE owns its streams. Public copies use the implicit stream.
             const bool accelerated = active.lease->accelerated();
             const size_t stream_count =
                 accelerated ? active.lease->stream_count() : 1;
@@ -429,20 +448,23 @@ class RealClient::DfsAsyncScatterContext {
                         static_cast<uint32_t>(stream_index));
                     if (submitted && collect_metrics_) ++h2d_ext_batches_;
                 } else {
-                    std::vector<device::HostCopyRange> ranges;
-                    ranges.reserve(stream_operations.size());
+                    // Record each fallback result before the batch API can
+                    // collapse it into a single status for unrelated keys.
                     for (size_t operation_index : stream_operations) {
-                        const auto &operation = operations_[operation_index];
-                        ranges.push_back(device::HostCopyRange{
-                            operation.dst, operation.src, operation.size,
-                            operation.src_device});
+                        const auto &op = operations_[operation_index];
+                        if (!target.device->CopyFromHostAsync(
+                                op.dst, op.src, op.size, nullptr)) {
+                            MarkFailed(operation_index);
+                        }
                     }
-                    submitted = target.device->CopyFromHostBatchAsync(
-                        ranges, nullptr);
+                    continue;
                 }
-                if (submitted) continue;
-                for (size_t operation_index : stream_operations) {
-                    MarkFailed(operation_index);
+                // Native batches may already have submitted copies. Do not
+                // retry; Synchronize() still drains the entire stream.
+                if (!submitted) {
+                    for (size_t operation_index : stream_operations) {
+                        MarkFailed(operation_index);
+                    }
                 }
             }
         }
@@ -580,6 +602,37 @@ class RealClient::DfsAsyncScatterContext {
     size_t h2d_ext_batches_ = 0;
 };
 
+void RealClient::ScatterDiskBatch(
+    const std::vector<DiskScatterCopy> &copies,
+    std::vector<tl::expected<int64_t, ErrorCode>> &results) {
+    if (copies.empty()) return;
+    if (!dfs_h2d_stream_pool_) {
+        for (const auto &copy : copies) {
+            if (auto r = scatter_host_to_maybe_device(
+                    copy.dst, copy.src, copy.size, "batched disk scatter");
+                !r) {
+                results[copy.result_index] = tl::make_unexpected(r.error());
+            }
+        }
+        return;
+    }
+
+    DfsAsyncScatterContext context(*this, *dfs_h2d_stream_pool_, false);
+    for (const auto &copy : copies) {
+        context.AddCopy(copy.dst, copy.src, copy.src_device, copy.size,
+                        copy.result_index);
+    }
+    context.Submit();
+    // Synchronize even after a partially failed submission before releasing
+    // any of the staging buffers owned by the caller.
+    context.Synchronize();
+    for (const auto &copy : copies) {
+        if (context.EntryFailed(copy.result_index)) {
+            results[copy.result_index] =
+                tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
+        }
+    }
+}
 
 void RealClient::SetDfsReadChunkSize(size_t chunk_size) {
     dfs_read_chunk_size_ = chunk_size;

@@ -905,6 +905,7 @@ class Client {
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
     uint64_t GetDfsBatchReadAdmissionByteLimit() const;
+    [[nodiscard]] bool UsesKvcsBackend() const;
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend,
         const std::string& descriptor_root_dir);

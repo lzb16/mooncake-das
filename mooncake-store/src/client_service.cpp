@@ -5947,6 +5947,11 @@ void Client::SetDfsStorageBackend(
     EnsureStorageControlPlaneStarted();
 }
 
+bool Client::UsesKvcsBackend() const {
+    // Match BatchGetImpl's active backend, not the initial Master snapshot.
+    return dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs();
+}
+
 uint64_t Client::GetDfsBatchReadAdmissionByteLimit() const {
     return dfs_storage_backend_
                ? dfs_storage_backend_->BatchReadAdmissionByteLimit()
