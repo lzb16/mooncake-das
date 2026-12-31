@@ -118,6 +118,10 @@ class DistributedStorageBackend
     bool UsesKvcs() const {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
+    [[nodiscard]] bool DfsReadTimeoutLatched() const {
+        return !UsesObjectStorage() &&
+               dfs_read_timed_out_.load(std::memory_order_acquire);
+    }
 
     tl::expected<void, ErrorCode> Init() override;
 

@@ -86,7 +86,10 @@ class CudaLikeAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
 #if defined(USE_CUDA) && CUDART_VERSION >= 13000
     bool CopyFromHostBatchAsync(std::span<const HostCopyRange> ranges,
                                 void* stream) const override {
-        if (!UseNativeCudaHostBatch(vendor_, ranges.size())) {
+        // Direct callers can still pass a default stream. Keep their ordering
+        // without passing the legacy NULL stream to cudaMemcpyBatchAsync.
+        if (!stream || stream == cudaStreamLegacy ||
+            !UseNativeCudaHostBatch(vendor_, ranges.size())) {
             return AcceleratorDevice::CopyFromHostBatchAsync(ranges, stream);
         }
 

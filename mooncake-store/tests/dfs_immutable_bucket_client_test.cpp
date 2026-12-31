@@ -1773,12 +1773,17 @@ TEST_F(DfsForcedReplicaClientTest,
     ReplicateConfig config;
     config.replica_num = 1;
     config.dfs_replica_num = 0;
+    const std::string key = "memory_only_dfs_policy";
     auto results = writer_->StartBatchPutForSizes(
-        {"memory_only_dfs_policy"}, {4096}, config, /*memory_only=*/true);
+        {key}, {4096}, config, /*memory_only=*/true);
     ASSERT_EQ(results.size(), 1u);
-    ASSERT_FALSE(results[0]);
-    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_FALSE(writer_->Query("memory_only_dfs_policy"));
+    ASSERT_TRUE(results[0]);
+    ASSERT_EQ(results[0]->size(), 1u);
+    EXPECT_TRUE(results[0]->front().is_memory_replica());
+    const auto revoked = writer_->BatchPutRevoke({key}, ReplicaType::MEMORY);
+    ASSERT_EQ(revoked.size(), 1u);
+    EXPECT_TRUE(revoked[0]);
+    EXPECT_FALSE(writer_->Query(key));
 }
 
 TEST_F(DfsBucketClientTest, ChecksumSurvivesEitherEndOrderAndRetries) {
@@ -2798,10 +2803,12 @@ TEST_F(DfsBucketClientTest, ReadTimeoutDoesNotChangeClientAccessPolicy) {
     ASSERT_FALSE(timed_out[0].has_value());
     EXPECT_EQ(timed_out[0].error(), ErrorCode::DFS_BATCH_GET_TIMEOUT);
     EXPECT_TRUE(writer_->DfsReadAllowed());
+    EXPECT_EQ(writer_->DfsReadStagingStatus(), ErrorCode::DFS_BATCH_GET_TIMEOUT);
 
     adapter_->ReleaseReads();
     ASSERT_TRUE(adapter_->WaitUntilReadDone(std::chrono::seconds(2)));
     ASSERT_TRUE(backend_->ProbeRead().has_value());
+    EXPECT_EQ(writer_->DfsReadStagingStatus(), ErrorCode::OK);
     std::fill(output->begin(), output->end(), '\0');
     auto recovered = writer_->BatchGet({key}, {*query}, read_slices, false,
                                        &buffer_owners);

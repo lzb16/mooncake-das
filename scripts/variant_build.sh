@@ -204,6 +204,10 @@ build_variant() {
     local use_shca=OFF
     local shared_libraries=ON
     local use_jemalloc=ON
+    local ignore_prefix_path="${CONDA_PREFIX:-/opt/hyhal/hbm/Miniconda3}"
+    if [ "${USE_CUDA}" = ON ]; then
+        ignore_prefix_path="${CONDA_PREFIX:-}"
+    fi
     # Device transports share the segment with RDMA.
     local multi_protocol=OFF
     if [ "${USE_HIP}" = ON ] || [ "${USE_CUDA}" = ON ]; then
@@ -297,7 +301,7 @@ build_variant() {
         -DSTORE_USE_JEMALLOC="${use_jemalloc}" \
         -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DBUILD_SHARED_LIBS="${shared_libraries}" \
         -DCMAKE_VERBOSE_MAKEFILE=OFF -DCMAKE_CXX_FLAGS="" \
-        -DCMAKE_IGNORE_PREFIX_PATH="${CONDA_PREFIX:-}" \
+        -DCMAKE_IGNORE_PREFIX_PATH="${ignore_prefix_path}" \
         "${EXTRA_CMAKE_ARGS[@]}"
     if [ "${B300_BUILD}" -eq 1 ]; then
         run_cmd cmake --build "${REPO_ROOT}/${BUILD_DIR}" -j"${JOBS}" \

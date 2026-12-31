@@ -906,6 +906,8 @@ class Client {
         std::shared_ptr<DistributedStorageBackend> backend);
     uint64_t GetDfsBatchReadAdmissionByteLimit() const;
     [[nodiscard]] bool UsesKvcsBackend() const;
+    // Advisory only: BatchGet still rechecks read policy and backend admission.
+    [[nodiscard]] ErrorCode DfsReadStagingStatus() const;
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend,
         const std::string& descriptor_root_dir);

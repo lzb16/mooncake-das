@@ -393,8 +393,16 @@ class RealClient::DfsAsyncScatterContext {
                 continue;
             }
 
-            // AHE owns its streams. Public copies use the implicit stream.
             const bool accelerated = active.lease->accelerated();
+            // cudaMemcpyBatchAsync forbids the legacy NULL stream. If stream
+            // creation fails, nothing has been submitted yet, so the existing
+            // per-operation fallback below is safe.
+            void *batch_stream = nullptr;
+            if (!accelerated &&
+                device::UseNativeCudaHostBatch(target.device->Vendor(),
+                                               operation_indices.size())) {
+                batch_stream = active.lease->AcquireBatchStream();
+            }
             const size_t stream_count =
                 accelerated ? active.lease->stream_count() : 1;
             if (stream_count == 0) {
@@ -448,8 +456,7 @@ class RealClient::DfsAsyncScatterContext {
                         ranges.data(), ranges.size(),
                         static_cast<uint32_t>(stream_index));
                     if (submitted && collect_metrics_) ++h2d_ext_batches_;
-                } else if (device::UseNativeCudaHostBatch(
-                               target.device->Vendor(), stream_operations.size())) {
+                } else if (batch_stream) {
                     std::vector<device::HostCopyRange> ranges;
                     ranges.reserve(stream_operations.size());
                     for (size_t operation_index : stream_operations) {
@@ -459,7 +466,7 @@ class RealClient::DfsAsyncScatterContext {
                             operation.src_device});
                     }
                     submitted = target.device->CopyFromHostBatchAsync(
-                        ranges, nullptr);
+                        ranges, batch_stream);
                 } else {
                     // Record each fallback result before the batch API can
                     // collapse it into a single status for unrelated keys.

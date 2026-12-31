@@ -32,7 +32,7 @@ class CudaAcceleratorDeviceTest : public ::testing::Test {
 
     void TearDown() override {
         if (device_ && destination_) device_->SynchronizeStream(stream_);
-        if (stream_) {
+        if (stream_ && stream_ != cudaStreamLegacy) {
             device_->DestroyStream(stream_);
         }
         if (destination_) cudaFree(destination_);
@@ -53,8 +53,14 @@ TEST_F(CudaAcceleratorDeviceTest, BatchCopiesUnalignedRangesAndPreservesGaps) {
 }
 
 TEST_F(CudaAcceleratorDeviceTest, DefaultStreamBatchCopiesPreserveGaps) {
-    // DFS scatter without AHE submits and synchronizes on the implicit stream.
+    // Direct callers using the default stream must take the per-range path
+    // even for 32+ copies; native CUDA batches require a non-legacy stream.
     ASSERT_EQ(stream_, nullptr);
+    CheckBatchCopies();
+}
+
+TEST_F(CudaAcceleratorDeviceTest, LegacyStreamBatchCopiesPreserveGaps) {
+    stream_ = cudaStreamLegacy;
     CheckBatchCopies();
 }
 

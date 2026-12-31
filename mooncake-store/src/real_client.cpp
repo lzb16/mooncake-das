@@ -9323,11 +9323,23 @@ RealClient::batch_get_into_multi_buffers_internal(
 
         // DISK/DFS: one batched BatchGet into temp buffers, then scatter.
         {
+            // Check immediately before staging: a previous read may have
+            // timed out while MEMORY or LOCAL_DISK requests were running.
+            // Never wait on the pinned arena for a rejected DFS batch.
+            const auto dfs_status = client_->DfsReadStagingStatus();
             // Every DFS staging size is already aligned. Plan one arena for
             // unique keys only; duplicates reuse the primary's verified bytes.
             size_t arena_size = 0;
             for (auto &[key, op] : valid_local_disk_ops) {
                 if (!op.replica.is_dfs_replica()) continue;
+                if (dfs_status != ErrorCode::OK) {
+                    results[op.original_index] = tl::make_unexpected(dfs_status);
+                    client_->RecordServiceReadFailure(ReplicaType::DFS);
+                    if (auto *metric = client_->GetDfsMetricPtr()) {
+                        metric->RecordReadErrors(toString(dfs_status));
+                    }
+                    continue;
+                }
                 if (op.layout.slot_bytes > SIZE_MAX - arena_size) {
                     // Fall back to individual allocations for this batch.
                     arena_size = 0;
@@ -9359,6 +9371,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             for (auto &[key, op] : valid_local_disk_ops) {
                 if (op.is_local_disk) continue;
                 const bool dfs = op.replica.is_dfs_replica();
+                if (dfs && dfs_status != ErrorCode::OK) continue;
                 if (dfs && arena) {
                     op.staging = arena;
                 } else {
