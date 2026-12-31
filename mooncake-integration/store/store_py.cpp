@@ -24,6 +24,7 @@
 #include "read_layout.h"
 #include "read_plan.h"
 #include "prepared_unified_buffer.h"
+#include "l4/read_prepare_trace.h"
 #include "storage/distributed/dfs_mount_health.h"
 #include "version.h"
 #include "runtime_log_config.h"
@@ -4037,6 +4038,7 @@ PYBIND11_MODULE(_store, m) {
                     return std::vector<int>{};
                 }
                 py::gil_scoped_release release;
+                l4::ScopedReadPrepareTrace trace(l4::ReadPrepareMode::kCast);
                 return self.store_->batch_get_into_multi_buffer_ranges(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     all_src_offsets);

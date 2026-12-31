@@ -11,6 +11,7 @@
 #include <tuple>
 #include <vector>
 #include "read_plan.h"
+#include "l4/read_prepare_trace.h"
 #include <set>
 #include <thread>
 #include <atomic>
@@ -355,6 +356,8 @@ struct ReadPlan::Impl {
                 }
                 auto &slot = slots[g];
                 try {
+                    l4::ScopedReadPrepareTrace trace(
+                        l4::ReadPrepareMode::kBuild);
                     slot.ranges = build(g);
                     slot.built = true;
                     auto &r = slot.ranges;
@@ -472,6 +475,8 @@ struct ReadPlan::Impl {
             if (effective_page_wise) {
                 // One batch_get carries every group's ranges per key; readiness
                 // is published only after the single transfer succeeds.
+                l4::ScopedReadPrepareTrace trace(
+                    l4::ReadPrepareMode::kBuildAll);
                 auto r = build_all();
                 ++built_count;
                 if (!r.keys.empty()) {
@@ -485,24 +490,26 @@ struct ReadPlan::Impl {
                 std::map<std::vector<size_t>, Ranges> cached_ranges;
                 for (int group = 0; group < groups; ++group) {
                     Ranges fresh;
-                    Ranges *selected = nullptr;
+                    Ranges *selected = &fresh;
+                    bool needs_build = true;
                     if (reuse) {
                         auto [it, inserted] =
                             cached_ranges.try_emplace(signature(group));
-                        if (inserted) {
-                            it->second = build(group);
-                            ++built_count;
-                        } else {
-                            refresh(it->second, group);
-                            ++refreshed_count;
-                        }
                         selected = &it->second;
-                    } else {
-                        fresh = build(group);
-                        selected = &fresh;
-                        ++built_count;
+                        needs_build = inserted;
                     }
                     auto &r = *selected;
+                    l4::ScopedReadPrepareTrace trace(
+                        needs_build ? l4::ReadPrepareMode::kBuild
+                                    : l4::ReadPrepareMode::kRefresh,
+                        reuse);
+                    if (needs_build) {
+                        r = build(group);
+                        ++built_count;
+                    } else {
+                        refresh(r, group);
+                        ++refreshed_count;
+                    }
                     if (!r.keys.empty()) {
                         auto result = client->batch_get_into_multi_buffer_ranges(
                             r.keys, r.addresses, r.sizes, r.offsets);
