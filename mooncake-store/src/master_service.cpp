@@ -630,7 +630,8 @@ MasterService::MasterService(const MasterServiceConfig& config,
     LOG(INFO) << "DFS heartbeat interval initialized to "
               << l4_ext_->GetDfsHeartbeatIntervalSeconds() << "s";
     LOG(INFO) << "DFS batch timeout fixed budget initialized to "
-              << l4_ext_->GetDfsBatchTimeoutFixedMs() << "ms";
+              << l4_ext_->GetDfsBatchTimeoutFixedMs()
+              << "ms role=master pid=" << ::getpid();
 
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
@@ -1034,7 +1035,9 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
                                 "is disabled";
                 LOG(INFO) << "KVCS distributed object storage initialized "
                              "without DFS extent allocator, config={"
-                          << dfs_config.FormatStr() << "}";
+                          << dfs_config.FormatForLog(
+                                 DistributedStorageConfig::LogScope::kMaster)
+                          << "}";
                 return DfsInitResult::kInitialized;
             }
             LOG(ERROR) << "Failed to create KVCS capacity provider: "
@@ -1051,7 +1054,9 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         InitKvcsDfsEviction();
         LOG(INFO) << "KVCS distributed object storage initialized without "
                      "DFS extent allocator, config={"
-                  << dfs_config.FormatStr() << "}";
+                  << dfs_config.FormatForLog(
+                         DistributedStorageConfig::LogScope::kMaster)
+                  << "}";
         return DfsInitResult::kInitialized;
     }
 
@@ -1085,7 +1090,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         static DfsLogLimiter init_log_limiter;
         if (auto suppressed = init_log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to initialize DFS allocator, error="
-                       << init_result.error() << ", config={"
+                       << init_result.error()
+                       << " role=master pid=" << ::getpid() << ", config={"
                        << dfs_config.FormatStr()
                        << "}, suppressed=" << *suppressed;
         }
@@ -1162,9 +1168,21 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     l4_ext_->NotifyDfsRetryNeeded(false);
     ReleaseDfsRecoveryWritesIfFinished();
 
+    // Report effective settings without changing the recovery retry snapshot.
+    if (bucket_allocator) {
+        // With no pool workers, eviction runs inline.
+        dfs_config.eviction_concurrency = std::max(
+            1, static_cast<int>(dfs_eviction_worker_pool_.WorkerCount()));
+        // A retry can follow an admin update to the budget sent in snapshots.
+        dfs_config.batch_timeout_fixed_ms = l4_ext_->GetDfsBatchTimeoutFixedMs();
+    } else {
+        dfs_config.shard_count = shard_allocator->GetShardCount();
+    }
     LOG(INFO) << "DFS allocator initialized, type="
               << ToString(dfs_config.allocator_type) << ", config={"
-              << dfs_config.FormatStr() << "}";
+              << dfs_config.FormatForLog(
+                     DistributedStorageConfig::LogScope::kMaster)
+              << "}";
     RefreshDfsMetrics();
     return DfsInitResult::kInitialized;
 }

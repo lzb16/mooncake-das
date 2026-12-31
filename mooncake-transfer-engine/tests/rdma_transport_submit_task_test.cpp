@@ -29,6 +29,8 @@
 #include <type_traits>
 
 #include "config.h"
+#include "cuda_alike.h"
+#include "memory_location.h"
 #include "multi_transport.h"
 #include "rdma_test_peers.h"
 #include "transfer_metadata.h"
@@ -156,6 +158,78 @@ class SubmitTransferTaskTest : public ::testing::Test {
         Transport::TransferTask task;
         triggerError(req, task);
         return task.slice_list.front()->rdma.source_lkey;
+    }
+
+    // CPU 1 and GPU 0 prefer mlx5_global. The source (cpu:0) and GPU 1
+    // prefer mlx5_local. The source has source_mrs adjacent MRs of
+    // source_blocks blocks each. The two GPU blocks are registered as
+    // one MR on GPU 0 or split between GPUs 0 and 1.
+    static constexpr uint64_t kGpuAddr = 0x1000000;
+    static constexpr uint64_t kHostAddr = 0x2000000;
+    void addTargets(size_t source_mrs, size_t source_blocks = 1,
+                    bool split_gpus = false) {
+        const auto original = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        auto desc = std::make_shared<SegmentDesc>(*original);
+        ASSERT_EQ(desc->topology.parse(
+                      R"({"cpu:0": [["mlx5_local"], []],)"
+                      R"("cpu:1": [["mlx5_global"], []], ")" +
+                      GPU_PREFIX + R"(0": [["mlx5_global"], []], ")" +
+                      GPU_PREFIX + R"(1": [["mlx5_local"], []]})"),
+                  0);
+        ASSERT_EQ(desc->topology.getHcaList(), original->topology.getHcaList());
+        BufferDesc source = desc->buffers[0];
+        desc->buffers.clear();
+        source.length = source_blocks * block_size_;
+        for (size_t i = 0; i < source_mrs; ++i) {
+            source.addr = kBufferAddr + i * source.length;
+            desc->buffers.push_back(source);
+        }
+        source.name = "cpu:1";
+        source.addr = kHostAddr;
+        source.length = block_size_;
+        desc->buffers.push_back(source);
+        source.name = GPU_PREFIX + "0";
+        source.addr = kGpuAddr;
+        source.length = (split_gpus ? 1 : 2) * block_size_;
+        desc->buffers.push_back(source);
+        if (split_gpus) {
+            source.name = GPU_PREFIX + "1";
+            source.addr = kGpuAddr + block_size_;
+            desc->buffers.push_back(source);
+        }
+        desc->rebuildBufferRangeIndex();
+        metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name,
+                                   std::move(desc));
+    }
+
+    void addSegmentedTarget(int first_node = 1, int second_node = 0) {
+        auto desc = std::make_shared<SegmentDesc>(
+            *metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID));
+        BufferDesc target = desc->buffers.front();
+        target.name = buildSegmentsLocation(4096, {first_node, second_node});
+        target.addr = kHostAddr;
+        target.length = 2 * block_size_;
+        desc->buffers.push_back(target);
+        desc->rebuildBufferRangeIndex();
+        metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name,
+                                   std::move(desc));
+    }
+
+    // Submits the requests as one batch; the last must fail so that nothing
+    // is posted, leaving every selected slice on its task.
+    void submitFailingBatch(std::vector<Transport::TransferRequest> &requests,
+                            std::vector<Transport::TransferTask> &tasks) {
+        tasks.resize(requests.size());
+        std::vector<Transport::TransferTask *> task_list;
+        const auto batch_id = transport_->allocateBatchID(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            tasks[i].request = &requests[i];
+            tasks[i].batch_id = batch_id;
+            task_list.push_back(&tasks[i]);
+        }
+        EXPECT_TRUE(
+            transport_->submitTransferTask(task_list).IsAddressNotRegistered());
+        EXPECT_EQ(transport_->freeBatchID(batch_id), Status::OK());
     }
 };
 
@@ -497,6 +571,198 @@ TEST_F(SubmitTransferTaskTest,
         }
     }
 #endif
+}
+
+// Defined last: NoDuplicateSlice expects the slice cache state the tests
+// above leave behind.
+struct ScopedPreferDestNic {
+    bool old = globalConfig().rdma_write_prefer_dest_nic;
+    explicit ScopedPreferDestNic(bool enabled) {
+        globalConfig().rdma_write_prefer_dest_nic = enabled;
+    }
+    ~ScopedPreferDestNic() { globalConfig().rdma_write_prefer_dest_nic = old; }
+};
+
+Transport::TransferRequest makeRequest(Transport::TransferRequest::OpCode op,
+                                       uint64_t source, size_t length,
+                                       uint64_t target) {
+    Transport::TransferRequest request;
+    request.opcode = op;
+    request.source = reinterpret_cast<void *>(source);
+    request.length = length;
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = target;
+    return request;
+}
+
+TEST_F(SubmitTransferTaskTest, DisabledDestinationNicKeepsSourceLocal) {
+    ScopedPreferDestNic prefer_dest(false);
+    addTargets(1);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    std::vector<Transport::TransferRequest> requests = {
+        // Without the option both WRITEs use the source-local HCA.
+        makeRequest(WRITE, kBufferAddr, block_size_, kGpuAddr),
+        makeRequest(WRITE, kBufferAddr, block_size_, kHostAddr),
+        // Runs past the source MR, so the batch fails before posting.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    for (int i : {0, 1}) {
+        ASSERT_EQ(tasks[i].slice_list.size(), 1u);
+        EXPECT_EQ(tasks[i].slice_list[0]->rdma.source_lkey,
+                  lkeyForDevice(local_device_id_));
+    }
+}
+
+TEST_F(SubmitTransferTaskTest, DestinationNicIsNotReusedByLaterRequests) {
+    ScopedPreferDestNic prefer_dest(true);
+    addTargets(1);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    const auto READ = Transport::TransferRequest::READ;
+    std::vector<Transport::TransferRequest> requests = {
+        // Into GPU memory: the target GPU's HCA.
+        makeRequest(WRITE, kBufferAddr, block_size_, kGpuAddr),
+        // Same source MR, unhinted, selected per request: source-local HCA.
+        makeRequest(READ, kBufferAddr, block_size_, kGpuAddr),
+        // The same option covers host WRITEs and leaves READs local.
+        makeRequest(WRITE, kBufferAddr, block_size_, kHostAddr),
+        makeRequest(READ, kBufferAddr, block_size_, kHostAddr),
+        // Runs past the source MR, so the batch fails before posting.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    for (int i : {0, 2}) {
+        ASSERT_EQ(tasks[i].slice_list.size(), 1u);
+        ASSERT_EQ(tasks[i + 1].slice_list.size(), 1u);
+        EXPECT_EQ(tasks[i].slice_list[0]->rdma.source_lkey,
+                  lkeyForDevice(global_device_id_));
+        EXPECT_EQ(tasks[i + 1].slice_list[0]->rdma.source_lkey,
+                  lkeyForDevice(local_device_id_));
+    }
+}
+
+TEST_F(SubmitTransferTaskTest, SliceLevelDestinationNicIsNotReused) {
+    ScopedPreferDestNic prefer_dest(true);
+    addTargets(2);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    std::vector<Transport::TransferRequest> requests = {
+        // Spans both source MRs, so each slice selects with the target hint.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kGpuAddr),
+        // An unhinted READ into the second MR runs past its end and
+        // fails the batch.
+        makeRequest(Transport::TransferRequest::READ, kBufferAddr + block_size_,
+                    2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 2u);
+    ASSERT_FALSE(tasks[1].slice_list.empty());
+    for (auto *slice : tasks[0].slice_list)
+        EXPECT_EQ(slice->rdma.source_lkey, lkeyForDevice(global_device_id_));
+    EXPECT_EQ(tasks[1].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, WriteSplitsAtNumaBoundaryInsideOnePeerMr) {
+    ScopedPreferDestNic prefer_dest(true);
+    addSegmentedTarget();
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    // A single normal slice straddles the boundary. Subsequent requests
+    // into the same MR must resolve their own offsets.
+    const auto boundary = kHostAddr + block_size_;
+    const auto half = block_size_ / 2;
+    std::vector<Transport::TransferRequest> requests = {
+        makeRequest(WRITE, kBufferAddr, block_size_, boundary - half),
+        makeRequest(WRITE, kBufferAddr, block_size_, boundary),
+        makeRequest(WRITE, kBufferAddr, block_size_, kHostAddr),
+        // Fail before posting.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 2u);
+    EXPECT_EQ(tasks[0].slice_list[0]->length, half);
+    EXPECT_EQ(tasks[0].slice_list[1]->length, block_size_ - half);
+    EXPECT_EQ(tasks[0].slice_list[1]->rdma.dest_addr, boundary);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+    EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+    ASSERT_EQ(tasks[1].slice_list.size(), 1u);
+    ASSERT_EQ(tasks[2].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[1].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+    EXPECT_EQ(tasks[2].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, MissingNumaEntryFallsBackOnlyForItsOwnSlice) {
+    ScopedPreferDestNic prefer_dest(true);
+    addSegmentedTarget(7, 1);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    const auto boundary = kHostAddr + block_size_;
+    std::vector<Transport::TransferRequest> requests = {
+        makeRequest(WRITE, kBufferAddr, block_size_,
+                    boundary - block_size_ / 2),
+        makeRequest(WRITE, kBufferAddr, block_size_, kHostAddr),
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 2u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+    EXPECT_EQ(tasks[0].slice_list[1]->rdma.dest_addr, boundary);
+    EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+    ASSERT_EQ(tasks[1].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[1].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, SegmentedWriteHonorsExplicitHintAndRetry) {
+    ScopedPreferDestNic prefer_dest(true);
+    addSegmentedTarget();
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    auto request = makeRequest(WRITE, kBufferAddr, block_size_,
+                               kHostAddr + block_size_ / 2);
+    request.nic_hint = global_device_id_;
+    auto retry = request;
+    retry.advise_retry_cnt = 1;
+    std::vector<Transport::TransferRequest> requests = {
+        request,
+        retry,
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+    ASSERT_EQ(tasks[1].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[1].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
+    ScopedPreferDestNic prefer_dest(true);
+    addTargets(1, 2, true);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    std::vector<Transport::TransferRequest> requests = {
+        // One source MR, but the destination crosses from GPU 0 into GPU 1.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kGpuAddr),
+        // Runs past the source MR, so the batch fails before posting.
+        makeRequest(WRITE, kBufferAddr, 3 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 2u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+    EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
 }
 
 }  // namespace
