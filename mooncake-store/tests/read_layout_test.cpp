@@ -3,10 +3,14 @@
 
 #include "read_layout.h"
 #include "dummy_client.h"
+#include "l4/read_prepare_trace.h"
+#include "read_plan.h"
 
 #include <gtest/gtest.h>
 #include <climits>
 #include <limits>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 
 namespace mooncake {
@@ -43,6 +47,97 @@ struct LayoutBackend : DummyClient {
         return result;
     }
 };
+
+std::string PrepareFields() {
+    std::ostringstream out;
+    out << l4::ScopedReadPrepareTrace::Fields{std::chrono::steady_clock::now()};
+    return out.str();
+}
+
+struct TraceBackend : DummyClient {
+    std::mutex mutex;
+    std::vector<std::string> records;
+
+    std::vector<int> batch_get_into_multi_buffer_ranges(
+        const std::vector<std::string>&, const std::vector<std::vector<void*>>&,
+        const std::vector<std::vector<size_t>>& sizes,
+        const std::vector<std::vector<size_t>>&) override {
+        std::lock_guard lock(mutex);
+        records.push_back(PrepareFields());
+        // The test layouts below use one byte per component and one key.
+        return {static_cast<int>(sizes.at(0).size())};
+    }
+};
+
+class ReadPrepareTraceTest : public ::testing::Test {
+   protected:
+    const bool saved = GetDfsReadTraceEnabled();
+    void SetUp() override { SetDfsReadTraceEnabled(true); }
+    void TearDown() override { SetDfsReadTraceEnabled(saved); }
+};
+
+TEST_F(ReadPrepareTraceTest, DisabledAndNestedScopesRestoreAfterFailure) {
+    const std::string direct = ", read_api=range, prepare_mode=none";
+    SetDfsReadTraceEnabled(false);
+    {
+        l4::ScopedReadPrepareTrace off(l4::ReadPrepareMode::kCast);
+        EXPECT_EQ(PrepareFields(), direct);
+    }
+    SetDfsReadTraceEnabled(true);
+    {
+        l4::ScopedReadPrepareTrace outer(l4::ReadPrepareMode::kCast);
+        auto layout = std::make_shared<ReadLayoutDescriptor>(
+            std::vector<std::string>{"a"}, std::vector<size_t>{0},
+            ReadKeyMapping::PER_ROW,
+            std::vector<ReadLayoutComponent>{{64, 1, 1, 0}});
+        TraceBackend backend;
+        ReadIntoLayouts(backend, {layout});
+        ASSERT_EQ(backend.records.size(), 1u);
+        EXPECT_EQ(backend.records[0].find(
+                      ", read_api=layout, prepare_mode=expand, prepare_us="),
+                  0u);
+        EXPECT_THROW(
+            {
+                l4::ScopedReadPrepareTrace inner(l4::ReadPrepareMode::kExpand);
+                throw std::runtime_error("read failed");
+            },
+            std::runtime_error);
+        EXPECT_EQ(PrepareFields().find(
+                      ", read_api=range, prepare_mode=cast, prepare_us="),
+                  0u);
+    }
+    EXPECT_EQ(PrepareFields(), direct);
+}
+
+TEST_F(ReadPrepareTraceTest, PlanModesIncludeReuseAndWorkerBuilds) {
+    const ReadLayout layout{
+        {"a"}, {0}, true, {{{64, 1, 1, 0}}, {{65, 1, 1, 1}}}};
+    auto run = [&](bool reuse, bool page, bool pipeline) {
+        auto backend = std::make_shared<TraceBackend>();
+        ReadPlan plan(backend, {layout}, 2, reuse, page, true, false, pipeline);
+        plan.run();
+        for (auto& record : backend->records) {
+            auto pos = record.find(", prepare_us=");
+            EXPECT_NE(pos, std::string::npos);
+            record = record.substr(0, pos);
+        }
+        return backend->records;
+    };
+    const std::string build =
+        ", read_api=plan, prepare_mode=build, reuse_ranges=0";
+    EXPECT_EQ(run(false, false, false),
+              (std::vector<std::string>{build, build}));
+    EXPECT_EQ(run(false, false, true),
+              (std::vector<std::string>{build, build}));
+    EXPECT_EQ(run(false, true, false),
+              (std::vector<std::string>{
+                  ", read_api=plan, prepare_mode=build_all, reuse_ranges=0"}));
+    EXPECT_EQ(run(true, false, false),
+              (std::vector<std::string>{
+                  ", read_api=plan, prepare_mode=build, reuse_ranges=1",
+                  ", read_api=plan, prepare_mode=refresh, reuse_ranges=1"}));
+    EXPECT_EQ(PrepareFields(), ", read_api=range, prepare_mode=none");
+}
 
 TEST(ReadLayout, ReorderedDuplicateKeysAndComponents) {
     unsigned char dst[64] = {};

@@ -22,6 +22,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <ostream>
 #include <vector>
 #include <type_traits>
 
@@ -71,6 +72,7 @@
 #endif
 
 #include "l4/dfs_h2d_stream_pool.h"
+#include "l4/read_prepare_trace.h"
 #include "l4/real_client_read_internal.h"
 
 namespace mooncake {
@@ -79,7 +81,56 @@ namespace l4 {
 
 namespace {
 std::atomic<uint64_t> g_dfs_read_trace_id{0};
+thread_local const ScopedReadPrepareTrace *current_prepare_trace = nullptr;
 }  // namespace
+
+void ScopedReadPrepareTrace::Enter(ReadPrepareMode mode, bool reuse_ranges) {
+    mode_ = mode;
+    reuse_ranges_ = reuse_ranges;
+    previous_ = current_prepare_trace;
+    current_prepare_trace = this;
+    start_ = std::chrono::steady_clock::now();
+}
+
+void ScopedReadPrepareTrace::Leave() { current_prepare_trace = previous_; }
+
+std::ostream &operator<<(std::ostream &out,
+                         ScopedReadPrepareTrace::Fields fields) {
+    const auto *trace = current_prepare_trace;
+    // A direct C++ range call has no adapter preparation time.
+    if (!trace) return out << ", read_api=range, prepare_mode=none";
+
+    // Use fixed labels and format just one integer per traced batch.
+    switch (trace->mode_) {
+        case ReadPrepareMode::kCast:
+            out << ", read_api=range, prepare_mode=cast, prepare_us=";
+            break;
+        case ReadPrepareMode::kExpand:
+            out << ", read_api=layout, prepare_mode=expand, prepare_us=";
+            break;
+        case ReadPrepareMode::kBuild:
+            out << (trace->reuse_ranges_
+                        ? ", read_api=plan, prepare_mode=build, "
+                          "reuse_ranges=1, prepare_us="
+                        : ", read_api=plan, prepare_mode=build, "
+                          "reuse_ranges=0, prepare_us=");
+            break;
+        case ReadPrepareMode::kBuildAll:
+            out << ", read_api=plan, prepare_mode=build_all, reuse_ranges=0, "
+                   "prepare_us=";
+            break;
+        case ReadPrepareMode::kRefresh:
+            out << ", read_api=plan, prepare_mode=refresh, reuse_ranges=1, "
+                   "prepare_us=";
+            break;
+    }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        fields.range_start - trace->start_)
+                        .count();
+    char digits[std::numeric_limits<decltype(us)>::digits10 + 2];
+    const auto end = std::to_chars(digits, digits + sizeof(digits), us).ptr;
+    return out.write(digits, end - digits);
+}
 
 uint64_t NextDfsReadTraceId() {
     uint64_t current = g_dfs_read_trace_id.load(std::memory_order_relaxed);
@@ -1138,7 +1189,8 @@ void RealClient::trace_session_range_reads(
               << ", disk_access_us="
               << elapsed_us(context.memory_done, context.access_done)
               << ", total_us="
-              << elapsed_us(context.timing_start, context.access_done);
+              << elapsed_us(context.timing_start, context.access_done)
+              << l4::ScopedReadPrepareTrace::Fields{context.timing_start};
 }
 
 template <bool Grouped>
