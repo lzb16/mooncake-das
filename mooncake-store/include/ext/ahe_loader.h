@@ -37,9 +37,12 @@ class AheProvider {
     bool Submit(void* handle, const mooncake_ahe_copy_range* ranges,
                 size_t range_count, uint32_t stream_key);
     bool Sync(void* handle);
+    bool Warmup(void* handle, const void* alias, uint64_t size);
     void Destroy(void* handle);
     bool AllocMapped(int device_ordinal, uint64_t size, void** host_ptr,
                      void** device_ptr);
+    int AllocMappedWithStatus(int device_ordinal, uint64_t size,
+                              void** host_ptr, void** device_ptr);
     void FreeMapped(void* host_ptr);
 
    private:

@@ -49,6 +49,7 @@ class RealClient::DfsH2dStreamPool {
         void *handle = nullptr;
         uint32_t stream_count = 0;
         bool initialized = false;
+        bool shut_down = false;
     };
 
    public:
@@ -65,6 +66,11 @@ class RealClient::DfsH2dStreamPool {
         bool accelerated() const { return state_->handle != nullptr; }
         uint32_t stream_count() const {
             return state_->handle != nullptr ? state_->stream_count : 0;
+        }
+
+        bool Warmup(const void *alias, size_t size) {
+            return ext::AheProvider::Instance().Warmup(
+                state_->handle, alias, size);
         }
 
         bool Submit(const mooncake_ahe_copy_range *ranges, size_t range_count,
@@ -105,19 +111,24 @@ class RealClient::DfsH2dStreamPool {
     std::unique_ptr<Lease> Acquire(
         const device::AcceleratorDevice *accelerator, int32_t device_id) {
         std::shared_ptr<DeviceState> state;
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (shutting_down_) return nullptr;
-        DeviceKey key{accelerator, device_id};
-        auto [it, inserted] = states_.try_emplace(key);
-        if (inserted) {
-            it->second = std::make_shared<DeviceState>(accelerator, device_id);
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (shutting_down_) return nullptr;
+            DeviceKey key{accelerator, device_id};
+            auto it = states_.find(key);
+            if (it == states_.end()) {
+                auto created =
+                    std::make_shared<DeviceState>(accelerator, device_id);
+                it = states_.emplace(key, std::move(created)).first;
+            }
+            state = it->second;
         }
-        state = it->second;
 
-        // Keep the map lock until this lease owns the device state. Shutdown
-        // can then swap and destroy states only after every lease is returned.
+        // Wait on state->mutex only after dropping mutex_ so a multi-device
+        // caller holding device A and acquiring device B cannot deadlock
+        // against another caller waiting on device A while holding mutex_.
         std::unique_lock<std::mutex> state_lock(state->mutex);
-        lock.unlock();
+        if (state->shut_down) return nullptr;
         state->device->SetContext(state->device_id);
         if (!state->initialized) {
             InitializeDevice(*state);
@@ -142,6 +153,7 @@ class RealClient::DfsH2dStreamPool {
         bool succeeded = true;
         for (auto &[_, state] : states) {
             std::lock_guard<std::mutex> state_lock(state->mutex);
+            state->shut_down = true;
             state->device->SetContext(state->device_id);
             if (state->handle != nullptr) {
                 if (!ext::AheProvider::Instance().Sync(state->handle)) {

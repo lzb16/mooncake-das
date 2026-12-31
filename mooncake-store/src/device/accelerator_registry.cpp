@@ -17,6 +17,9 @@ namespace device {
     (defined(USE_HYGON) && !defined(USE_HIP))
 void EnsureCudaLikeAcceleratorDeviceLinked();
 #endif
+#if defined(USE_HIP)
+void EnsureHipAcceleratorDeviceLinked();
+#endif
 #if defined(USE_XPU)
 void EnsureXpuAcceleratorDeviceLinked();
 #endif
@@ -108,6 +111,9 @@ const AcceleratorRegistry& GetAcceleratorRegistry() {
     defined(USE_COREX) || defined(USE_SUPA) || \
     (defined(USE_HYGON) && !defined(USE_HIP))
     EnsureCudaLikeAcceleratorDeviceLinked();
+#endif
+#if defined(USE_HIP)
+    EnsureHipAcceleratorDeviceLinked();
 #endif
 #if defined(USE_XPU)
     EnsureXpuAcceleratorDeviceLinked();

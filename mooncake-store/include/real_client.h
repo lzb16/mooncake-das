@@ -370,6 +370,15 @@ class RealClient : public PyClient {
     // "ready" or the reason the prefetch arena is unavailable.
     std::string dfs_prefetch_arena_status() const override;
 
+    // Startup-only: allocate and register the mapped unified DFS buffer for
+    // `device_id` before the model is loaded (see PyClient). size_bytes <= 0
+    // uses MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES. Warm-up is best effort
+    // when an arena exists. Returns 0 on success, -1 on preparation failure.
+    int prepare_dfs_unified_buffer(int32_t device_id,
+                                   int64_t size_bytes) override;
+
+    int warmup_dfs_h2d(int32_t device_id) override;
+
     void record_prefetched_tokens(uint64_t tokens) override;
 
     std::vector<int> batch_get_into_multi_buffer_ranges(

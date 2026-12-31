@@ -276,6 +276,10 @@ typedef struct mooncake_ahe_ext {
     int (*alloc_mapped)(void* user_data, int device_ordinal, uint64_t size,
                         void** host_ptr, void** device_ptr);
     void (*free_mapped)(void* user_data, void* host_ptr);
+
+    /** Optional ABI v1 tail. Warm every stream using a mapped alias. */
+    int (*warmup)(void* user_data, void* handle, const void* device_alias,
+                  uint64_t size);
 } mooncake_ahe_ext;
 
 int mooncake_dfe_extension_get(mooncake_dfe_ext* extension);

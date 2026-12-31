@@ -14,6 +14,7 @@
 #include "client_metric.h"
 #include "common/client_buffer_allocation.h"
 #include "device/accelerator_registry.h"
+#include "prepared_unified_buffer.h"
 #include "environ.h"
 #include "ext/ahe_loader.h"
 #ifdef USE_URING
@@ -154,17 +155,49 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         const size_t arena_size =
             static_cast<size_t>(config_.unified_buffer_size);
         bool mapped_required = UseMappedPinnedRestoreArena();
-        auto buffer =
-            PinnedBufferPool::AllocatePinned(arena_size, mapped_required);
+        PinnedBufferPool::Buffer buffer;
+        bool claimed_prepared = false;
+        if (mapped_required) {
+            // A buffer prepared before the model loaded is the one that got
+            // huge pages; take it instead of allocating into a full node. The
+            // current device is the one the caller prepared for.
+            const auto* hip = device::GetAcceleratorRegistry().GetDevice(
+                device::AcceleratorVendor::kHip);
+            const int32_t device_id = hip ? hip->CurrentDeviceId() : -1;
+            auto prepared =
+                PreparedUnifiedBuffer::Claim(device_id, arena_size);
+            if (prepared) {
+                buffer = std::move(*prepared);
+                if (buffer.capacity > arena_size) {
+                    // Match the logical capacity tracked by usage_tracker_ and
+                    // admission policy; the underlying pinned_host deleter
+                    // still releases the full registered span.
+                    LOG(INFO) << "Clamping pre-loaded unified DFS buffer "
+                                 "logical capacity from "
+                              << buffer.capacity << " to configured "
+                              << arena_size << ", device=" << device_id;
+                    buffer.capacity = arena_size;
+                }
+                claimed_prepared = true;
+                LOG(INFO) << "Using the pre-loaded unified DFS buffer, size="
+                          << buffer.capacity << ", device=" << device_id;
+            }
+        }
+        if (!claimed_prepared) {
+            buffer = PinnedBufferPool::AllocatePinned(arena_size,
+                                                     mapped_required);
+        }
         if (mapped_required &&
             (!buffer.pinned_host.addr || !buffer.mapped ||
              !buffer.device_data)) {
-            LOG(WARNING)
-                << "Mapped unified DFS buffer allocation failed; falling "
-                   "back to pinned host memory, size="
-                << arena_size;
-            buffer = PinnedBufferPool::AllocatePinned(arena_size, false);
-            mapped_required = false;
+            LOG(ERROR)
+                << "Mapped unified DFS buffer allocation failed while a "
+                   "mapped-capable accelerator provider is active; refusing "
+                   "unmapped fallback, size="
+                << arena_size
+                << ", policy_rejected=" << buffer.policy_rejected;
+            throw std::runtime_error(
+                "Mapped unified DFS buffer allocation rejected");
         }
         if (buffer.pinned_host.addr &&
             (!mapped_required ||
@@ -284,6 +317,12 @@ FileStorage::FileStorage(const FileStorageConfig& config,
             throw std::runtime_error(
                 "Unified DFS buffer allocation failed while "
                 "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES is non-zero");
+        }
+    } else {
+        const auto* hip = device::GetAcceleratorRegistry().GetDevice(
+            device::AcceleratorVendor::kHip);
+        if (hip) {
+            PreparedUnifiedBuffer::Discard(hip->CurrentDeviceId());
         }
     }
 
