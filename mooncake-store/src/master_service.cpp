@@ -73,6 +73,11 @@ namespace mooncake {
 
 namespace {
 
+// Sealed bucket `.meta` writes per flush-worker invocation. A key-pressure
+// round can dirty almost every sealed bucket at once, so the drain is bounded
+// and the worker re-schedules itself for the remainder.
+constexpr size_t kBucketMetadataDrainBudget = 16;
+
 uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
     if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
         return std::numeric_limits<uint64_t>::max();
@@ -536,6 +541,23 @@ MasterService::MasterService(const MasterServiceConfig& config,
           }
       }),
       kvcs_capacity_refresh_worker_([this] { RefreshKvcsDfsUsage(); }),
+      bucket_flush_worker_([this] {
+          if (auto* allocator = bucket_allocator_.get();
+              allocator && AdmitsBusinessWorkers() &&
+              !dfs_root_recovery_in_progress_.load()) {
+              // A large tombstone backlog would otherwise rewrite nearly every
+              // sealed `.meta` in one call. Drain a bounded batch and come
+              // straight back for the rest, so no single invocation holds the
+              // flush thread for long and the backlog still drains without
+              // waiting for the next maintenance tick.
+              bool more = false;
+              allocator->DrainDirtyMetadata(eviction_running_,
+                                            kBucketMetadataDrainBudget, &more);
+              if (more && eviction_running_.load(std::memory_order_acquire)) {
+                  bucket_flush_worker_.Schedule();
+              }
+          }
+      }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
@@ -595,6 +617,21 @@ MasterService::MasterService(const MasterServiceConfig& config,
     dfs_epoch_history_.push_back(generate_uuid());
     dfs_snapshot_epoch_.store(&dfs_epoch_history_.back(),
                               std::memory_order_release);
+
+    // Only record the intent here. enable_dfs_ / bucket_allocator_ are not
+    // reliable until the DFS init below runs (and it may be retried), so the
+    // capability check lives in the eviction thread instead.
+    key_pressure_config_ = config.key_pressure;
+    if (key_pressure_config_.Enabled()) {
+        key_pressure_config_.Validate();
+        key_pressure_requested_ =
+            DfsEnablementConfig::FromEnvironment().enabled;
+        if (!key_pressure_requested_) {
+            LOG(WARNING) << "action=key_pressure_skipped "
+                            "reason=dfs_not_explicit threshold_bytes="
+                         << key_pressure_config_.threshold_bytes;
+        }
+    }
     dfs_heartbeat_interval_seconds_.store(
         std::max<uint32_t>(
             Environ::ReadOr(
@@ -861,6 +898,8 @@ MasterService::MasterService(const MasterServiceConfig& config,
     client_offboarding_worker_.Start();
     VLOG(1) << "action=start_client_offboarding_worker";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+
+    if (enable_dfs_bucket_recovery_) bucket_flush_worker_.Start();
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -1164,6 +1203,7 @@ MasterService::~MasterService() {
     graceful_unmount_scheduler_.Stop();
     replica_cleanup_worker_.Stop();
     kvcs_capacity_refresh_worker_.Stop();
+    bucket_flush_worker_.Stop();
 #ifdef USE_NOF
     nof_heartbeat_running_ = false;
 #endif
@@ -10447,6 +10487,13 @@ void MasterService::EvictionThreadFunc() {
     auto last_discard_time = std::chrono::system_clock::now();
     auto next_kvcs_refresh_time = std::chrono::steady_clock::now();
     while (eviction_running_) {
+        // Master RSS pressure eviction: independent of the L3 watermarks and
+        // DFS bucket watermarks below, with its own admission, budget and
+        // backoff. It runs before the gate on purpose: the RSS sample and the
+        // backoff have to keep ageing while a promotion restore blocks
+        // everything else.
+        key_pressure_.Tick(*this);
+
         // RFC #4700 slice 1: eviction, tenant watermark eviction, DFS/NoF
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
@@ -12857,13 +12904,13 @@ void MasterService::DfsEvictionThreadFunc() {
                     bucket_allocator_->RetryFailedEvictions();
                 }
                 // Free() defers its metadata write so it never fsyncs under a
-                // key lock. Flush once per tick after eviction frees space,
-                // including when eviction is disabled so deferred tombstones
-                // still become durable.
+                // key lock. Drain a bounded batch per tick after eviction frees
+                // space, including when eviction is disabled so deferred
+                // tombstones still become durable.
                 if (bucket_allocator_ != nullptr &&
                     !dfs_root_recovery_in_progress_.load(
                         std::memory_order_acquire)) {
-                    bucket_allocator_->FlushDirtyMetadata();
+                    bucket_flush_worker_.Schedule();
                 }
                 // A runtime interval update wakes the next maintenance
                 // decision promptly; the new value is used for its deadline.

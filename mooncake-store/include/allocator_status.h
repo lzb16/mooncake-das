@@ -212,6 +212,16 @@ inline bool CollectJemallocStats(JemallocSnapshot& snapshot) {
 }
 
 /**
+ * @brief Hand every arena's dirty and muzzy pages back to the OS now.
+ *
+ * arena.4096 is jemalloc's "all arenas" index. Purging is safe at any time;
+ * it only costs a walk over the arenas' free extents.
+ */
+inline void PurgeAllArenas() {
+    mallctl("arena.4096.purge", nullptr, nullptr, nullptr, 0);
+}
+
+/**
  * @brief Publish CollectJemallocStats so that /metrics reports the allocator.
  *
  * A no-op in a binary that does not link jemalloc, which keeps the call site in
@@ -219,13 +229,17 @@ inline bool CollectJemallocStats(JemallocSnapshot& snapshot) {
  */
 inline void InstallAllocatorStatsCollector() {
     SetJemallocStatsCollector(&CollectJemallocStats);
+    SetJemallocPurgeFn(&PurgeAllArenas);
 }
 
 #else
 
 inline void LogAllocatorStatus() {}
 
-inline void InstallAllocatorStatsCollector() {}
+inline void InstallAllocatorStatsCollector() {
+    SetJemallocStatsCollector(nullptr);
+    SetJemallocPurgeFn(nullptr);
+}
 
 #endif  // STORE_USE_JEMALLOC
 

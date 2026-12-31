@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <ylt/util/tl/expected.hpp>
@@ -26,6 +27,10 @@ class KvcsCapacityProvider {
    private:
     uint32_t mountpoint_index_;
     std::string mountpoint_id_;
+    // Capacity refresh and object deletion are issued from different workers;
+    // the DFS watermark reclaimer may call DeleteObject while holding a Master
+    // key lock, so a delete must never queue behind a slow capacity query.
+    std::mutex driver_mutex_;
     std::unique_ptr<KvcsDriver> driver_;
 };
 

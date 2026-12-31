@@ -1298,6 +1298,123 @@ TEST(ImmutableBucketAllocatorTest, DestructorFlushesDeferredTombstones) {
     EXPECT_FALSE(recovered.GetBucketIdForKey("gone").has_value());
 }
 
+TEST(ImmutableBucketAllocatorTest, RolloverOnlyPersistsTheNewlySealedBucket) {
+    for (int ready : {0, 1}) {
+        TempDir root("pressure_rollover_" + std::to_string(ready));
+        auto config = MakeBucketConfig(root.path(), kBucketCapacity, 16);
+        config.ready_bucket_target = ready;
+        config.bucket_create_concurrency = 1;
+        {
+            ImmutableBucketAllocator alloc;
+            ASSERT_TRUE(alloc.Init(config));
+            std::vector<DistributedFSDescriptor> old;
+            for (int i = 0; i < 6; ++i) {
+                auto key = std::to_string(i);
+                auto desc = alloc.Allocate(key, kBucketCapacity);
+                ASSERT_TRUE(desc);
+                ASSERT_TRUE(alloc.MarkCommitted(key, *desc));
+                old.push_back(*desc);
+            }
+            for (int i = 0; i < 5; ++i) alloc.Free(std::to_string(i), old[i]);
+            ASSERT_TRUE(alloc.Allocate("next", kBucketCapacity));
+            EXPECT_TRUE(std::filesystem::exists(
+                BucketMetaFile(root, old.back().shard_idx)));
+            EXPECT_EQ(alloc.FlushDirtyMetadata(2), 2u);
+            EXPECT_EQ(alloc.FlushDirtyMetadata(), 3u);
+        }
+        ImmutableBucketAllocator recovered;
+        ASSERT_TRUE(recovered.Init(config));
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_FALSE(recovered.GetBucketIdForKey(std::to_string(i)));
+        }
+        EXPECT_TRUE(recovered.GetBucketIdForKey("5"));
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     DrainPersistsTailCommitsAndDeletesAcross1024Buckets) {
+    TempDir root("pressure_drain");
+    auto config = MakeBucketConfig(root.path(), kBucketCapacity, 1032);
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+    constexpr int kSealed = 1030;
+    constexpr int kDirty = 120;
+    std::vector<int> dirty_indices;
+    for (int j = 0; j < kDirty; ++j) {
+        dirty_indices.push_back(j * (kSealed - 1) / (kDirty - 1));
+    }
+    std::vector<DistributedFSDescriptor> tails, deleted;
+    for (int i = 0; i <= kSealed; ++i) {
+        const auto suffix = std::to_string(i);
+        auto tail = allocator.Allocate("tail-" + suffix, kBucketCapacity / 2);
+        auto victim =
+            allocator.Allocate("deleted-" + suffix, kBucketCapacity / 2);
+        ASSERT_TRUE(tail);
+        ASSERT_TRUE(victim);
+        ASSERT_EQ(tail->shard_idx, victim->shard_idx);
+        ASSERT_TRUE(allocator.MarkCommitted("deleted-" + suffix, *victim));
+        if (!std::binary_search(dirty_indices.begin(), dirty_indices.end(),
+                                i)) {
+            ASSERT_TRUE(allocator.MarkCommitted("tail-" + suffix, *tail));
+        }
+        tails.push_back(*tail);
+        deleted.push_back(*victim);
+    }
+
+    // Spread the changes across the ID snapshot, including its last entries.
+    for (int i : dirty_indices) {
+        const auto suffix = std::to_string(i);
+        ASSERT_TRUE(allocator.MarkCommitted("tail-" + suffix, tails[i]));
+        allocator.Free("deleted-" + suffix, deleted[i]);
+    }
+    std::atomic<bool> running{true};
+    EXPECT_EQ(allocator.DrainDirtyMetadata(running), kDirty);
+    EXPECT_EQ(allocator.DrainDirtyMetadata(running), 0u);
+
+    // Keep the old allocator alive so its destructor cannot persist any
+    // missed dirty metadata before the recovery check.
+    ImmutableBucketAllocator recovered;
+    ASSERT_TRUE(recovered.Init(config));
+    for (int i : dirty_indices) {
+        const auto suffix = std::to_string(i);
+        EXPECT_TRUE(recovered.GetBucketIdForKey("tail-" + suffix));
+        EXPECT_FALSE(recovered.GetBucketIdForKey("deleted-" + suffix));
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest, DrainHonoursTheBucketBudget) {
+    TempDir root("drain_budget");
+    auto config = MakeBucketConfig(root.path(), kBucketCapacity, 280);
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+
+    // Two keys fill a bucket, so freeing every other key leaves roughly one
+    // dirty sealed bucket per pair.
+    constexpr int kKeys = 24;
+    std::vector<DistributedFSDescriptor> victims;
+    for (int i = 0; i < kKeys; ++i) {
+        const auto key = "k" + std::to_string(i);
+        auto desc = allocator.Allocate(key, kBucketCapacity / 2);
+        ASSERT_TRUE(desc);
+        ASSERT_TRUE(allocator.MarkCommitted(key, *desc));
+        victims.push_back(*desc);
+    }
+    for (int i = 0; i < kKeys; i += 2) {
+        allocator.Free("k" + std::to_string(i), victims[i]);
+    }
+
+    std::atomic<bool> running{true};
+    // A bounded drain stops at its budget instead of rewriting every dirty
+    // bucket in one call.
+    const size_t first = allocator.DrainDirtyMetadata(running, 4);
+    EXPECT_GT(first, 0u);
+    EXPECT_LE(first, 4u);
+
+    // The remaining windows drain the rest; the drain is idempotent once clean.
+    EXPECT_GT(allocator.DrainDirtyMetadata(running), 0u);
+    EXPECT_EQ(allocator.DrainDirtyMetadata(running), 0u);
+}
+
 TEST(ImmutableBucketAllocatorTest, FlushDirtyMetadataIsIdempotent) {
     TempDir tmp("bucket_flush_idempotent");
     ImmutableBucketAllocator alloc;
@@ -2347,6 +2464,48 @@ TEST(ImmutableBucketAllocatorTest, DeferredEvictionCanRecoverIntactMetadata) {
     auto replicas = restarted.TakeRecoveredReplicas();
     ASSERT_EQ(replicas.size(), 1u);
     EXPECT_EQ(replicas[0].key, "victim");
+}
+
+// A bucket whose eviction is still pending at shutdown keeps its files, so
+// the deletions made since its last `.meta` have to be written as well, or
+// the restart republishes them. The regular flush skips evicting buckets.
+TEST(ImmutableBucketAllocatorTest,
+     ShutdownPersistsDeletionsOfAnEvictingBucket) {
+    TempDir tmp("bucket_evicting_shutdown");
+    auto config = MakeEvictionConfig(tmp.path(), 2 * kAlignment, 4);
+    config.bucket_recovery_enabled = true;
+    {
+        ImmutableBucketAllocator alloc;
+        ASSERT_TRUE(alloc.Init(config));
+        auto gone = alloc.Allocate("gone", 100);
+        ASSERT_TRUE(gone);
+        ASSERT_TRUE(alloc.MarkCommitted("gone", *gone));
+        auto keep = alloc.Allocate("keep", 100);
+        ASSERT_TRUE(keep);
+        ASSERT_TRUE(alloc.MarkCommitted("keep", *keep));
+        ASSERT_EQ(keep->shard_idx, gone->shard_idx);
+        // Fills the first bucket, so this allocation seals it and the
+        // rollover persists it with both keys.
+        ASSERT_TRUE(alloc.Allocate("next", 100));
+        alloc.Free("gone", *gone);
+        // Seals the second bucket too: the rollover writes only the bucket it
+        // sealed, so the first bucket keeps its unwritten tombstone.
+        ASSERT_TRUE(alloc.Allocate("next2", 100));
+        auto pending = alloc.PrepareEvictionForAllocationFailure();
+        ASSERT_EQ(pending.bucket_id(), gone->shard_idx);
+        auto logical = alloc.CommitEvictionLogical(std::move(pending));
+        ASSERT_TRUE(logical);
+        alloc.DeferDeletion(
+            std::move(*logical),
+            std::chrono::system_clock::now() + std::chrono::hours(1));
+    }
+    ImmutableBucketAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    EXPECT_FALSE(restarted.GetBucketIdForKey("gone").has_value());
+    EXPECT_TRUE(restarted.GetBucketIdForKey("keep").has_value());
+    for (const auto& replica : restarted.TakeRecoveredReplicas()) {
+        EXPECT_NE(replica.key, "gone");
+    }
 }
 
 TEST(ImmutableBucketAllocatorTest, ReadableDescriptorSurvivesConcurrentEviction) {
@@ -4412,6 +4571,57 @@ TEST(ImmutableBucketAllocatorTest,
     ASSERT_NE(bucket, nullptr);
     EXPECT_EQ(bucket->pending_entries.load(), 0u);
     EXPECT_EQ(bucket->live_bytes.load(), 2 * kAlignment);
+}
+
+TEST(ImmutableBucketAllocatorTest, FreeErasesTheEntryOnlyWithoutRecovery) {
+    // Without .meta persistence nothing needs the tombstone, so Free() hands
+    // the entry and its key string back at once; a rewrite of the same key
+    // then appends instead of reusing the slot.
+    {
+        TempDir tmp("bucket_free_without_recovery");
+        auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+        config.bucket_recovery_enabled = false;
+        ImmutableBucketAllocator alloc;
+        ASSERT_TRUE(alloc.Init(config));
+        auto first = alloc.Allocate("k", 128);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(alloc.MarkCommitted("k", *first));
+        const auto id = first->shard_idx;
+        alloc.Free("k", *first);
+        auto bucket = ImmutableBucketAllocatorTestPeer::Bucket(alloc, id);
+        ASSERT_NE(bucket, nullptr);
+        EXPECT_EQ(bucket->entries.size(), 0u);
+        EXPECT_EQ(bucket->tombstones.load(), 1u);
+        EXPECT_EQ(bucket->live_bytes.load(), 0u);
+        EXPECT_FALSE(alloc.GetBucketIdForKey("k"));
+        EXPECT_FALSE(alloc.MarkCommitted("k", *first));
+        auto second = alloc.Allocate("k", 128);
+        ASSERT_TRUE(second);
+        EXPECT_NE(second->offset, first->offset);
+    }
+    // With recovery on the tombstone stays for the next .meta write, and the
+    // rewrite reuses its slot.
+    {
+        TempDir tmp("bucket_free_with_recovery");
+        auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+        ImmutableBucketAllocator alloc;
+        ASSERT_TRUE(alloc.Init(config));
+        auto first = alloc.Allocate("k", 128);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(alloc.MarkCommitted("k", *first));
+        const auto id = first->shard_idx;
+        alloc.Free("k", *first);
+        auto bucket = ImmutableBucketAllocatorTestPeer::Bucket(alloc, id);
+        ASSERT_NE(bucket, nullptr);
+        EXPECT_EQ(bucket->entries.size(), 1u);
+        EXPECT_EQ(bucket->tombstones.load(), 1u);
+        // The tombstone keeps the node for a rewrite of the same key; the
+        // data is appended either way, buckets being append-only.
+        auto second = alloc.Allocate("k", 128);
+        ASSERT_TRUE(second);
+        EXPECT_NE(second->offset, first->offset);
+        EXPECT_EQ(bucket->entries.size(), 1u);
+    }
 }
 
 TEST(ImmutableBucketAllocatorTest,

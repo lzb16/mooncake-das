@@ -8,6 +8,7 @@
 
 #include "config/metrics_bootstrap_config.h"
 #include "config_helper.h"
+#include "key_pressure.h"
 #include "types.h"
 
 namespace mooncake {
@@ -1202,6 +1203,9 @@ struct TaskManagerConfig {
 
 class MasterServiceConfig {
    public:
+    // Master RSS pressure eviction. Disabled by default; enabled when
+    // MOONCAKE_MASTER_MEMORY_EVICT_THRESHOLD_BYTES is set.
+    KeyPressureConfig key_pressure = KeyPressureConfig::FromEnvironment();
     // Parallel eviction workers. Callbacks that do not support concurrent
     // execution stay serial. Default 0 = ceil(filed keys / 16M), clamped
     // to [1, 64] each round; explicit counts [1, 64] override automatic sizing.

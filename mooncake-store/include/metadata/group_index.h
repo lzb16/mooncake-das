@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -98,12 +99,20 @@ class StripedGroupIndex {
         return true;
     }
 
+    [[nodiscard]] size_t MemberCount(std::string_view group_id) const {
+        const auto& stripe = StripeFor(group_id);
+        std::shared_lock lock(stripe.mutex);
+        auto it = stripe.groups.find(group_id);
+        return it == stripe.groups.end() ? 0 : it->second.member_keys.size();
+    }
+
     [[nodiscard]] std::vector<std::string> Members(
-        std::string_view group_id) const {
+        std::string_view group_id, size_t limit = SIZE_MAX) const {
         const auto& stripe = StripeFor(group_id);
         std::shared_lock<std::shared_mutex> lock(stripe.mutex);
         auto it = stripe.groups.find(group_id);
-        if (it == stripe.groups.end()) {
+        if (it == stripe.groups.end() ||
+            it->second.member_keys.size() > limit) {
             return {};
         }
         std::vector<std::string> members;

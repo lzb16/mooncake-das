@@ -16,6 +16,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -118,17 +119,19 @@ enum class BucketEntryState : int32_t {
  * place: the hot path never writes metadata, never renames and never appends to
  * a log, so storing a key costs no metadata I/O at all.
  *
- * `FlushDirtyMetadata()` performs the deferred writes for every bucket marked
- * dirty. It runs on the master's DFS maintenance tick and at shutdown.
+ * The Master schedules deferred metadata writes on a separate worker, which
+ * drains sealed dirty buckets in batches. Failed writes retry on a later
+ * maintenance tick. Shutdown also flushes dirty metadata.
  * Preparing and committing eviction do not persist a marker or flush metadata.
  * If deletion is interrupted and both files survive, recovery may restore the
  * cached entries; they can be evicted again after restart.
  *
  * The accepted failure mode: if the master dies before a bucket is sealed, that
  * bucket has no `.meta` file and recovery deletes its `.data` file, so at most
- * the newest bucket's contents are lost. Because an in-place rewrite that is
- * torn destroys both the old and the new content, a crash during a rewrite has
- * the same effect for that one bucket.
+ * the active bucket's contents are lost this way. Sealed buckets recover from
+ * the last durable snapshot. A crash before deferred writes finish can lose
+ * tail commits or restore entries deleted since that snapshot. A torn in-place
+ * rewrite can also lose the metadata for the bucket being written.
  *
  * Lock ownership and order
  * ------------------------
@@ -481,7 +484,21 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      *
      * @return the number of buckets whose metadata was made durable.
      */
-    size_t FlushDirtyMetadata();
+    size_t FlushDirtyMetadata(size_t limit = SIZE_MAX);
+    // Drain eligible sealed buckets in batches. Failed writes wait until the
+    // next maintenance tick. Returns the number of metadata writes completed.
+    //
+    // `budget` bounds one call, so a large tombstone backlog cannot monopolise
+    // the caller: at most that many dirty buckets are handled, each bucket at
+    // most once per call, and 32 MB of serialized metadata or 20 ms of I/O
+    // stop the call earlier. The rest is left for the next call; `more` then
+    // reports that the call stopped early and did make progress, so the caller
+    // should drain again immediately instead of waiting for its next tick. The
+    // default writes every dirty bucket, which is what the seal-time and
+    // shutdown paths want.
+    size_t DrainDirtyMetadata(const std::atomic<bool>& running,
+                              size_t budget = SIZE_MAX,
+                              bool* more = nullptr);
 
     // True when this allocator can refresh sealed bucket mtimes. Flushing is
     // already gated on bucket recovery, so this only encodes whether the
@@ -644,7 +661,22 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // Seals the currently active bucket - it stops accepting allocations - and
     // marks it for persistence. Requires `pool_mutex_`, without `buckets_mutex_`
     // or any `BucketState::mutex`.
-    void SealActiveBucketLocked();
+    BucketPtr SealActiveBucketLocked();
+    size_t FlushMetadata(size_t limit, const BucketPtr& sealed);
+    size_t WriteDirtyMetadata(const std::vector<BucketPtr>& pending,
+                              std::unordered_set<int64_t>* failed = nullptr,
+                              size_t* bytes_written = nullptr);
+    std::atomic<size_t> flush_position_{0};
+    // Where the next bounded drain starts scanning. Without it every call would
+    // start at the front of the bucket list, so a prefix of buckets that keep
+    // failing or keep getting dirtied would starve everything behind it.
+    std::atomic<size_t> drain_scan_offset_{0};
+    // Millisecond timestamp of the last completed `.meta` write, for the
+    // backlog warning in a bounded drain.
+    std::atomic<int64_t> last_meta_write_ms_{0};
+    // Sampling the backlog costs a full bucket scan, so it runs at most once a
+    // minute however often the drain is called.
+    std::atomic<int64_t> last_flush_backlog_check_ms_{0};
 
     // Synchronous compatibility path used only when ready_bucket_target_ is 0.
     // Reserves identity under `pool_mutex_`, preallocates outside it, then
@@ -658,7 +690,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void RollbackBucketPublicationLocked(int64_t bucket_id,
                                          const BucketPtr& bucket);
     size_t EffectiveReadyTargetLocked() const;
-    BucketPtr PromoteReadyBucketLocked();
+    BucketPtr PromoteReadyBucketLocked(BucketPtr& sealed);
     bool ActiveBucketHasSpaceLocked(uint64_t required,
                                     BucketPtr* bucket = nullptr,
                                     uint64_t allocation_alignment = 0) const;

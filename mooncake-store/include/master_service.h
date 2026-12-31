@@ -240,6 +240,19 @@ class MasterService {
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
     void RunDfsEvictionForTesting();
+    // Test-only: runs one complete Master RSS pressure eviction round
+    // synchronously, ignoring the eviction thread and the RSS threshold.
+    void RunKeyPressureRoundForTesting();
+    // Test-only: runs one eviction-thread tick of the pressure round, so a
+    // test can exercise the RSS trigger and the backoff schedule.
+    void RunKeyPressureTickForTesting();
+    // Test-only: replaces the RSS reader and primes the cached reading, so a
+    // test drives the threshold without depending on the process's own RSS.
+    void SetKeyPressureRssForTesting(bool (*read_rss)(uint64_t&),
+                                     uint64_t rss_bytes);
+    // Test-only: replaces the live-allocator-bytes reader, so a test drives
+    // the progress verdict without jemalloc.
+    void SetKeyPressureAllocatedForTesting(bool (*read_allocated)(uint64_t&));
     void ProcessInvalidatedDfsBucketsForTesting();
     WeightMetadataStore::Result<WeightResidencyOperation>
     StartWeightResidencyOperation(
@@ -1832,6 +1845,7 @@ class MasterService {
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
     BackgroundWorker kvcs_capacity_refresh_worker_;
+    BackgroundWorker bucket_flush_worker_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -2394,6 +2408,175 @@ class MasterService {
     AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
     std::atomic<bool> dfs_retry_running_{false};
     std::atomic<bool> dfs_retry_needed_{false};
+
+    // Master RSS pressure eviction. The config is captured at construction;
+    // the runtime capability check runs in the eviction thread because DFS
+    // initialization is retryable and enable_dfs_ only becomes reliable once
+    // InitDfsAllocatorFromEnvironment() has run.
+    KeyPressureConfig key_pressure_config_;
+    bool key_pressure_requested_{false};
+
+    // One round of Master RSS pressure eviction: delete whole DFS-only objects
+    // (every replica in DFS, none in memory) until the round's target is met.
+    // Only the eviction thread owns the fields below, and it touches them
+    // under master_state_mutex_ (shared), so they need no lock of their own.
+    // The driver that starts a round from the RSS threshold lands on top of
+    // this state machine; a round keeps its cursors across ticks.
+    struct KeyPressureEviction {
+        using Clock = std::chrono::steady_clock;
+
+        // The Normal pass skips soft-pinned objects; the Soft pass revisits
+        // the route and may delete them, only when
+        // allow_evict_soft_pinned_objects_ is set.
+        enum class Pass { Normal, Soft };
+
+        // Coldest first by (deadline, key, generation), so candidates.back()
+        // is the coldest candidate of the current window.
+        struct Candidate {
+            route::ObjectRef ref;
+            std::chrono::system_clock::time_point deadline;
+
+            bool operator<(const Candidate& other) const {
+                if (deadline != other.deadline) {
+                    return deadline < other.deadline;
+                }
+                if (ref.key != other.ref.key) return ref.key < other.ref.key;
+                return ref.generation < other.ref.generation;
+            }
+        };
+
+        // Why keys were passed over, logged once when the round ends. Only
+        // has_memory and cpu_only are distribution figures: a large
+        // has_memory does not mean DFS-only objects are exhausted.
+        struct Skips {
+            size_t pin = 0;
+            size_t lease = 0;
+            size_t in_flight = 0;
+            size_t unavailable = 0;
+            size_t has_memory = 0;
+            size_t cpu_only = 0;
+            size_t other_medium = 0;
+            size_t group = 0;
+            size_t changed = 0;
+            size_t duplicate = 0;
+        };
+
+        void Tick(MasterService& service);
+        bool Start(MasterService& service);
+        bool Step(MasterService& service);
+        bool Eligible(MasterService& service, const metadata::ObjectView& view,
+                      const route::ObjectState& state);
+        void Apply(MasterService& service, metadata::Namespace& ns,
+                   const route::ObjectRef& ref);
+        void Sample(MasterService& service, metadata::Namespace& ns);
+        void Finish(MasterService& service);
+
+        // Reads the process RSS, through the test reader when one is set.
+        bool ReadRss(uint64_t& rss) const;
+        // Live allocator bytes; false when no reader is available.
+        bool ReadAllocated(uint64_t& bytes) const;
+
+        // Rewinds the route cursor and the current window. `next_tenant` also
+        // forgets the queued keys, so one tenant's key name never blocks the
+        // same name in another tenant; the Soft pass keeps them, so a candidate
+        // the Normal pass failed on is not retried.
+        void ResetCursor(bool next_tenant) {
+            position = {};
+            position.start_stripe = first_stripe;
+            source_done = false;
+            candidates.clear();
+            queued_groups.clear();
+            rejected_groups.clear();
+            if (next_tenant) {
+                sampled_keys.clear();
+                sampled_bytes = 0;
+            }
+        }
+
+        // RSS sampling and the check schedule outlive a round, so a backoff
+        // survives the round that set it.
+        bool (*read_rss)(uint64_t&) = nullptr;  // test injection
+        // Live allocator bytes, read through the collector the executable
+        // installs; tests inject a reader of their own.
+        bool (*read_allocated)(uint64_t&) = nullptr;
+        uint64_t rss_bytes = 0;
+        bool rss_valid = false;
+        Clock::time_point next_sample{};
+        Clock::time_point next_check{};
+        uint64_t no_progress = 0;
+        // Rounds in a row that deleted objects without freeing memory.
+        uint64_t no_effect = 0;
+        // RSS when this run of rounds began, for the RSS verdict fallback.
+        uint64_t no_effect_rss = 0;
+        // RSS right after the last round that met its target. Until the RSS
+        // grows past it again the slots the round freed are not used up, so
+        // another round would delete keys for nothing; it is cleared when
+        // the RSS falls back under the threshold.
+        uint64_t rearm_rss = 0;
+        // Keys present when the current run of rounds began, and how many it
+        // has deleted. Deleting does not lower the RSS, so a run that kept
+        // going would strip the route table; it stops at half of them and
+        // starts over once the RSS has been under the threshold.
+        uint64_t run_start_keys = 0;
+        uint64_t run_deleted = 0;
+        bool capped_logged = false;
+        // Set when a group was too large to fetch whole, so the ordinary
+        // objects behind it stayed out of reach. The pin rules must not be
+        // relaxed for this pass.
+        bool group_blocked = false;
+        // Objects deleted by the pass currently running, and whether the Normal
+        // pass already got its one extra walk to pick up entries that shifted
+        // in their chain while sampling.
+        uint64_t deleted_in_pass = 0;
+        bool normal_retried = false;
+        uint64_t deleted_rounds = 0;
+        bool enabled_logged = false;
+        // Steps one Tick() may run before it gives the thread back, on top of
+        // the time budget. Tests set it to zero to keep a round in flight.
+        size_t tick_step_limit = std::numeric_limits<size_t>::max();
+
+        uint64_t round = 0;
+        // Keys this round means to delete and how many of them are left.
+        uint64_t target = 0;
+        uint64_t remaining = 0;
+        uint64_t deleted = 0;
+        // The RSS the round started at, and whether every sample it took
+        // succeeded. A failed sample makes the round's verdict unknown.
+        uint64_t rss_before = 0;
+        bool round_rss_ok = false;
+        // Live allocator bytes when the round started, 0 when unreadable.
+        uint64_t allocated_before = 0;
+        // Live bytes this round's own deletions gave back, summed from one
+        // reading before and after each tick's deletions: other threads
+        // allocate too, and over a whole round their allocations can hide
+        // what the deletions freed.
+        uint64_t freed_bytes = 0;
+        Clock::time_point started{};
+        Pass pass = Pass::Normal;
+        // The tenant list is snapshotted in Start(), so a namespace created or
+        // dropped mid-round cannot shift the cursor.
+        std::vector<TenantId> tenants;
+        size_t tenant = 0;
+        route::ObjectRoute::SamplePosition position;
+        std::vector<Candidate> candidates;
+        size_t first_stripe = 0;
+        bool source_done = false;
+        // Groups turned down this round, so a later window does not reconsider
+        // them. A group is deleted whole or left alone.
+        std::unordered_set<std::string> rejected_groups;
+        // Groups already queued by the current window, so a whole-group delete
+        // is attempted once instead of once per sampled member.
+        std::unordered_set<std::string> queued_groups;
+        // Keys already queued by this round, so no later window and not the
+        // Soft pass retries them: a candidate is attempted at most once per
+        // round, and a failed one is simply dropped.
+        std::unordered_set<std::string> sampled_keys;
+        // Key bytes held by sampled_keys, so the set is bounded in bytes as
+        // well as in entries.
+        size_t sampled_bytes = 0;
+        Skips skipped;
+    };
+    KeyPressureEviction key_pressure_;
     std::thread dfs_retry_thread_;
     std::mutex dfs_retry_mutex_;
     std::condition_variable dfs_retry_cv_;
