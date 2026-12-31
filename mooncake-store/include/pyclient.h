@@ -798,6 +798,15 @@ class PyClient {
     std::shared_ptr<mooncake::ClientRequester> client_requester_ = nullptr;
     std::shared_ptr<mooncake::FileStorage> file_storage_ = nullptr;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_ = nullptr;
+
+    bool read_metrics_enabled() const noexcept {
+        return read_metric_ != nullptr;
+    }
+
+   protected:
+    // Shared once during setup. Keep the counters alive through teardown so
+    // adapters and finishing reads never dereference a retired Client.
+    std::shared_ptr<l4::ReadMetric> read_metric_;
 };
 
 inline uint64_t remaining_lease_ttl_ms(

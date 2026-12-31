@@ -1373,6 +1373,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
 
+    read_metric_ = client_->ShareReadMetric();
+
     if (egm_config.enabled && !client_->HasClassicTransport("nvlink")) {
         LOG(ERROR) << "EGM Store requires the classic NVLink transport; "
                       "check MC_MS_AUTO_DISC and MC_FORCE_MNNVL";
@@ -8320,7 +8322,7 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     context.cache_gc_done = context.timing_start;
     context.trace_id =
         dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
-    context.record_access = client_->MetricsEnabled();
+    context.record_access = read_metrics_enabled();
 
     auto requests = prepare_session_range_read_requests(
         keys, all_buffers, all_sizes, all_src_offsets, results, context);

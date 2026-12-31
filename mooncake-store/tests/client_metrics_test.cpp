@@ -19,6 +19,7 @@
 #include "client_metric.h"
 #include "common/network.h"
 #include "environment_variables.h"
+#include "l4/read_prepare_trace.h"
 #include "real_client.h"
 #include "storage/distributed/fs_adapter.h"
 #include "test_server_helpers.h"
@@ -1176,6 +1177,44 @@ TEST_F(ClientMetricsTest, EmbeddedSnapshotDoesNotRequireHttpListener) {
               std::string::npos);
     EXPECT_EQ(client->tearDownAll(), 0);
     EXPECT_FALSE(client->get_client_metrics().has_value());
+}
+
+TEST_F(ClientMetricsTest, RangeObservationCanFinishAfterTeardown) {
+    ScopedEnv metrics_env("MC_STORE_CLIENT_METRIC");
+    setenv("MC_STORE_CLIENT_METRIC", "1", 1);
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(mooncake::InProcMasterConfigBuilder()
+                                 .set_http_metadata_port(0)
+                                 .build()));
+    auto client = RealClient::create();
+    ASSERT_TRUE(SetupClientWithHttp(client, "127.0.0.1",
+                                    master.master_address(), false, 0)
+                    .has_value());
+    std::weak_ptr<l4::ReadMetric> metric = client->client_->ShareReadMetric();
+    {
+        l4::ScopedReadPrepareTrace scope(l4::ReadPrepareMode::kExpand,
+                                         client.get());
+        SessionRangeReadContext context;
+        context.timing_start = std::chrono::steady_clock::now();
+        context.access_done =
+            context.timing_start + std::chrono::microseconds(7);
+        // Model a reader paused after leaving the DFS lifecycle lock, before
+        // recording the batch. No Trace ID or live Client is needed here.
+        ASSERT_EQ(client->tearDownAll(), 0);
+        ASSERT_FALSE(client->client_);
+        ASSERT_FALSE(metric.expired());
+        client->trace_session_range_reads({"key"}, {{8}}, 0, 1, context);
+        std::string text;
+        metric.lock()->serialize(text);
+        EXPECT_NE(text.find("mooncake_range_prepare_duration_seconds_count{"),
+                  std::string::npos);
+        EXPECT_NE(text.find("read_api=\"layout\",prepare_mode=\"expand\","
+                            "reuse_ranges=\"na\"} 0.000007\n"),
+                  std::string::npos);
+        EXPECT_FALSE(client->get_client_metrics().has_value());
+    }
+    client.reset();
+    EXPECT_TRUE(metric.expired());
 }
 
 TEST_F(ClientMetricsTest, EmbeddedSnapshotCanRaceWithTeardown) {

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -16,6 +17,7 @@
 #include <ylt/metric/summary.hpp>
 #include "allocator_metric.h"
 #include "hybrid_metric.h"
+#include "l4/read_metric.h"
 #include "service_metrics.h"
 #include "utils.h"
 #include "master_heartbeat_metric.h"
@@ -1276,6 +1278,7 @@ struct ClientMetric {
     MasterClientMetric master_client_metric;
     TransferOperationMetric transfer_operation_metric;
     DirectStorageMetric direct_storage_metric;
+    const std::shared_ptr<l4::ReadMetric> read_metric;
     SsdMetric ssd_metric;
     UnifiedBufferMetric unified_buffer_metric;
     DfsMetric dfs_metric;

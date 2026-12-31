@@ -89,6 +89,33 @@ class ReadLayoutTest(unittest.TestCase):
         with self.assertRaises(AttributeError):
             layout.components[0].byte_count = 1
 
+    def test_metrics_count_batches_not_layouts_or_keys(self):
+        def counts(snapshot):
+            return [
+                sum(
+                    int(line.rsplit(" ", 1)[1])
+                    for line in snapshot.splitlines()
+                    if line.startswith(
+                        f"mooncake_range_{phase}_duration_seconds_count{{"
+                    )
+                    and 'read_api="layout"' in line
+                    and 'prepare_mode="expand"' in line
+                    and 'reuse_ranges="na"' in line
+                )
+                for phase in ("prepare", "read")
+            ]
+
+        snapshot = self.store.get_client_metrics()
+        if snapshot is None:
+            self.skipTest("Client metrics disabled")
+        before = counts(snapshot)
+        layouts = [self.layout([key], [i]) for i, key in enumerate(self.keys)]
+        self.assertEqual(self.store.batch_get_into_layouts([]), [])
+        self.assertEqual(self.store.batch_get_into_layouts(layouts), [[8], [8]])
+        self.assertEqual(
+            counts(self.store.get_client_metrics()), [v + 1 for v in before]
+        )
+
     def test_duplicate_keys_multiple_components_and_layouts(self):
         parts = [self.component(count=4), self.component(self.base + 4, 4, 4)]
         self.assertEqual(

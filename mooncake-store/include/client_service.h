@@ -1030,6 +1030,10 @@ class Client {
         return str;
     }
 
+    std::shared_ptr<l4::ReadMetric> ShareReadMetric() const noexcept {
+        return metrics_ ? metrics_->read_metric : nullptr;
+    }
+
     SsdMetric* GetSsdMetricPtr() {
         return metrics_ ? &metrics_->ssd_metric : nullptr;
     }

@@ -4038,7 +4038,8 @@ PYBIND11_MODULE(_store, m) {
                     return std::vector<int>{};
                 }
                 py::gil_scoped_release release;
-                l4::ScopedReadPrepareTrace trace(l4::ReadPrepareMode::kCast);
+                l4::ScopedReadPrepareTrace trace(l4::ReadPrepareMode::kCast,
+                                                 self.store_.get());
                 return self.store_->batch_get_into_multi_buffer_ranges(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     all_src_offsets);
