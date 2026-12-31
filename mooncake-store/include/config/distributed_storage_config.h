@@ -117,6 +117,9 @@ struct DistributedStorageConfig {
     static bool IsReplicaEnabledFromEnvironment();
     static DistributedStorageConfig FromEnvironment();
     std::string FormatStr() const;
+
+    enum class LogScope { kAll, kMaster, kClient };
+    std::string FormatForLog(LogScope scope) const;
 };
 
 }  // namespace mooncake

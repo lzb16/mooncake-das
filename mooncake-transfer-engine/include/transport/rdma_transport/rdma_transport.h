@@ -160,6 +160,16 @@ class RdmaTransport : public Transport {
     void notifyWorkerThread();
 
    public:
+    // A WRITE without a preferred destination HCA returns an empty nic.
+    // Cross-NUMA queries return ERR_INVALID_ARGUMENT unless region_remaining
+    // is supplied. In that case the caller must cap the slice to the returned
+    // byte count (zero means no NUMA boundary).
+    static int selectDestinationNic(SegmentDesc *peer, uint64_t offset,
+                                    size_t length, std::string_view &nic,
+                                    int &buffer_id, int &device_id,
+                                    int hint_buffer_id = -1,
+                                    int hint_device_id = -1,
+                                    uint64_t *region_remaining = nullptr);
     static int selectDevice(SegmentDesc *desc, uint64_t offset, size_t length,
                             int &buffer_id, int &device_id, int retry_cnt = 0,
                             int hint_buffer_id = -1, int hint_device_id = -1);

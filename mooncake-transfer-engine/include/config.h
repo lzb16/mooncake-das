@@ -156,6 +156,8 @@ struct GlobalConfig {
     size_t fragment_limit = slice_size / 4;
     bool enable_dest_device_affinity = true;
     bool enable_hca_peer_affinity = false;
+    // Keep the offsets of both existing affinity flags for older callers.
+    bool rdma_write_prefer_dest_nic = false;
     std::unordered_map<std::string, std::vector<std::string>> nic_peer_affinity;
     bool log_rdma_slice_affinity = false;
     bool track_rdma_posted_slices = false;
@@ -221,7 +223,7 @@ struct GlobalConfig {
     // one-sided RdmaTransport. MC_USE_RDMA_TWOSIDED.
     bool use_rdma_twosided = false;
     // RDMA notifications for rdma and rdma_twosided. MC_RDMA_NOTIFY_ENABLED.
-    bool rdma_notify_enabled = true;
+    bool rdma_notify_enabled = false;
     // Ctrl recv/send slot count and slot size. MC_RDMA_NOTIFY_RECV_COUNT /
     // MC_RDMA_NOTIFY_BUFFER_SIZE.
     size_t rdma_notify_recv_count = 64;

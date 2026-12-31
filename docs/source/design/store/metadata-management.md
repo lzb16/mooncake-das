@@ -36,7 +36,7 @@ namespaces_.Lookup(tenant_id)                // level 1: one namespace per tenan
    -> {generation, ObjectMetadata, ObjectState}  // level 3: the publication
 ```
 
-The build sets `stripe_count`, with a default of `1024`. Each tenant's route
+The build sets `stripe_count`, with a default of `16384`. Each tenant's route
 uses that count for both L3 memory and L4 DFS replica metadata. See the
 {ref}`dfs-configuration-reference` for the build options.
 
