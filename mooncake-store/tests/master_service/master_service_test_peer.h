@@ -96,6 +96,11 @@ class MasterServiceTestPeer {
         return service.dfs_root_recovery_needed_;
     }
 
+    static bool IsDfsRootRecoveryInProgress(const MasterService& service) {
+        return service.dfs_root_recovery_in_progress_.load(
+            std::memory_order_acquire);
+    }
+
     static void RequestMemoryEviction(MasterService& service) {
         service.need_mem_eviction_ = true;
     }
@@ -220,6 +225,12 @@ class MasterServiceTestPeer {
 
     static uint64_t DfsEvictionParallelRunCount(const MasterService& service) {
         return service.dfs_eviction_worker_pool_.ParallelRunCount();
+    }
+
+    static bool RunDfsEvictionWorkerTask(MasterService& service,
+                                         std::function<void(size_t)> task) {
+        auto& pool = service.dfs_eviction_worker_pool_;
+        return pool.Run(pool.WorkerCount(), task);
     }
 
     static void StopDfsEvictionWorkerPool(MasterService& service) {
@@ -444,6 +455,12 @@ class MasterServiceTestPeer {
         return service.local_ssd_manager_;
     }
 
+    static std::unique_ptr<MasterService> CreateWithMetadataStripeCount(
+        const MasterServiceConfig& config, size_t stripe_count) {
+        return std::unique_ptr<MasterService>(
+            new MasterService(config, stripe_count));
+    }
+
     // One namespace per tenant id written to, owning that tenant's object
     // route and its group index.
     static auto& Namespaces(MasterService& service) {
@@ -451,6 +468,11 @@ class MasterServiceTestPeer {
     }
     static const auto& Namespaces(const MasterService& service) {
         return service.namespaces_;
+    }
+
+    static void SetBeforeNamespaceCreateHook(MasterService& service,
+                                             std::function<void()> hook) {
+        service.before_namespace_create_hook_ = std::move(hook);
     }
 
     // The object under `object_id`, held shared or exclusively for the

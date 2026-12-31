@@ -1113,6 +1113,7 @@ issuing DFS reads or writes. Reads and writes use the DFS descriptor carried by
 the current query or start-operation response; no client-side descriptor cache
 is required.
 
+(dfs-configuration-reference)=
 #### DFS configuration reference
 
 | Variable | Scope | Default | Description |
@@ -1131,6 +1132,36 @@ is required.
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
 | `MOONCAKE_DFS_EVICTION_CONCURRENCY` | Master | `8` | Number of worker threads for parallel per-key validation and metadata erasure during DFS bucket eviction (set to `0` or `1` to run inline on the eviction thread). |
+
+Set the hash stripe count for both the per-tenant L3/L4 metadata route and the
+L4 immutable bucket allocator's key index at build time with CMake
+`-DMOONCAKE_DFS_HASH_STRIPE_COUNT=N` or
+`bash scripts/variant_build.sh --dfs-hash-count N`. The default is `1024`.
+The build accepts decimal powers of two from `2` through `524288` and warns
+and uses `1024` for an invalid value. To change the count, build a new master
+binary and restart the master with it.
+
+Budget `N × sizeof(route::Stripe)` per tenant namespace and
+`N × sizeof(ShardedKeyIndex::Shard)` for the active immutable bucket allocator.
+On a typical 64-bit Linux build with libstdc++, these structures are about
+112 and 120 bytes per stripe, respectively. That is about 112 KiB per tenant
+and 120 KiB for the allocator at `1024`, or 56 MiB per tenant and 60 MiB for the
+allocator at `524288`. These estimates cover the tables themselves. Keys,
+objects, and hash map storage add to the total.
+
+When DFS root replacement requires a new bucket allocator, budget for one
+additional allocator table while both generations coexist. Retirement releases
+the old table, so each retained allocator generation adds zero stripe-table
+bytes after recovery. The retired allocator object and its filesystem adapter
+can still consume memory until master shutdown.
+
+Start with `1024`. A practical tuning range is `256` to `4096`: use the lower
+end when many tenant namespaces share a master, and test the upper end when
+profiling shows stripe-lock contention. Before using larger counts, measure
+contention and budget for all tenants and the recovery peak.
+
+`MOONCAKE_DFS_SHARD_COUNT` configures physical shard files for the shard
+allocator separately.
 
 #### Growing DFS capacity online
 
