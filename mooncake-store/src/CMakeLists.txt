@@ -121,6 +121,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     common/mmap_buffer.cpp
     client_service.cpp
     l4/client_service_l4.cpp
+    l4/read_metric.cpp
     client_metric.cpp
     master_client.cpp
     storage_backend.cpp

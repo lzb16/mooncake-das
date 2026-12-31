@@ -84,15 +84,30 @@ std::atomic<uint64_t> g_dfs_read_trace_id{0};
 thread_local const ScopedReadPrepareTrace *current_prepare_trace = nullptr;
 }  // namespace
 
-void ScopedReadPrepareTrace::Enter(ReadPrepareMode mode, bool reuse_ranges) {
-    mode_ = mode;
-    reuse_ranges_ = reuse_ranges;
+ScopedReadPrepareTrace::ScopedReadPrepareTrace(ReadPrepareMode mode,
+                                               const PyClient *client) noexcept
+    : enabled_((client && client->read_metrics_enabled()) ||
+               GetDfsReadTraceEnabled()),
+      mode_(mode) {
+    if (!enabled_) return;
     previous_ = current_prepare_trace;
     current_prepare_trace = this;
     start_ = std::chrono::steady_clock::now();
 }
 
-void ScopedReadPrepareTrace::Leave() { current_prepare_trace = previous_; }
+void ScopedReadPrepareTrace::Leave() noexcept {
+    current_prepare_trace = previous_;
+}
+
+void ScopedReadPrepareTrace::Observe(
+    ReadMetric &metric, ReadMetric::Clock::time_point start,
+    ReadMetric::Clock::time_point end) noexcept {
+    const auto *trace = current_prepare_trace;
+    metric.ObserveRange(
+        trace ? trace->mode_ : ReadPrepareMode::kNone,
+        trace ? start - trace->start_ : ReadMetric::Clock::duration{},
+        end - start);
+}
 
 std::ostream &operator<<(std::ostream &out,
                          ScopedReadPrepareTrace::Fields fields) {
@@ -109,12 +124,15 @@ std::ostream &operator<<(std::ostream &out,
             out << ", read_api=layout, prepare_mode=expand, prepare_us=";
             break;
         case ReadPrepareMode::kBuild:
-            out << (trace->reuse_ranges_
-                        ? ", read_api=plan, prepare_mode=build, "
-                          "reuse_ranges=1, prepare_us="
-                        : ", read_api=plan, prepare_mode=build, "
-                          "reuse_ranges=0, prepare_us=");
+            out << ", read_api=plan, prepare_mode=build, reuse_ranges=0, "
+                   "prepare_us=";
             break;
+        case ReadPrepareMode::kBuildReuse:
+            out << ", read_api=plan, prepare_mode=build, reuse_ranges=1, "
+                   "prepare_us=";
+            break;
+        case ReadPrepareMode::kNone:
+            return out << ", read_api=range, prepare_mode=none";
         case ReadPrepareMode::kBuildAll:
             out << ", read_api=plan, prepare_mode=build_all, reuse_ranges=0, "
                    "prepare_us=";
@@ -317,11 +335,12 @@ class RealClient::DfsAsyncScatterContext {
    public:
     explicit DfsAsyncScatterContext(RealClient &owner,
                                     DfsH2dStreamPool &stream_pool,
-                                    bool collect_metrics)
+                                    bool trace_enabled, bool count_copies)
         : owner_(owner),
           stream_pool_(stream_pool),
           runtime_(device::GetAcceleratorRegistry().RuntimeAccelerators()),
-          collect_metrics_(collect_metrics) {}
+          trace_enabled_(trace_enabled),
+          count_copies_(count_copies) {}
 
     ~DfsAsyncScatterContext() {
         if (!submitted_ || synchronized_) return;
@@ -345,13 +364,13 @@ class RealClient::DfsAsyncScatterContext {
         if (region_it != region_cache_.begin()) {
             --region_it;
             if (ContainsAddress(region_it->second, address)) {
-                if (collect_metrics_) ++region_cache_hits_;
+                if (trace_enabled_) ++region_cache_hits_;
                 target = region_it->second.target;
                 region_resolved = true;
             }
         }
         if (!region_resolved) {
-            if (collect_metrics_) ++region_cache_misses_;
+            if (trace_enabled_) ++region_cache_misses_;
             const auto region = owner_.resolve_writable_buffer_region(dst);
             if (region && IsUsableRegion(*region)) {
                 target = QueryTarget(dst);
@@ -361,10 +380,10 @@ class RealClient::DfsAsyncScatterContext {
             } else {
                 auto target_it = target_cache_.find(dst);
                 if (target_it != target_cache_.end()) {
-                    if (collect_metrics_) ++pointer_cache_hits_;
+                    if (trace_enabled_) ++pointer_cache_hits_;
                     target = target_it->second;
                 } else {
-                    if (collect_metrics_) ++unregistered_pointer_queries_;
+                    if (trace_enabled_) ++unregistered_pointer_queries_;
                     target = QueryTarget(dst);
                     target_cache_.emplace(dst, target);
                 }
@@ -396,16 +415,12 @@ class RealClient::DfsAsyncScatterContext {
         for (size_t i = 0; i < operations_.size(); ++i) {
             const auto &operation = operations_[i];
             if (!operation.target.device) {
-                if (collect_metrics_) {
+                if (count_copies_) {
                     ++host_copy_ops_;
                     host_copy_ranges_ += operation.range_count;
                 }
                 std::memcpy(operation.dst, operation.src, operation.size);
                 continue;
-            }
-            if (collect_metrics_) {
-                ++device_copy_ops_;
-                device_copy_ranges_ += operation.range_count;
             }
             device_operations[operation.target].push_back(i);
         }
@@ -478,7 +493,7 @@ class RealClient::DfsAsyncScatterContext {
                     submitted = owned_active.lease->Submit(
                         ranges.data(), ranges.size(),
                         static_cast<uint32_t>(stream_index));
-                    if (submitted && collect_metrics_) ++h2d_ext_batches_;
+                    if (submitted && count_copies_) ++h2d_ext_batches_;
                 } else {
                     std::vector<device::HostCopyRange> ranges;
                     ranges.reserve(stream_operations.size());
@@ -539,9 +554,15 @@ class RealClient::DfsAsyncScatterContext {
         return unregistered_pointer_queries_;
     }
     size_t host_copy_ops() const { return host_copy_ops_; }
-    size_t device_copy_ops() const { return device_copy_ops_; }
+    // AddCopy stores only nonempty ranges. Subtract the host subset once per
+    // chunk instead of incrementing two counters for every device operation.
+    size_t device_copy_ops() const {
+        return operations_.size() - host_copy_ops_;
+    }
     size_t host_copy_ranges() const { return host_copy_ranges_; }
-    size_t device_copy_ranges() const { return device_copy_ranges_; }
+    size_t device_copy_ranges() const {
+        return range_results_.size() - host_copy_ranges_;
+    }
     size_t h2d_ext_batches() const { return h2d_ext_batches_; }
 
    private:
@@ -563,7 +584,7 @@ class RealClient::DfsAsyncScatterContext {
     Target QueryTarget(void *dst) {
         Target target;
         device::PointerInfo info{};
-        if (collect_metrics_) {
+        if (trace_enabled_) {
             const auto query_start = std::chrono::steady_clock::now();
             target.device = runtime_.FindDeviceForPointer(dst, &info);
             pointer_query_duration_ +=
@@ -608,7 +629,9 @@ class RealClient::DfsAsyncScatterContext {
     RealClient &owner_;
     DfsH2dStreamPool &stream_pool_;
     device::RuntimeAccelerator runtime_;
-    bool collect_metrics_ = false;
+    // Pointer diagnostics require extra timing and stay trace-only.
+    const bool trace_enabled_;
+    const bool count_copies_;
     std::map<uintptr_t, CachedRegion> region_cache_;
     std::unordered_map<void *, Target> target_cache_;
     std::vector<size_t> range_results_;
@@ -625,9 +648,7 @@ class RealClient::DfsAsyncScatterContext {
     size_t region_cache_misses_ = 0;
     size_t unregistered_pointer_queries_ = 0;
     size_t host_copy_ops_ = 0;
-    size_t device_copy_ops_ = 0;
     size_t host_copy_ranges_ = 0;
-    size_t device_copy_ranges_ = 0;
     size_t h2d_ext_batches_ = 0;
 };
 
@@ -1159,6 +1180,12 @@ void RealClient::trace_session_range_reads(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<size_t>> &all_sizes, size_t memory_read_count,
     size_t dfs_read_count, const SessionRangeReadContext &context) const {
+    // Account once at the same boundaries as total_us, without the trace-only
+    // walk over all ranges or any extra timestamp at the end of the read.
+    if (read_metric_) {
+        l4::ScopedReadPrepareTrace::Observe(*read_metric_, context.timing_start,
+                                            context.access_done);
+    }
     if (context.trace_id == 0) {
         return;
     }
@@ -1203,6 +1230,8 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     const auto timing_start = std::chrono::steady_clock::now();
     const auto chunk_entries = entries;
     const bool trace_enabled = trace_id != 0;
+    auto *read_metric = read_metric_.get();
+    const bool collect_counts = trace_enabled || read_metric != nullptr;
     const size_t input_entries = entries.size();
     size_t prefetch_cache_hits = 0;
     size_t prefetch_h2d_entries = 0;
@@ -1236,7 +1265,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     inflight_handles.reserve(entries.size());
     uint64_t scatter_bytes = 0;
     DfsAsyncScatterContext async_scatter(*this, *dfs_h2d_stream_pool_,
-                                         trace_enabled);
+                                         trace_enabled, collect_counts);
 
     auto valid_source_handle = [](const SessionRangeReadRequest *entry,
                                   const std::shared_ptr<BufferHandle> &handle) {
@@ -1481,7 +1510,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         }
         for (size_t first = 0; first < request_ids->size();) {
             // Count each nonempty request even when all its keys are shared.
-            if (trace_enabled) ++prefetch_batch_requests;
+            if (collect_counts) ++prefetch_batch_requests;
             const size_t group = (*request_ids)[first];
             size_t end = first;
             while (end < request_ids->size() && (*request_ids)[end] == group)
@@ -1827,6 +1856,19 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     // synchronization, preserving the synchronous batch-get API contract.
     inflight_handles.clear();
     const auto t_end = std::chrono::steady_clock::now();
+    if (read_metric) {
+        if (prefetch_only) {
+            read_metric->ObservePrefetch(prefetch_batch_requests);
+        } else if (async_scatter.device_copy_ops()) {
+            read_metric->ObserveScatter(
+                {async_scatter.device_copy_ranges(),
+                 async_scatter.device_copy_ops(),
+                 async_scatter.h2d_ext_batches(),
+                 async_scatter.host_copy_ops() != 0, dfs_read_success,
+                 scatter_succeeded, t_io_done, t_scatter_plan_done,
+                 t_scatter_submit_done, t_scatter_sync_done, t_end});
+        }
+    }
     auto elapsed_us = [](const auto &a, const auto &b) {
         return std::chrono::duration_cast<std::chrono::microseconds>(b - a)
             .count();

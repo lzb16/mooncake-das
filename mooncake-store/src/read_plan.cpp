@@ -357,7 +357,7 @@ struct ReadPlan::Impl {
                 auto &slot = slots[g];
                 try {
                     l4::ScopedReadPrepareTrace trace(
-                        l4::ReadPrepareMode::kBuild);
+                        l4::ReadPrepareMode::kBuild, client.get());
                     slot.ranges = build(g);
                     slot.built = true;
                     auto &r = slot.ranges;
@@ -475,8 +475,8 @@ struct ReadPlan::Impl {
             if (effective_page_wise) {
                 // One batch_get carries every group's ranges per key; readiness
                 // is published only after the single transfer succeeds.
-                l4::ScopedReadPrepareTrace trace(
-                    l4::ReadPrepareMode::kBuildAll);
+                l4::ScopedReadPrepareTrace trace(l4::ReadPrepareMode::kBuildAll,
+                                                 client.get());
                 auto r = build_all();
                 ++built_count;
                 if (!r.keys.empty()) {
@@ -499,10 +499,11 @@ struct ReadPlan::Impl {
                         needs_build = inserted;
                     }
                     auto &r = *selected;
-                    l4::ScopedReadPrepareTrace trace(
-                        needs_build ? l4::ReadPrepareMode::kBuild
-                                    : l4::ReadPrepareMode::kRefresh,
-                        reuse);
+                    const auto mode = !reuse ? l4::ReadPrepareMode::kBuild
+                                      : needs_build
+                                          ? l4::ReadPrepareMode::kBuildReuse
+                                          : l4::ReadPrepareMode::kRefresh;
+                    l4::ScopedReadPrepareTrace trace(mode, client.get());
                     if (needs_build) {
                         r = build(group);
                         ++built_count;

@@ -648,6 +648,7 @@ endforeach()
 
 add_store_test(master_heartbeat_metric_test master_heartbeat_metric_test.cpp)
 add_store_test(read_layout_test read_layout_test.cpp)
+add_store_test(read_metric_test read_metric_test.cpp)
 
 # Compile the production resource manager against a USRBIO test double, even
 # when USE_3FS is disabled. Keep it separate from mooncake_store's real client.

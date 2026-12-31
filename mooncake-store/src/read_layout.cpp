@@ -90,7 +90,7 @@ std::vector<std::vector<int>> ReadIntoLayouts(
     std::vector<std::vector<int>> layout_results(layouts.size());
     if (!count) return layout_results;
 
-    l4::ScopedReadPrepareTrace trace(l4::ReadPrepareMode::kExpand);
+    l4::ScopedReadPrepareTrace trace(l4::ReadPrepareMode::kExpand, &client);
     std::vector<std::string> keys;
     std::vector<std::vector<void*>> addresses;
     std::vector<std::vector<size_t>> sizes, offsets;
