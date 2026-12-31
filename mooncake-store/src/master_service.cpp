@@ -594,7 +594,7 @@ MasterService::MasterService(const MasterServiceConfig& config,
         Environ::ReadOr(
             FileStorageEnvironmentVariables::
                 MOONCAKE_OFFLOAD_DFS_HEARTBEAT_INTERVAL_SECONDS,
-            uint32_t{30}),
+            l4::MasterL4Extension::kDefaultDfsHeartbeatSeconds),
         1));
     l4_ext_->SetDfsBatchTimeoutFixedMs(Environ::ReadOr(
         DistributedStorageEnvironmentVariables::

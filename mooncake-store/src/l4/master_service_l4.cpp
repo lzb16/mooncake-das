@@ -595,6 +595,25 @@ void MasterService::ProcessInvalidatedDfsBucketsForTesting() {
     ProcessInvalidatedDfsBuckets();
 }
 
+uint32_t MasterService::GetDfsHeartbeatInterval() const {
+    return l4_ext_->GetDfsHeartbeatIntervalSeconds();
+}
+
+uint64_t MasterService::GetDfsBatchTimeoutFixedMs() const {
+    return l4_ext_->GetDfsBatchTimeoutFixedMs();
+}
+
+tl::expected<int64_t, ErrorCode> MasterService::GetDfsMaxBucketCount() const {
+    auto* allocator = l4_ext_->GetBucketAllocator();
+    if (!allocator) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    if (!DfsReadAllowed() || !allocator->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return allocator->GetMaxBucketCount();
+}
+
 tl::expected<int64_t, ErrorCode> MasterService::SetDfsMaxBucketCount(
     int64_t new_max_bucket_count) {
     std::unique_lock<std::mutex> runtime_tuning_lock(

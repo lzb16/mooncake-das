@@ -225,6 +225,10 @@ class MasterService {
         uint32_t new_interval_seconds);
     uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
 
+    tl::expected<int64_t, ErrorCode> GetDfsMaxBucketCount() const;
+    uint32_t GetDfsHeartbeatInterval() const;
+    uint64_t GetDfsBatchTimeoutFixedMs() const;
+
     // 1 filters DFS allocation and existence checks; Get may still read DFS.
     // Delegated to the L4 companion (state moved there). Defined
     // in master_service_l4.cpp because it needs the full MasterL4Extension

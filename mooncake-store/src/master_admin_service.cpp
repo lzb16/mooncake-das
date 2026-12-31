@@ -30,6 +30,7 @@
 
 #include "allocator.h"
 #include "config/distributed_storage_config.h"
+#include "config/runtime_config.h"
 #include "ha_metric_manager.h"
 #include "master_metric_manager.h"
 #include "runtime_log_config.h"
@@ -2094,8 +2095,82 @@ void MasterAdminServer::HandleSetDfsBucketTuning(
     });
 }
 
+namespace {
+void WriteRuntimeResult(coro_http::coro_http_response& resp,
+                        const RuntimeConfigManager::Result& result) {
+    if (!result) {
+        WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                           result.error(),
+                           result.error() == ErrorCode::OBJECT_NOT_FOUND
+                               ? "Unknown runtime configuration name"
+                               : toString(result.error()));
+        return;
+    }
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    resp.add_header("Content-Type", "application/json; charset=utf-8");
+    resp.add_header("Cache-Control", "no-store");
+    resp.set_status_and_content(coro_http::status_type::ok,
+                                Json::writeString(writer, result.value()));
+}
+}  // namespace
+
+void MasterAdminServer::HandleGetRuntimeConfig(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    WithActiveService(resp, [&](auto service) {
+        RuntimeConfigManager manager(*service);
+        WriteRuntimeResult(resp, manager.Get(req.get_query_value("name")));
+    });
+}
+
+void MasterAdminServer::HandlePutRuntimeConfig(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    const auto text = req.get_body();
+    Json::CharReaderBuilder builder;
+    builder["rejectDupKeys"] = true;
+    builder["failIfExtra"] = true;
+    builder["allowComments"] = false;
+    builder["stackLimit"] = 8;
+    builder["allowTrailingCommas"] = false;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    Json::Value body;
+    std::string error;
+    bool parsed = false;
+    if (!text.empty() && text.size() <= 4096) {
+        try {
+            parsed = reader->parse(text.data(), text.data() + text.size(),
+                                   &body, &error);
+        } catch (const Json::Exception&) {
+            // JsonCpp throws instead of returning false on excessive nesting.
+        }
+    }
+    if (!parsed || !body.isObject() || body.size() != 2 || !body.isMember("name") ||
+        !body.isMember("value") || !body["name"].isString() ||
+        body["name"].asString().empty() || !body["value"].isNumeric()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Expected a configuration name and numeric value");
+        return;
+    }
+    WithActiveService(resp, [&](auto service) {
+        RuntimeConfigManager manager(*service);
+        WriteRuntimeResult(resp, manager.Put(body["name"].asString(), body["value"]));
+    });
+}
+
 void MasterAdminServer::RegisterHandler() {
     using namespace coro_http;
+    http_server_.set_http_handler<GET>(
+        "/api/v1/config",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleGetRuntimeConfig(req, resp);
+        });
+    http_server_.set_http_handler<PUT>(
+        "/api/v1/config",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandlePutRuntimeConfig(req, resp);
+        });
+
 
     http_server_.set_http_handler<POST>(
         "/api/v1/soft_pin",

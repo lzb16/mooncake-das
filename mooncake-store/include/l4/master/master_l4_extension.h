@@ -59,6 +59,9 @@ inline bool IsDfsReplicaFallbackError(ErrorCode error) {
  */
 class MasterL4Extension {
    public:
+    static constexpr uint32_t kDefaultDfsHeartbeatSeconds = 30;
+    static constexpr uint8_t kDefaultDfsFilterMode = 0;
+
     explicit MasterL4Extension(MasterService* master);
     ~MasterL4Extension();
 
@@ -700,7 +703,7 @@ class MasterL4Extension {
     // DFS replica filter mode. Moved from MasterService. Bit 1
     // filters DFS allocation/existence checks; Get may still read DFS. The
     // load and exchange use acquire/acq_rel respectively, unchanged.
-    std::atomic<uint8_t> dfs_filter_mode_{0};
+    std::atomic<uint8_t> dfs_filter_mode_{kDefaultDfsFilterMode};
 
     // DFS root recovery gating flag. Moved from MasterService.
     // CAS acquisition uses acq_rel; RAII reset uses store(release).
@@ -748,7 +751,8 @@ class MasterL4Extension {
     // Set once during MasterService construction via
     // SetDfsHeartbeatIntervalSeconds; updated at runtime via
     // ExchangeDfsHeartbeatIntervalSeconds.
-    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
+    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{
+        kDefaultDfsHeartbeatSeconds};
 
     // DFS batch timeout fixed budget in milliseconds. Moved from MasterService
     // in . Default kDefaultDfsBatchTimeoutFixedMs, matching the former

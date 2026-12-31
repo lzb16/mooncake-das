@@ -15,6 +15,12 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 CLI_MODULES = (
     "cli.py",
+    "cli_main.py",
+    "admin_client.py",
+    "cli_runtime.py",
+    "config_reference.py",
+    "config_reference_l3.py",
+    "config_reference_l4.py",
     "cli_client.py",
     "cli_bench.py",
     "cli_topo.py",
@@ -22,6 +28,7 @@ CLI_MODULES = (
     "transfer_engine_topology_dump.py",
 )
 CLI_ENTRY_POINTS = {
+    "mooncake": "mooncake.cli_main:main",
     "mooncake_master": "mooncake.cli:main",
     "mooncake_client": "mooncake.cli_client:main",
     "transfer_engine_bench": "mooncake.cli_bench:main",

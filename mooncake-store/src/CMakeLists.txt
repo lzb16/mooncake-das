@@ -41,6 +41,7 @@ list(APPEND MOONCAKE_STORE_SHARED_SOURCES ${MOONCAKE_L4_SHARED_SOURCES})
 set(MOONCAKE_STORE_MASTER_SOURCES
     allocation_strategy.cpp
     allocator.cpp
+    config/runtime_config.cpp
     config/dfs_enablement_config.cpp
     config/ha_cluster_namespace_config.cpp
     config/master_metadata_config.cpp
