@@ -376,7 +376,10 @@ class AlignedBuffer {
 // exercise the backend's partial-I/O and error paths.
 class FaultyPosixFsAdapter : public PosixFsAdapter {
    public:
-    void FailWriteCall(int call) { fail_write_call_.store(call); }
+    void FailWriteCall(int call, ErrorCode error = ErrorCode::FILE_WRITE_FAIL) {
+        write_error_.store(error);
+        fail_write_call_.store(call);
+    }
     void FailReadCall(int call) { fail_read_call_.store(call); }
     void FailWriteOffset(int64_t offset) { fail_write_offset_.store(offset); }
     void DisableDirectOpen() { direct_open_disabled_.store(true); }
@@ -404,8 +407,10 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
                                             int iovcnt,
                                             int64_t offset) override {
         const int call = ++write_calls_;
-        if (call == fail_write_call_.load() ||
-            offset == fail_write_offset_.load()) {
+        if (call == fail_write_call_.load()) {
+            return tl::make_unexpected(write_error_.load());
+        }
+        if (offset == fail_write_offset_.load()) {
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
         if (call == short_write_call_.load()) {
@@ -468,6 +473,7 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
     std::atomic<int> staged_direct_reads_{0};
     std::atomic<bool> direct_open_disabled_{false};
     std::atomic<bool> reject_direct_buffer_{false};
+    std::atomic<ErrorCode> write_error_{ErrorCode::FILE_WRITE_FAIL};
     std::atomic<int> fail_write_call_{-1};
     std::atomic<int64_t> fail_write_offset_{-1};
     std::atomic<int> fail_read_call_{-1};
@@ -1536,6 +1542,25 @@ TEST_F(DfsBucketBackendTest, PerKeyErrorsDoNotAffectOtherKeys) {
     EXPECT_EQ(ReadObject(keys[0], allocations[0].descriptor), values[0]);
 }
 
+TEST_F(DfsBucketBackendTest, CachedWritePreservesReadOnlyError) {
+    // Run with and without DFE. Inject after a successful open so the error
+    // must pass through the write executor, not the open-handle fallback.
+    SCOPED_TRACE(mooncake::ext::DfeProvider::Instance().available()
+                     ? "DFE available"
+                     : "baseline");
+    const std::string key = "readonly_after_open";
+    std::string value(4096, 'R');
+    const auto desc = WriteObject(key, value);
+    const int before = adapter_->WriteCalls();
+    adapter_->FailWriteCall(before + 1, ErrorCode::DFS_READ_ONLY);
+    auto results = backend_->BatchWrite(
+        {{key, desc, {{value.data(), value.size()}}}});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::DFS_READ_ONLY);
+    EXPECT_EQ(adapter_->WriteCalls(), before + 1);
+}
+
 TEST_F(DfsBucketBackendTest, ShortWriteIsResumedNotReportedAsFailure) {
     const std::string key = "short_write";
     const std::string value(2000, 'S');
@@ -1632,6 +1657,62 @@ TEST_F(DfsBucketBackendTest, DirectReadAddressFaultFallsBackForRangeAndBatch) {
     const int direct_attempts = merged ? 1 : 2;
     EXPECT_EQ(adapter_->DirectReadCalls(), direct_calls + direct_attempts);
     EXPECT_EQ(adapter_->ReadCalls(), read_calls + direct_attempts + 2);
+}
+
+TEST_F(DfsBucketBackendTest, ReadOnlyBufferedFallbackCanReadExistingObject) {
+    class ReadOnlyAdapter : public FaultyPosixFsAdapter {
+       public:
+        std::atomic<int> read_write_open_calls{0};
+        std::atomic<int> read_only_open_calls{0};
+        std::atomic<int> read_only_open_successes{0};
+
+        tl::expected<int, ErrorCode> OpenFileReadWriteExisting(
+            const std::string&) override {
+            ++read_write_open_calls;
+            return tl::make_unexpected(ErrorCode::DFS_READ_ONLY);
+        }
+
+        tl::expected<int, ErrorCode> OpenFileReadOnly(
+            const std::string& path) override {
+            ++read_only_open_calls;
+            auto result = PosixFsAdapter::OpenFileReadOnly(path);
+            if (result) ++read_only_open_successes;
+            return result;
+        }
+    };
+    const std::string key = "readonly_buffered";
+    const std::string value(4096, 'R');
+    auto desc = WriteObject(key, value);
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = tmp_->path();
+    auto adapter = std::make_unique<ReadOnlyAdapter>();
+    adapter->DisableDirectOpen();
+    auto* read_only_adapter = adapter.get();
+    auto config = config_;
+    // Simulate the shared O_RDWR path with the injected adapter. POSIX
+    // already uses a dedicated read handle and never needs this retry.
+    config.fs_adapter_type = "hf3fs";
+    config.direct_read_enabled = false;
+    backend_ = MakeTestBackend(file_config, config, std::move(adapter));
+    ASSERT_TRUE(backend_->Init());
+    std::string out(value.size(), '\0');
+    auto results = backend_->BatchRead({{key, desc, {{out.data(), out.size()}}}});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0]);
+    EXPECT_EQ(out, value);
+    EXPECT_EQ(read_only_adapter->read_write_open_calls.load(), 1);
+    EXPECT_EQ(read_only_adapter->read_only_open_calls.load(), 1);
+    EXPECT_EQ(read_only_adapter->read_only_open_successes.load(), 1);
+
+    // A cached read-only handle must never be reused by the write path.
+    auto writes = backend_->BatchWrite({{key, desc, {{out.data(), out.size()}}}});
+    ASSERT_EQ(writes.size(), 1u);
+    ASSERT_FALSE(writes[0]);
+    EXPECT_EQ(writes[0].error(), ErrorCode::DFS_READ_ONLY);
+    EXPECT_EQ(read_only_adapter->read_write_open_calls.load(), 2);
+    EXPECT_EQ(read_only_adapter->read_only_open_calls.load(), 1);
+    EXPECT_EQ(read_only_adapter->WriteCalls(), 0);
 }
 
 TEST_F(DfsBucketBackendTest, UninitializedBackendFailsEveryRequest) {

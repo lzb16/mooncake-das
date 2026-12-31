@@ -17,12 +17,9 @@ namespace mooncake {
 
 // Public façade over the accelerator host-to-device extension.
 //
-// The persistent streams, their synchronization workers and the batch copy
-// engine live in the private provider. This class only keeps one provider
-// handle per device, serializes submissions through a per-device lease and
-// drains every handle on shutdown. When no provider is loaded the leases stay
-// usable: the caller falls back to the public per-range copy on the implicit
-// stream.
+// AHE owns its streams. Without AHE, native CUDA batches use one lazily
+// created stream per device; per-range copies use the implicit stream. The
+// device lease serializes submission and synchronization with shutdown.
 class RealClient::DfsH2dStreamPool {
    private:
     struct DeviceKey {
@@ -47,8 +44,10 @@ class RealClient::DfsH2dStreamPool {
         std::mutex mutex;
         // Opaque provider handle; nullptr when the extension is unavailable.
         void *handle = nullptr;
+        void *batch_stream = nullptr;
         uint32_t stream_count = 0;
         bool initialized = false;
+        bool shut_down = false;
     };
 
    public:
@@ -74,20 +73,31 @@ class RealClient::DfsH2dStreamPool {
                 state_->handle, ranges, range_count, stream_key);
         }
 
-        // With a provider this waits for every stream of the device handle;
-        // without one it drains the implicit stream used by the fallback.
+        // Called before submitting any work under this lease. A failed create
+        // leaves this lease on the implicit stream for per-range fallback.
+        void *AcquireBatchStream() {
+            if (accelerated()) return nullptr;
+            if (!state_->batch_stream) {
+                void *stream = nullptr;
+                if (!state_->device->CreateStream(&stream)) return nullptr;
+                state_->batch_stream = stream;
+            }
+            submission_stream_ = state_->batch_stream;
+            return submission_stream_;
+        }
+
         bool Synchronize() {
             if (state_->handle == nullptr) {
-                // The implicit stream belongs to the current device; switch
-                // back before draining so a batch that spans several devices
-                // waits on the right one instead of whatever was last set.
+                // Another device may have been selected since submission.
                 state_->device->SetContext(state_->device_id);
-                return state_->device->SynchronizeStream(nullptr);
+                return state_->device->SynchronizeStream(submission_stream_);
             }
             return ext::AheProvider::Instance().Sync(state_->handle);
         }
 
        private:
+        // A later small batch may use nullptr even if the device has a stream.
+        void *submission_stream_ = nullptr;
         std::shared_ptr<DeviceState> state_;
         std::unique_lock<std::mutex> lock_;
     };
@@ -105,19 +115,24 @@ class RealClient::DfsH2dStreamPool {
     std::unique_ptr<Lease> Acquire(
         const device::AcceleratorDevice *accelerator, int32_t device_id) {
         std::shared_ptr<DeviceState> state;
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (shutting_down_) return nullptr;
-        DeviceKey key{accelerator, device_id};
-        auto [it, inserted] = states_.try_emplace(key);
-        if (inserted) {
-            it->second = std::make_shared<DeviceState>(accelerator, device_id);
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (shutting_down_) return nullptr;
+            DeviceKey key{accelerator, device_id};
+            auto it = states_.find(key);
+            if (it == states_.end()) {
+                auto created =
+                    std::make_shared<DeviceState>(accelerator, device_id);
+                it = states_.emplace(key, std::move(created)).first;
+            }
+            state = it->second;
         }
-        state = it->second;
 
-        // Keep the map lock until this lease owns the device state. Shutdown
-        // can then swap and destroy states only after every lease is returned.
+        // Wait on state->mutex only after dropping mutex_ so a multi-device
+        // caller holding device A and acquiring device B cannot deadlock
+        // against another caller waiting on device A while holding mutex_.
         std::unique_lock<std::mutex> state_lock(state->mutex);
-        lock.unlock();
+        if (state->shut_down) return nullptr;
         state->device->SetContext(state->device_id);
         if (!state->initialized) {
             InitializeDevice(*state);
@@ -142,6 +157,7 @@ class RealClient::DfsH2dStreamPool {
         bool succeeded = true;
         for (auto &[_, state] : states) {
             std::lock_guard<std::mutex> state_lock(state->mutex);
+            state->shut_down = true;
             state->device->SetContext(state->device_id);
             if (state->handle != nullptr) {
                 if (!ext::AheProvider::Instance().Sync(state->handle)) {
@@ -149,6 +165,13 @@ class RealClient::DfsH2dStreamPool {
                 }
                 ext::AheProvider::Instance().Destroy(state->handle);
                 state->handle = nullptr;
+            }
+            if (state->batch_stream) {
+                if (!state->device->SynchronizeStream(state->batch_stream)) {
+                    succeeded = false;
+                }
+                state->device->DestroyStream(state->batch_stream);
+                state->batch_stream = nullptr;
             }
             state->stream_count = 0;
         }

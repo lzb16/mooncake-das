@@ -5216,7 +5216,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
 Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
                               const std::vector<uint64_t>& object_sizes,
-                              const ReplicateConfig& config) {
+                              const ReplicateConfig& config, bool memory_only) {
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
         results(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     if (!config.ValidSessionIds(keys.size()) ||
@@ -5230,6 +5230,13 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
     }
 
     ReplicateConfig client_cfg = AttachConfig(config);
+    // Ranged sessions finalize MEMORY only. Reject explicit DFS requests,
+    // but do not let an implicit KVCS or environment policy reserve a DFS
+    // replica that the session cannot write or finalize.
+    if (memory_only) {
+        if (config.dfs_replica_num > 0) return results;
+        client_cfg.dfs_replica_num = 0;
+    }
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -5939,6 +5946,20 @@ void Client::SetDfsStorageBackend(
                                std::memory_order_release);
     dfs_storage_backend_ = std::move(backend);
     EnsureStorageControlPlaneStarted();
+}
+
+bool Client::UsesKvcsBackend() const {
+    // Match BatchGetImpl's active backend, not the initial Master snapshot.
+    return dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs();
+}
+
+ErrorCode Client::DfsReadStagingStatus() const {
+    if (!DfsReadAllowed() || !dfs_storage_backend_) {
+        return ErrorCode::DFS_SERVICE_UNAVAILABLE;
+    }
+    return dfs_storage_backend_->DfsReadTimeoutLatched()
+               ? ErrorCode::DFS_BATCH_GET_TIMEOUT
+               : ErrorCode::OK;
 }
 
 uint64_t Client::GetDfsBatchReadAdmissionByteLimit() const {

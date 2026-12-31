@@ -1455,6 +1455,16 @@ class RealClient : public PyClient {
     size_t dfs_read_chunk_size_ = size_t{1} << 30;
     class DfsH2dStreamPool;
     class DfsAsyncScatterContext;
+    struct DiskScatterCopy {
+        void *dst;
+        const void *src;
+        const void *src_device;
+        size_t size;
+        size_t result_index;
+    };
+    void ScatterDiskBatch(
+        const std::vector<DiskScatterCopy> &copies,
+        std::vector<tl::expected<int64_t, ErrorCode>> &results);
     mutable std::shared_mutex dfs_read_lifecycle_mutex_;
     bool dfs_read_shutting_down_ = false;
     std::shared_ptr<BufferHandle> AllocatePrefetchArenaRegion(size_t size,
